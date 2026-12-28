@@ -29,7 +29,7 @@ pub mod host;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio_clip;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub mod gst;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod rune_player;

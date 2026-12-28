@@ -71,8 +71,8 @@ pub mod ocr;
 // The browser prompt's states, shared by every build (src/ocr_types.rs), and its pill.
 pub mod ocr_types;
 pub mod ocr_view;
-// Text recognition's models, fetched when a scan first needs them (Windows and Linux).
-#[cfg(all(any(windows, target_os = "linux"), feature = "ocr-native"))]
+// Text recognition's models, fetched when a scan first needs them (Windows and desktop Linux).
+#[cfg(all(any(windows, all(target_os = "linux", not(target_env = "ohos"))), feature = "ocr-native"))]
 pub mod ocr_models;
 pub mod outline;
 pub mod own_menu;
@@ -405,7 +405,7 @@ pub fn run() {
     if synctex::handle_cli_early() {
         return;
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
     if !boot::primary() {
         return;
     }
@@ -453,8 +453,8 @@ pub fn run() {
     }
     // Headless captures create their own device. A speculative Vulkan worker can otherwise
     // still be starting while the process exits after a CPU capture.
-    let cpu_only = cfg!(any(target_os = "linux", windows)) && !gpu::enabled();
-    if !cpu_only && !rune::is_headless() && std::env::var_os(brand::env_var("NO_PREWARM")).is_none() {
+    let cpu_only = cfg!(any(all(target_os = "linux", not(target_env = "ohos")), windows)) && !gpu::enabled();
+    if !cpu_only && !cfg!(target_env = "ohos") && !rune::is_headless() && std::env::var_os(brand::env_var("NO_PREWARM")).is_none() {
         rune::prewarm_gpu();
     }
     // Open the document the first frame shows before Rune starts (not for headless runs).
@@ -496,6 +496,8 @@ pub fn run() {
         Some(p) => app.window_placement(p),
         None => app,
     };
+    #[cfg(target_env = "ohos")]
+    let app = app.in_window_popup_menus(true);
     // Pages on the GPU (where the feature is built in and READER_GPU allows it) and 3D viewports
     // draw in Rune's frame through the compositor, on every build: the browser has no page engine
     // but still shows a page's 3D viewport. A frame with neither is Rune's own.

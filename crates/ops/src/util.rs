@@ -57,10 +57,11 @@ impl Bytes {
         let io = |e: std::io::Error| Error::new(ErrorKind::Io, format!("{name}: {e}"));
         std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).map_err(io)?;
         // Small files are read, as reader-core reads them (`MAP_ABOVE`): a file cut short
-        // underneath a mapping faults.
+        // underneath a mapping faults. On HarmonyOS, public files may be rewritten in place via
+        // `save_into` when sibling temp-file creation is denied, so never mmap them.
         let len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-        if len <= reader_core::document::MAP_ABOVE {
-            let mut v = Vec::with_capacity(len as usize);
+        if cfg!(target_env = "ohos") || len <= reader_core::document::MAP_ABOVE {
+            let mut v = Vec::with_capacity(len.min(256 << 20) as usize);
             std::io::Read::read_to_end(&mut file, &mut v).map_err(io)?;
             return Ok(Bytes::Owned(v));
         }

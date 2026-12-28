@@ -1,9 +1,8 @@
-# sccache (the machine-wide rustc-wrapper) can't cache incremental builds, and incremental
-# directories are much of target/'s size. Every worktree of this repo builds without them.
 [build]
 incremental = false
 
-# Windows: the Visual C++ runtime linked in (VCRUNTIME140.dll isn't part of Windows), so the setup,
-# the app and the CLI start on a machine without it. C code (zstd) builds /MT to match.
-[target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = ["-C", "target-feature=+crt-static"]
+# Use Harmonybrew's ohos-sdk 26 clang wrapper so host build scripts & proc-macros are
+# runnable on HarmonyOS PC/Tablet. Always verify `DT_NEEDED` of final `libdarkline_ohos.so`
+# via NDK `llvm-readelf -d` before packaging into the HAP.
+[target.aarch64-unknown-linux-ohos]
+linker = "/storage/Users/currentUser/.harmonybrew/bin/clang"

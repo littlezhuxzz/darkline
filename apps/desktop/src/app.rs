@@ -660,13 +660,14 @@ pub fn init_with(headless: bool) -> App {
 /// short pause. True when the view changed.
 pub fn settle(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = false;
-    // A mouse wheel's notch gliding: a frame at a time until it lands.
+    // A mouse wheel's notch gliding or a touchscreen fling coasting: a frame at a time until it lands.
     if let Some(tab) = s.tabs.get_mut(s.active) {
-        let moved = tab.view.step_notch(tx.clock(), s.viewport, s.scale);
-        if tab.view.notching() {
+        let moved_notch = tab.view.step_notch(tx.clock(), s.viewport, s.scale);
+        let moved_fling = tab.view.step_fling(tx.clock(), s.viewport, s.scale);
+        if tab.view.notching() || tab.view.flinging() {
             tx.wake_after(Duration::ZERO);
         }
-        if moved {
+        if moved_notch || moved_fling {
             changed |= s.panned();
         }
     }
@@ -821,7 +822,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::scene3d::poll(s);
     // Its page scrolled away, its decode outlasting the poster's hold, a model opening by itself.
     changed |= crate::scene3d::frame(s, tx);
-    #[cfg(all(any(windows, target_os = "linux"), feature = "ocr-native"))]
+    #[cfg(all(any(windows, all(target_os = "linux", not(target_env = "ohos"))), feature = "ocr-native"))]
     {
         changed |= crate::ocr_models::news();
     }
@@ -1697,6 +1698,18 @@ impl App {
         let Some(tab) = self.tab_mut() else { return false };
         tab.view.notch([dx, dy], viewport, scale, now, glide);
         self.panned()
+    }
+
+    /// Starts a touchscreen fling on the active tab's view; true when coasting began.
+    pub fn fling_touch(&mut self, velocity: [f32; 2], now: f64) -> bool {
+        let Some(tab) = self.tab_mut() else { return false };
+        tab.view.fling(velocity, now)
+    }
+
+    /// Stops any active touchscreen fling on the active tab's view; true if one was running.
+    pub fn stop_touch_fling(&mut self) -> bool {
+        let Some(tab) = self.tab_mut() else { return false };
+        tab.view.stop_fling()
     }
 
     /// A trackpad's scroll by (dx, dy) content points, as `Tab::wheel` takes it; true as for

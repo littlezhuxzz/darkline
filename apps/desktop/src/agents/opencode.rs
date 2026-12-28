@@ -48,6 +48,9 @@ pub enum Status {
     Connected { projects: usize },
     /// The registered port isn't OpenCode's process running as this user.
     NotOurs,
+    /// On HarmonyOS, loopback ownership can't be verified across sandboxes: wait for explicit user trust.
+    #[cfg(target_env = "ohos")]
+    NeedsTrust { url: String, pid: Option<u32>, source: PathBuf },
 }
 
 /// What the person started from Settings: Update OpenCode (`opencode upgrade`, then the server
@@ -72,6 +75,9 @@ struct State {
     /// The installed command's version (`opencode --version`), when it was found: a background
     /// server keeps running its old version after the command is updated.
     installed: Option<String>,
+    /// The `service.json` path last discovered (cached so Settings never touches disk).
+    #[cfg(target_env = "ohos")]
+    active_source: Option<PathBuf>,
     job: Job,
 }
 
@@ -80,7 +86,128 @@ struct Project {
     closer: Option<reader_mcp::ws::Closer>,
 }
 
-static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(|| Mutex::new(State { status: Status::Unknown, projects: HashMap::new(), events: None, installed: None, job: Job::Idle }));
+static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(|| {
+    Mutex::new(State {
+        status: Status::Unknown,
+        projects: HashMap::new(),
+        events: None,
+        installed: None,
+        #[cfg(target_env = "ohos")]
+        active_source: None,
+        job: Job::Idle,
+    })
+});
+
+#[cfg(target_env = "ohos")]
+const STATE_SERVICE_FILE: &str = "agents.opencode.service_file";
+#[cfg(target_env = "ohos")]
+const STATE_TRUSTED_URL: &str = "agents.opencode.ohos_trusted_url";
+#[cfg(target_env = "ohos")]
+const OHOS_SHARED_HOME: &str = "/storage/Users/currentUser";
+
+#[cfg(target_env = "ohos")]
+#[derive(Default)]
+struct OhosPrefs {
+    loaded: bool,
+    service_file: Option<PathBuf>,
+    trusted_url: Option<String>,
+}
+
+#[cfg(target_env = "ohos")]
+static OHOS_PREFS: std::sync::LazyLock<Mutex<OhosPrefs>> = std::sync::LazyLock::new(|| Mutex::new(OhosPrefs::default()));
+
+#[cfg(target_env = "ohos")]
+fn ohos_prefs() -> std::sync::MutexGuard<'static, OhosPrefs> {
+    let mut p = OHOS_PREFS.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.loaded {
+        let st = crate::config::state();
+        p.service_file = st.get::<String>(STATE_SERVICE_FILE).filter(|s| !s.is_empty()).map(PathBuf::from);
+        p.trusted_url = st.get::<String>(STATE_TRUSTED_URL).filter(|s| !s.is_empty());
+        p.loaded = true;
+    }
+    p
+}
+
+#[cfg(target_env = "ohos")]
+pub fn service_file() -> Option<PathBuf> {
+    ohos_prefs().service_file.clone()
+}
+
+#[cfg(target_env = "ohos")]
+pub fn active_source() -> Option<PathBuf> {
+    state().active_source.clone()
+}
+
+#[cfg(target_env = "ohos")]
+fn set_active_source(path: Option<PathBuf>) {
+    let mut st = state();
+    if st.active_source != path {
+        st.active_source = path;
+        NEWS.store(true, Ordering::Relaxed);
+        crate::ocr::wake();
+    }
+}
+
+#[cfg(target_env = "ohos")]
+pub fn set_service_file(path: Option<PathBuf>) {
+    let raw = path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Err(e) = crate::config::state().set(STATE_SERVICE_FILE, &raw) {
+        tracing::warn!("opencode: can't save service_file preference: {e}");
+    }
+    ohos_prefs().service_file = path.clone();
+    set_active_source(path);
+    changed();
+    if super::pref(super::PREF_OPENCODE) {
+        connect();
+    } else {
+        refresh();
+    }
+}
+
+#[cfg(target_env = "ohos")]
+pub fn trusted_url() -> Option<String> {
+    ohos_prefs().trusted_url.clone()
+}
+
+#[cfg(target_env = "ohos")]
+pub fn trust_url(url: &str) {
+    let url = url.trim().trim_end_matches('/').to_string();
+    if url.is_empty() {
+        return;
+    }
+    if let Err(e) = crate::config::state().set(STATE_TRUSTED_URL, &url) {
+        tracing::warn!("opencode: can't save trusted_url preference: {e}");
+    }
+    ohos_prefs().trusted_url = Some(url.clone());
+    tracing::info!("opencode: user trusted loopback origin {url}");
+    changed();
+}
+
+#[cfg(target_env = "ohos")]
+pub fn revoke_trust() {
+    if let Err(e) = crate::config::state().set(STATE_TRUSTED_URL, "") {
+        tracing::warn!("opencode: can't clear trusted_url preference: {e}");
+    }
+    ohos_prefs().trusted_url = None;
+    tracing::info!("opencode: user revoked loopback trust");
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let mut st = state();
+    for (_, p) in st.projects.drain() {
+        if let Some(c) = p.closer {
+            c.close();
+        }
+    }
+    if let Some(e) = st.events.take() {
+        let _ = e.shutdown(std::net::Shutdown::Both);
+    }
+    drop(st);
+    changed();
+    if super::pref(super::PREF_OPENCODE) {
+        connect();
+    } else {
+        refresh();
+    }
+}
 /// Bumped by start and stop: a thread from an older start stops at its next turn.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static NEWS: AtomicBool = AtomicBool::new(false);
@@ -153,9 +280,14 @@ pub fn refresh() {
             return;
         }
         let status = if !installed() {
+            #[cfg(target_env = "ohos")]
+            set_active_source(None);
             Status::NotInstalled
         } else {
-            match discover().and_then(|svc| verified(&svc).ok()).and_then(|(server, _)| version(&server).ok()) {
+            let found = discover_with_path();
+            #[cfg(target_env = "ohos")]
+            set_active_source(found.as_ref().map(|(p, _)| p.clone()));
+            match found.and_then(|(path, svc)| verified(&svc, &path).ok()).and_then(|(server, _)| version(&server).ok()) {
                 // Off, so this only tells Settings whether Connect would work.
                 Some(v) if !new_enough(&v) => Status::TooOld(v),
                 _ => Status::Off,
@@ -338,9 +470,18 @@ fn run(generation: u64) {
 
 /// Follow OpenCode until it goes; why not, with what Settings says.
 fn follow(generation: u64) -> Result<(), (Status, String)> {
-    let svc = discover().ok_or_else(|| (if installed() { Status::NotRunning } else { Status::NotInstalled }, "no registration".to_string()))?;
-    let (server, _) = verified(&svc).map_err(|s| (s, format!("the listener at {} isn't the registered process", svc.url)))?;
-    let v = version(&server).map_err(|e| (Status::NotRunning, format!("/api/info: {e}")))?;
+    let Some((source, svc)) = discover_with_path() else {
+        #[cfg(target_env = "ohos")]
+        set_active_source(None);
+        return Err((if installed() { Status::NotRunning } else { Status::NotInstalled }, "no registration".to_string()));
+    };
+    #[cfg(target_env = "ohos")]
+    set_active_source(Some(source.clone()));
+    let (server, _) = verified(&svc, &source).map_err(|s| (s, format!("the listener at {} isn't verified", svc.url)))?;
+    let v = version(&server).map_err(|e| {
+        tracing::info!("opencode: /api/info failed for {}: {e}", server_origin(&server));
+        (Status::NotRunning, format!("/api/info: {e}"))
+    })?;
     if !new_enough(&v) {
         return Err((Status::TooOld(v.clone()), format!("version {v}")));
     }
@@ -472,17 +613,41 @@ fn encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// The server, once its port is checked to be the registered process running as this user.
-fn verified(svc: &Service) -> Result<(Server, String), Status> {
+fn server_origin(server: &Server) -> String {
+    let host = if server.host == "::1" { "[::1]" } else { server.host.as_str() };
+    format!("http://{host}:{}", server.port)
+}
+
+/// The server, once its port is checked to be the registered process running as this user (or, on
+/// HarmonyOS where cross-sandbox listener ownership cannot be read, explicitly trusted by the user).
+fn verified(svc: &Service, source: &Path) -> Result<(Server, String), Status> {
     let auth = svc.password.as_ref().map(|p| {
         use base64::Engine;
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("opencode:{p}")))
     });
     let server = Server::loopback(&svc.url, auth).ok_or(Status::NotOurs)?;
     if !super::peer::listener_is_ours(server.port, svc.pid) {
-        // Nothing there (OpenCode quit and its file stayed) reads as not running; a listener
-        // that isn't its process isn't sent anything.
-        return Err(if std::net::TcpStream::connect(("127.0.0.1", server.port)).is_ok() { Status::NotOurs } else { Status::NotRunning });
+        let origin = server_origin(&server);
+        if let Err(e) = server.connect(Some(Duration::from_secs(2))) {
+            // Nothing there (OpenCode quit and its file stayed, or sandbox blocks loopback) reads as not running.
+            tracing::info!("opencode: loopback connect to {origin} failed: {e}");
+            return Err(Status::NotRunning);
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            if trusted_url().as_deref() == Some(origin.as_str()) {
+                tracing::info!("opencode: connecting to user-trusted loopback {origin} from {}", source.display());
+                return Ok((server, svc.url.clone()));
+            }
+            tracing::info!("opencode: loopback {origin} reachable from {} (pid {:?}), awaiting user trust", source.display(), svc.pid);
+            return Err(Status::NeedsTrust { url: origin, pid: svc.pid, source: source.to_path_buf() });
+        }
+        // A listener that isn't its process isn't sent anything.
+        #[cfg(not(target_env = "ohos"))]
+        {
+            let _ = (origin, source);
+            return Err(Status::NotOurs);
+        }
     }
     Ok((server, svc.url.clone()))
 }
@@ -506,6 +671,13 @@ pub fn new_enough(v: &str) -> bool {
 
 /// OpenCode on this machine: its command, its config folder, or a registration.
 pub fn installed() -> bool {
+    #[cfg(target_env = "ohos")]
+    {
+        let shared = Path::new(OHOS_SHARED_HOME);
+        if service_file().is_some() || shared.join(".config/opencode").is_dir() || shared.join(".local/state/opencode").is_dir() {
+            return true;
+        }
+    }
     binary().is_some() || home().is_some_and(|h| h.join(".config/opencode").is_dir()) || discover().is_some()
 }
 
@@ -514,7 +686,17 @@ pub fn installed() -> bool {
 pub fn binary() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "opencode.exe" } else { "opencode" };
     let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    let usual = home().into_iter().flat_map(|h| [h.join(".opencode/bin"), h.join(".local/bin"), h.join(".bun/bin")]).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    let mut usual: Vec<PathBuf> = home().into_iter().flat_map(|h| [h.join(".opencode/bin"), h.join(".local/bin"), h.join(".bun/bin")]).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)).collect();
+    #[cfg(target_env = "ohos")]
+    {
+        let shared = Path::new(OHOS_SHARED_HOME);
+        usual.extend([
+            shared.join(".harmonybrew/bin"),
+            shared.join(".opencode/bin"),
+            shared.join(".local/bin"),
+            shared.join(".bun/bin"),
+        ]);
+    }
     path.into_iter().chain(usual).map(|d| d.join(exe)).find(|p| p.is_file())
 }
 
@@ -525,19 +707,63 @@ fn home() -> Option<PathBuf> {
 /// The registration, where OpenCode's clients look (OpenCode desktop's `local_service.rs`):
 /// `<state>/opencode/service.json` (`<state>` is `XDG_STATE_HOME`, else `~/.local/state` on
 /// every platform), `service-local.json` there for its desktop's local channel, then the CLI's
-/// own config (`OPENCODE_CONFIG_DIR`, else `<config>/opencode/service.json`).
+/// own config (`OPENCODE_CONFIG_DIR`, else `<config>/opencode/service.json`). On HarmonyOS, a
+/// user-picked file takes priority and `/storage/Users/currentUser` is also probed because
+/// `rune_ohos_set_app_dirs` redirects unset `HOME` and `XDG_STATE_HOME` into the app sandbox.
 pub fn discover() -> Option<Service> {
+    discover_with_path().map(|(_, s)| s)
+}
+
+pub fn discover_with_path() -> Option<(PathBuf, Service)> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = home();
     let state = var("XDG_STATE_HOME").or_else(|| home.as_ref().map(|h| h.join(".local").join("state")));
     let config = var("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
     let local = std::env::var("OPENCODE_DESKTOP_SERVER_CHANNEL").is_ok_and(|c| c == "local");
-    let candidates = [
-        state.map(|d| d.join("opencode").join(if local { "service-local.json" } else { "service.json" })),
-        var("OPENCODE_CONFIG_DIR").map(|d| d.join("service.json")),
-        config.map(|d| d.join("opencode").join("service.json")),
-    ];
-    candidates.into_iter().flatten().find_map(|p| parse(&std::fs::read_to_string(p).ok()?))
+    let reg_name = if local { "service-local.json" } else { "service.json" };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    #[cfg(target_env = "ohos")]
+    if let Some(manual) = service_file() {
+        push_unique(manual);
+    }
+    if let Some(d) = state {
+        push_unique(d.join("opencode").join(reg_name));
+    }
+    if let Some(d) = var("OPENCODE_CONFIG_DIR") {
+        push_unique(d.join("service.json"));
+    }
+    if let Some(d) = config {
+        push_unique(d.join("opencode").join("service.json"));
+    }
+    #[cfg(target_env = "ohos")]
+    {
+        let shared = Path::new(OHOS_SHARED_HOME);
+        push_unique(shared.join(".local").join("state").join("opencode").join(reg_name));
+        push_unique(shared.join(".config").join("opencode").join("service.json"));
+    }
+    for p in candidates {
+        match std::fs::read_to_string(&p) {
+            Ok(text) => match parse(&text) {
+                Some(svc) => {
+                    tracing::info!("opencode: discovered {} (url={}, pid={:?})", p.display(), svc.url, svc.pid);
+                    return Some((p, svc));
+                }
+                None => tracing::debug!("opencode: {} has no usable url/port", p.display()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!("opencode: {} not found", p.display());
+            }
+            Err(e) => {
+                tracing::info!("opencode: can't read {}: {e}", p.display());
+            }
+        }
+    }
+    None
 }
 
 /// A registration (`url`, `password`, `pid`) or the CLI's config (`hostname`, `port`).

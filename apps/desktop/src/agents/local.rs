@@ -47,12 +47,38 @@ fn changed() {
     crate::ocr::wake();
 }
 
+#[cfg(all(unix, feature = "scanner"))]
+fn agents_state_dir(id: &str) -> Option<PathBuf> {
+    reader_scan::lock::state_dir(id)?.parent().map(|p| p.join("agents"))
+}
+
+#[cfg(all(unix, not(feature = "scanner")))]
+fn agents_state_dir(id: &str) -> Option<PathBuf> {
+    if let Some(d) = crate::app::app_dirs() {
+        return Some(d.cache().join("agents"));
+    }
+    std::env::var_os("XDG_STATE_HOME")
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(d).join(id).join("agents"))
+}
+
+#[cfg(all(unix, feature = "scanner"))]
+fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    reader_scan::lock::private_dir(dir)
+}
+
+#[cfg(all(unix, not(feature = "scanner")))]
+fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    reader_core::private::dir(dir)
+}
+
 /// The folder the socket is in: this user's runtime folder on Linux, else the app's cache folder.
 #[cfg(unix)]
 pub fn socket_path() -> Option<PathBuf> {
     let id = crate::brand::BUNDLE_ID;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty() && cfg!(target_os = "linux")).map(|d| PathBuf::from(d).join(id));
-    let dir = runtime.or_else(|| reader_scan::lock::state_dir(id)?.parent().map(|p| p.join("agents")))?;
+    let dir = runtime.or_else(|| agents_state_dir(id))?;
     Some(dir.join("mcp.sock"))
 }
 
@@ -85,7 +111,9 @@ pub fn stop() {
     if !ON.swap(false, Ordering::SeqCst) {
         return;
     }
-    #[cfg(unix)]
+    #[cfg(target_env = "ohos")]
+    ohos_http::stop();
+    #[cfg(all(unix, not(target_env = "ohos")))]
     if let Some(p) = socket_path() {
         let _ = std::fs::remove_file(&p);
         // Wake the accept, which then sees it's off.
@@ -101,6 +129,26 @@ pub fn stop() {
     changed();
 }
 
+#[cfg(target_env = "ohos")]
+pub fn endpoint_url() -> Option<String> {
+    ohos_http::endpoint_url()
+}
+
+#[cfg(target_env = "ohos")]
+pub fn bearer_url() -> Option<String> {
+    ohos_http::bearer_url()
+}
+
+#[cfg(target_env = "ohos")]
+pub fn last_error() -> Option<String> {
+    ohos_http::last_error()
+}
+
+#[cfg(target_env = "ohos")]
+pub fn rotate_token() {
+    ohos_http::rotate_token();
+}
+
 /// One connection: served as its own session, until it closes.
 fn serve_one<R: std::io::Read, W: Write + Send>(reader: R, writer: W, close: Close) {
     let n = CONNECTIONS.fetch_add(1, Ordering::SeqCst) + 1;
@@ -112,13 +160,18 @@ fn serve_one<R: std::io::Read, W: Write + Send>(reader: R, writer: W, close: Clo
     changed();
 }
 
-#[cfg(unix)]
+#[cfg(target_env = "ohos")]
+fn listen() -> std::io::Result<()> {
+    ohos_http::listen()
+}
+
+#[cfg(all(unix, not(target_env = "ohos")))]
 fn listen() -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     let path = socket_path().ok_or_else(|| std::io::Error::other("no folder for the socket"))?;
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder for the socket"))?;
-    reader_scan::lock::private_dir(dir)?;
+    ensure_private_dir(dir)?;
     // A socket left by a crash; anything else there isn't ours to replace.
     if let Ok(m) = std::fs::symlink_metadata(&path) {
         use std::os::unix::fs::FileTypeExt;
@@ -173,6 +226,651 @@ fn listen() -> std::io::Result<()> {
 #[cfg(not(any(unix, windows)))]
 fn listen() -> std::io::Result<()> {
     Err(std::io::Error::other("not on this system"))
+}
+
+// ---- HarmonyOS loopback Streamable HTTP transport ----
+
+#[cfg(target_env = "ohos")]
+mod ohos_http {
+    use super::{CONNECTIONS, Live, ON, OPEN, changed};
+    use reader_mcp::{Incoming, Limits, Outgoing, Received, Transport};
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    const STATE_PORT: &str = "agents.local.ohos_port";
+    const STATE_TOKEN: &str = "agents.local.ohos_token";
+    const MAX_HEAD: usize = 64 << 10;
+    const MAX_SESSIONS: usize = 16;
+    const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
+    const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+    #[derive(Default)]
+    struct HttpState {
+        loaded: bool,
+        saved_port: Option<u16>,
+        active_port: Option<u16>,
+        token: Option<String>,
+        last_error: Option<String>,
+    }
+
+    static HTTP: LazyLock<Mutex<HttpState>> = LazyLock::new(|| Mutex::new(HttpState::default()));
+    static SESSIONS: LazyLock<Mutex<HashMap<String, SessionHandle>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    struct SessionHandle {
+        conn_id: u64,
+        tx: Sender<String>,
+        pending: Arc<Mutex<HashMap<String, Sender<String>>>>,
+        alive: Arc<AtomicBool>,
+        last_used: Instant,
+    }
+
+    struct ChannelRx {
+        rx: Receiver<String>,
+        max: usize,
+        alive: Arc<AtomicBool>,
+    }
+
+    struct ChannelTx {
+        pending: Arc<Mutex<HashMap<String, Sender<String>>>>,
+        alive: Arc<AtomicBool>,
+    }
+
+    struct ChannelTransport {
+        rx: Receiver<String>,
+        pending: Arc<Mutex<HashMap<String, Sender<String>>>>,
+        alive: Arc<AtomicBool>,
+    }
+
+    impl Transport for ChannelTransport {
+        type Rx = ChannelRx;
+        type Tx = ChannelTx;
+        fn split(self, max_message: usize) -> (ChannelRx, ChannelTx) {
+            (
+                ChannelRx { rx: self.rx, max: max_message, alive: self.alive.clone() },
+                ChannelTx { pending: self.pending, alive: self.alive },
+            )
+        }
+    }
+
+    impl Incoming for ChannelRx {
+        fn recv(&mut self) -> Option<Received> {
+            if !self.alive.load(Ordering::Acquire) {
+                return None;
+            }
+            let msg = self.rx.recv().ok()?;
+            if !self.alive.load(Ordering::Acquire) {
+                return None;
+            }
+            if msg.len() > self.max {
+                Some(Received::TooLong)
+            } else {
+                Some(Received::Message(msg))
+            }
+        }
+    }
+
+    impl Outgoing for ChannelTx {
+        fn send(&self, msg: &str) -> bool {
+            if !self.alive.load(Ordering::Acquire) {
+                return false;
+            }
+            // Match JSON-RPC replies strictly by canonical `id`; ignore server-initiated requests
+            // (e.g. `roots/list`) and notifications when answering a synchronous HTTP POST.
+            if let Ok(v) = serde_json::from_str::<Value>(msg)
+                && v.get("method").is_none()
+                && let Some(id) = v.get("id")
+            {
+                let key = id.to_string();
+                if let Some(waiter) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) {
+                    let _ = waiter.send(msg.to_string());
+                }
+            }
+            true
+        }
+    }
+
+    fn http_state() -> std::sync::MutexGuard<'static, HttpState> {
+        let mut st = HTTP.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.loaded {
+            let prefs = crate::config::state();
+            st.saved_port = prefs.get::<u16>(STATE_PORT).filter(|&p| p > 0);
+            st.token = prefs.get::<String>(STATE_TOKEN).filter(|t| t.len() >= 32);
+            st.loaded = true;
+        }
+        st
+    }
+
+    fn random_hex(bytes: usize) -> std::io::Result<String> {
+        let mut buf = vec![0u8; bytes];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+        let mut out = String::with_capacity(bytes * 2);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for b in buf {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        Ok(out)
+    }
+
+    fn ensure_token() -> std::io::Result<String> {
+        if let Some(t) = http_state().token.clone() {
+            return Ok(t);
+        }
+        let token = random_hex(32)?;
+        if let Err(e) = crate::config::state().set(STATE_TOKEN, &token) {
+            tracing::warn!("local mcp: can't save token: {e}");
+        }
+        http_state().token = Some(token.clone());
+        Ok(token)
+    }
+
+    fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    pub(super) fn bearer_url() -> Option<String> {
+        let port = http_state().active_port?;
+        ON.load(Ordering::SeqCst).then(|| format!("http://127.0.0.1:{port}/mcp"))
+    }
+
+    pub(super) fn endpoint_url() -> Option<String> {
+        let st = http_state();
+        let port = st.active_port?;
+        let token = st.token.as_ref()?;
+        ON.load(Ordering::SeqCst).then(|| format!("http://127.0.0.1:{port}/mcp/{token}"))
+    }
+
+    pub(super) fn last_error() -> Option<String> {
+        http_state().last_error.clone()
+    }
+
+    pub(super) fn rotate_token() {
+        let token = match random_hex(32) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("local mcp: failed to generate new token: {e}");
+                http_state().last_error = Some(e.to_string());
+                changed();
+                return;
+            }
+        };
+        if let Err(e) = crate::config::state().set(STATE_TOKEN, &token) {
+            tracing::warn!("local mcp: can't save rotated token: {e}");
+        }
+        http_state().token = Some(token);
+        close_all_sessions();
+        tracing::info!("local mcp: rotated access token");
+        changed();
+    }
+
+    fn close_session(sid: &str) {
+        let removed = SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(sid);
+        if let Some(h) = removed {
+            h.alive.store(false, Ordering::Release);
+            h.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let conn_id = h.conn_id;
+            drop(h.tx);
+            OPEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| *k != conn_id);
+            changed();
+        }
+    }
+
+    fn close_all_sessions() {
+        let all: Vec<SessionHandle> = SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, v)| v).collect();
+        for h in all {
+            h.alive.store(false, Ordering::Release);
+            h.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let conn_id = h.conn_id;
+            drop(h.tx);
+            OPEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| *k != conn_id);
+        }
+        changed();
+    }
+
+    fn prune_sessions() {
+        let now = Instant::now();
+        let stale: Vec<String> = SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, h)| !h.alive.load(Ordering::Acquire) || now.duration_since(h.last_used) > SESSION_IDLE)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for sid in stale {
+            close_session(&sid);
+        }
+    }
+
+    fn create_session() -> std::io::Result<String> {
+        prune_sessions();
+        {
+            let map = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_SESSIONS
+                && let Some(oldest) = map.iter().min_by_key(|(_, h)| h.last_used).map(|(k, _)| k.clone())
+            {
+                drop(map);
+                close_session(&oldest);
+            }
+        }
+        let sid = random_hex(16)?;
+        let conn_id = CONNECTIONS.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = mpsc::channel::<String>();
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let sid_close = sid.clone();
+        OPEN.lock().unwrap_or_else(|e| e.into_inner()).push((conn_id, Box::new(move || close_session(&sid_close))));
+        SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            sid.clone(),
+            SessionHandle {
+                conn_id,
+                tx,
+                pending: pending.clone(),
+                alive: alive.clone(),
+                last_used: Instant::now(),
+            },
+        );
+        changed();
+        let sid_thread = sid.clone();
+        let spawned = std::thread::Builder::new().name("mcp-http-sess".into()).spawn(move || {
+            let live = Live::local(conn_id);
+            reader_mcp::serve(&live, ChannelTransport { rx, pending, alive }, &Limits::default());
+            close_session(&sid_thread);
+        });
+        if let Err(e) = spawned {
+            close_session(&sid);
+            return Err(e);
+        }
+        Ok(sid)
+    }
+
+    fn bind_listener() -> std::io::Result<(TcpListener, u16)> {
+        let preferred = http_state().saved_port;
+        let listener = match preferred {
+            Some(port) => match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::info!("local mcp: saved port {port} unavailable ({e}), picking a free port");
+                    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?
+                }
+            },
+            None => TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?,
+        };
+        let port = listener.local_addr()?.port();
+        if preferred != Some(port) {
+            if let Err(e) = crate::config::state().set(STATE_PORT, &port) {
+                tracing::warn!("local mcp: can't save port: {e}");
+            }
+            http_state().saved_port = Some(port);
+        }
+        Ok((listener, port))
+    }
+
+    pub(super) fn stop() {
+        let port = http_state().active_port.take();
+        if let Some(p) = port {
+            let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, p)), Duration::from_millis(250));
+        }
+        close_all_sessions();
+        changed();
+    }
+
+    pub(super) fn listen() -> std::io::Result<()> {
+        let token = match ensure_token() {
+            Ok(t) => t,
+            Err(e) => {
+                http_state().last_error = Some(e.to_string());
+                return Err(e);
+            }
+        };
+        let (listener, port) = match bind_listener() {
+            Ok(pair) => pair,
+            Err(e) => {
+                http_state().last_error = Some(e.to_string());
+                return Err(e);
+            }
+        };
+        {
+            let mut st = http_state();
+            st.active_port = Some(port);
+            st.last_error = None;
+        }
+        tracing::info!("local mcp: listening on http://127.0.0.1:{port}/mcp");
+        changed();
+        for stream in listener.incoming() {
+            if !ON.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(stream) = stream else { continue };
+            let token = token.clone();
+            let _ = std::thread::Builder::new().name("mcp-http-req".into()).spawn(move || {
+                handle_conn(stream, port, &token);
+            });
+        }
+        {
+            let mut st = http_state();
+            if st.active_port == Some(port) {
+                st.active_port = None;
+            }
+        }
+        close_all_sessions();
+        changed();
+        Ok(())
+    }
+
+    fn write_resp(mut stream: &TcpStream, status: &str, extra: &[(&str, &str)], content_type: Option<&str>, body: &[u8]) {
+        let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+        if let Some(ct) = content_type {
+            head.push_str(&format!("Content-Type: {ct}\r\n"));
+        }
+        for (k, v) in extra {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        if !body.is_empty() {
+            let _ = stream.write_all(body);
+        }
+        let _ = stream.flush();
+    }
+
+    fn read_line_capped(reader: &mut BufReader<TcpStream>, limit: usize) -> std::io::Result<String> {
+        let mut buf = Vec::new();
+        let n = reader.by_ref().take((limit + 1) as u64).read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            return Ok(String::new());
+        }
+        if buf.len() > limit {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "header too large"));
+        }
+        String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    fn read_chunked(reader: &mut BufReader<TcpStream>, max_len: usize) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::new();
+        loop {
+            let line = read_line_capped(reader, 1024).map_err(|_| "400 Bad Request")?;
+            let size_hex = line.trim().split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_hex, 16).map_err(|_| "400 Bad Request")?;
+            if size == 0 {
+                // Consume trailing headers until blank line.
+                loop {
+                    let tr = read_line_capped(reader, 4096).map_err(|_| "400 Bad Request")?;
+                    if tr.is_empty() || tr == "\r\n" || tr == "\n" {
+                        break;
+                    }
+                }
+                return Ok(out);
+            }
+            if out.len().saturating_add(size) > max_len {
+                return Err("413 Payload Too Large");
+            }
+            let start = out.len();
+            out.resize(start + size, 0);
+            reader.read_exact(&mut out[start..]).map_err(|_| "400 Bad Request")?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).map_err(|_| "400 Bad Request")?;
+        }
+    }
+
+    fn host_allowed(host: &str, port: u16) -> bool {
+        let h = host.trim().to_ascii_lowercase();
+        h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")
+    }
+
+    fn handle_conn(stream: TcpStream, port: u16, fallback_token: &str) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_nodelay(true);
+        let Ok(cloned) = stream.try_clone() else { return };
+        let mut reader = BufReader::new(cloned);
+
+        let Ok(req_line) = read_line_capped(&mut reader, 8192) else {
+            write_resp(&stream, "400 Bad Request", &[], Some("text/plain"), b"bad request");
+            return;
+        };
+        let mut parts = req_line.split_whitespace();
+        let (Some(method), Some(target), Some(_ver)) = (parts.next(), parts.next(), parts.next()) else {
+            return;
+        };
+        let path = target.split('?').next().unwrap_or(target);
+
+        let mut total_head = req_line.len();
+        let mut headers: Vec<(String, String)> = Vec::new();
+        loop {
+            let Ok(line) = read_line_capped(&mut reader, 16384) else {
+                write_resp(&stream, "400 Bad Request", &[], Some("text/plain"), b"bad header");
+                return;
+            };
+            total_head += line.len();
+            if total_head > MAX_HEAD {
+                write_resp(&stream, "431 Request Header Fields Too Large", &[], Some("text/plain"), b"headers too large");
+                return;
+            }
+            if line.is_empty() || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            }
+        }
+        let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+
+        if !header("host").is_some_and(|h| host_allowed(h, port)) {
+            write_resp(&stream, "403 Forbidden", &[], Some("text/plain"), b"forbidden host");
+            return;
+        }
+        if header("origin").is_some_and(|o| !o.trim().is_empty()) {
+            write_resp(&stream, "403 Forbidden", &[], Some("text/plain"), b"browser origins refused");
+            return;
+        }
+
+        let current_token = http_state().token.clone().unwrap_or_else(|| fallback_token.to_string());
+        let authed = if path == "/mcp" || path == "/mcp/" {
+            header("authorization")
+                .and_then(|a| a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")))
+                .is_some_and(|t| ct_eq(t.trim().as_bytes(), current_token.as_bytes()))
+        } else if let Some(rest) = path.strip_prefix("/mcp/") {
+            let path_tok = rest.trim_end_matches('/');
+            !path_tok.is_empty() && ct_eq(path_tok.as_bytes(), current_token.as_bytes())
+        } else {
+            write_resp(&stream, "404 Not Found", &[], Some("text/plain"), b"not found");
+            return;
+        };
+        if !authed {
+            write_resp(&stream, "401 Unauthorized", &[("WWW-Authenticate", "Bearer")], Some("text/plain"), b"unauthorized");
+            return;
+        }
+
+        match method {
+            "DELETE" => {
+                if let Some(sid) = header("mcp-session-id") {
+                    if SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(sid) {
+                        close_session(sid);
+                        write_resp(&stream, "204 No Content", &[], None, b"");
+                    } else {
+                        write_resp(&stream, "404 Not Found", &[], Some("text/plain"), b"session not found");
+                    }
+                } else {
+                    write_resp(&stream, "400 Bad Request", &[], Some("text/plain"), b"missing Mcp-Session-Id");
+                }
+                return;
+            }
+            "GET" | "HEAD" | "OPTIONS" => {
+                write_resp(&stream, "405 Method Not Allowed", &[("Allow", "POST, DELETE")], Some("text/plain"), b"method not allowed");
+                return;
+            }
+            "POST" => {}
+            _ => {
+                write_resp(&stream, "405 Method Not Allowed", &[("Allow", "POST, DELETE")], Some("text/plain"), b"method not allowed");
+                return;
+            }
+        }
+
+        if header("expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
+            let mut s = &stream;
+            let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = s.flush();
+        }
+
+        let max_msg = Limits::default().max_message;
+        let body = if header("transfer-encoding").is_some_and(|te| te.to_ascii_lowercase().contains("chunked")) {
+            match read_chunked(&mut reader, max_msg) {
+                Ok(b) => b,
+                Err(status) => {
+                    write_resp(&stream, status, &[], Some("text/plain"), b"invalid body");
+                    return;
+                }
+            }
+        } else {
+            let len = match header("content-length").and_then(|v| v.parse::<usize>().ok()) {
+                Some(n) => n,
+                None => {
+                    write_resp(&stream, "411 Length Required", &[], Some("text/plain"), b"length required");
+                    return;
+                }
+            };
+            if len > max_msg {
+                write_resp(&stream, "413 Payload Too Large", &[], Some("text/plain"), b"body too large");
+                return;
+            }
+            let mut b = vec![0u8; len];
+            if len > 0 && reader.read_exact(&mut b).is_err() {
+                write_resp(&stream, "400 Bad Request", &[], Some("text/plain"), b"incomplete body");
+                return;
+            }
+            b
+        };
+
+        let parsed: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}).to_string();
+                write_resp(&stream, "400 Bad Request", &[], Some("application/json; charset=utf-8"), err.as_bytes());
+                return;
+            }
+        };
+
+        let incoming_sid = header("mcp-session-id").map(str::to_string);
+        let sid = if let Some(existing) = incoming_sid {
+            let alive = {
+                let mut map = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(h) = map.get_mut(&existing) {
+                    if h.alive.load(Ordering::Acquire) {
+                        h.last_used = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if !alive {
+                write_resp(&stream, "404 Not Found", &[], Some("text/plain"), b"session not found");
+                return;
+            }
+            existing
+        } else {
+            match create_session() {
+                Ok(s) => s,
+                Err(e) => {
+                    let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32603, "message": e.to_string()}}).to_string();
+                    write_resp(&stream, "500 Internal Server Error", &[], Some("application/json; charset=utf-8"), err.as_bytes());
+                    return;
+                }
+            }
+        };
+
+        let session_hdr = [("Mcp-Session-Id", sid.as_str())];
+        match parsed {
+            Value::Object(_) => match dispatch_one(&sid, parsed) {
+                Ok(Some(reply_json)) => {
+                    write_resp(&stream, "200 OK", &session_hdr, Some("application/json; charset=utf-8"), reply_json.as_bytes());
+                }
+                Ok(None) => {
+                    write_resp(&stream, "202 Accepted", &session_hdr, None, b"");
+                }
+                Err((status, msg)) => {
+                    write_resp(&stream, status, &session_hdr, Some("text/plain"), msg.as_bytes());
+                }
+            },
+            Value::Array(items) => {
+                let mut replies = Vec::new();
+                for item in items {
+                    match dispatch_one(&sid, item) {
+                        Ok(Some(r)) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&r) {
+                                replies.push(v);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err((status, msg)) => {
+                            write_resp(&stream, status, &session_hdr, Some("text/plain"), msg.as_bytes());
+                            return;
+                        }
+                    }
+                }
+                if replies.is_empty() {
+                    write_resp(&stream, "202 Accepted", &session_hdr, None, b"");
+                } else {
+                    let out = Value::Array(replies).to_string();
+                    write_resp(&stream, "200 OK", &session_hdr, Some("application/json; charset=utf-8"), out.as_bytes());
+                }
+            }
+            _ => {
+                let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "invalid request"}}).to_string();
+                write_resp(&stream, "400 Bad Request", &session_hdr, Some("application/json; charset=utf-8"), err.as_bytes());
+            }
+        }
+    }
+
+    fn dispatch_one(sid: &str, msg: Value) -> Result<Option<String>, (&'static str, &'static str)> {
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let waiter_key = msg.get("id").filter(|_| !method.is_empty()).map(Value::to_string);
+        let (tx, pending, reply_rx) = {
+            let mut map = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(h) = map.get_mut(sid) else { return Err(("404 Not Found", "session not found")) };
+            h.last_used = Instant::now();
+            let reply_rx = waiter_key.as_ref().map(|k| {
+                let (rtx, rrx) = mpsc::channel::<String>();
+                h.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(k.clone(), rtx);
+                rrx
+            });
+            (h.tx.clone(), h.pending.clone(), reply_rx)
+        };
+        if tx.send(msg.to_string()).is_err() {
+            if let Some(k) = waiter_key {
+                pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
+            }
+            close_session(sid);
+            return Err(("503 Service Unavailable", "session closed"));
+        }
+        let Some(rx) = reply_rx else {
+            return Ok(None);
+        };
+        match rx.recv_timeout(CALL_TIMEOUT) {
+            Ok(reply) => Ok(Some(reply)),
+            Err(_) => {
+                if let Some(k) = waiter_key {
+                    pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
+                }
+                Err(("504 Gateway Timeout", "request timed out"))
+            }
+        }
+    }
 }
 
 // ---- The bridge (`--mcp`) ----
@@ -527,13 +1225,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("reader-mcp-dir-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        reader_scan::lock::private_dir(&dir).unwrap();
+        super::ensure_private_dir(&dir).unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         // A link planted where the folder goes is refused.
         let link = std::env::temp_dir().join(format!("reader-mcp-link-{}", std::process::id()));
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&dir, &link).unwrap();
-        assert!(reader_scan::lock::private_dir(&link).is_err());
+        assert!(super::ensure_private_dir(&link).is_err());
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -91,7 +91,7 @@ impl Default for Ocr {
         let (tx, events) = channel();
         // One engine for both workers (built on first use), and the cache in the app's cache folder.
         let engine: Arc<Mutex<Option<Result<OcrEngine, String>>>> = Arc::default();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
         crate::ocr_models::set_engine(engine.clone());
         let dir = crate::app::app_dirs().map(|d| d.cache().join("ocr"));
         let cache = dir.clone().map(|d| OcrCache::new(d, OcrCache::DEFAULT_MAX_BYTES));
@@ -347,8 +347,8 @@ fn worker(
         let event = match if force { Ok(true) } else { doc.ocr_regions(page).map(|r| !r.is_empty()) } {
             Ok(false) => Event::Nothing(key),
             Ok(true) => {
-                // Windows and Linux: PP-OCR's models come with the first scan that needs them.
-                #[cfg(any(windows, target_os = "linux"))]
+                // Windows and desktop Linux: PP-OCR's models come with the first scan that needs them.
+                #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
                 crate::ocr_models::needed();
                 // Without a recogniser the page isn't started (no "Recognising…" pill).
                 let generation = ENGINE_GEN.load(Ordering::Acquire);
@@ -460,9 +460,9 @@ pub(crate) fn bundled_dirs() -> Vec<PathBuf> {
 /// `None`: reader-ocr looks in `$READER_OCR_MODELS` or `~/.cache/reader-ocr/models`. On macOS
 /// Apple Vision needs no models.
 fn models_dir() -> Option<PathBuf> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
     return crate::ocr_models::found();
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, all(target_os = "linux", not(target_env = "ohos")))))]
     bundled_dirs().into_iter().find(|d| d.is_dir())
 }
 
@@ -611,7 +611,7 @@ pub fn recognize_page(s: &mut App) {
         cv.notify_all();
     }
     s.ocr.state.insert(key, State::Queued);
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
     crate::ocr_models::needed();
     doc.hash_file_in_background();
     wake();

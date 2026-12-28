@@ -37,7 +37,7 @@ fn system(uri: &str) -> Result<(), String> {
     if NSWorkspace::sharedWorkspace().openURL(&url) { Ok(()) } else { Err("no application opens it".into()) }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn system(uri: &str) -> Result<(), String> {
     let uri = uri.to_string();
     // Off the UI thread: the portal asks which application to use the first time.
@@ -50,7 +50,7 @@ fn system(uri: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn portal(uri: &str) -> zbus::Result<()> {
     let conn = zbus::blocking::Connection::session()?;
     let options: std::collections::HashMap<&str, zbus::zvariant::Value> = std::collections::HashMap::new();
@@ -93,7 +93,13 @@ fn system(uri: &str) -> Result<(), String> {
     rune::web::open_url(uri).map_err(|e| format!("{e:?}"))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows", target_arch = "wasm32")))]
+#[cfg(target_env = "ohos")]
+fn system(uri: &str) -> Result<(), String> {
+    rune::__ohos::open_url(uri);
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_env = "ohos", target_os = "windows", target_arch = "wasm32")))]
 fn system(_uri: &str) -> Result<(), String> {
     Err("opening links isn't supported here yet".into())
 }

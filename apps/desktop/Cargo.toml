@@ -33,7 +33,7 @@ threads = ["reader-core/threads", "reader-ops/threads", "reader-export/threads",
 # Files by their paths: the Open and Save dialogs, recent files, the session, recovery journals,
 # the settings file, the log file, images saved beside an export, being the default PDF reader.
 # Without it files come and go as handles (the browser's file picker, drops and downloads).
-fs = ["rune/native-file-dialog", "reader-export/files"]
+fs = ["reader-export/files"]
 # Text the document's fonts and the standard ones can't draw, in the system's fonts.
 system-fonts = ["reader-core/system-fonts", "reader-ops/system-fonts", "reader-rune-view/system-fonts"]
 # Text recognition: Apple Vision, Windows OCR, PP-OCR with models on disk (src/ocr.rs).
@@ -44,7 +44,7 @@ printing = []
 scanner = ["dep:reader-scan"]
 # Agents in the window: the MCP socket, the CLI's bridge, the WebSocket to OpenCode (src/agents).
 # Their scan tool drives the scanner; they open files by their paths.
-agents = ["dep:reader-mcp", "dep:base64", "scanner", "fs"]
+agents = ["dep:reader-mcp", "dep:base64", "fs"]
 # Updates from Anomaly's release service (src/updater): its own thread, files on disk.
 updates = ["threads", "fs", "dep:reader-release"]
 
@@ -108,7 +108,7 @@ reader-release = { path = "../../crates/release", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))'.dependencies]
 reader-plugins = { path = "../../crates/plugins", features = ["engine"] }
 # SVG artwork placed as PDF vectors (reader-ops): off in the browser, where usvg is ~400 KB of
 # app_bg.wasm. The base dependency above keeps every other feature as the wasm build has them.
@@ -121,6 +121,14 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "892bf014b868f1ff94fcc
     "accessibility", "audio-decode", "dbus", "desktop-shell", "hunspell", "macos-standard-menus",
     "metal-backend", "metal-wgsl-compiler", "ogg-audio", "svg", "svg-raster", "tooling",
     "wayland-csd-title", "windows-media", "x11",
+] }
+
+# HarmonyOS: keep pure-Rust plugins engine and SVG artwork, drop desktop Linux dbus/x11/wayland/audio/at-spi.
+[target.'cfg(target_env = "ohos")'.dependencies]
+reader-plugins = { path = "../../crates/plugins", features = ["engine"] }
+reader-ops = { path = "../../crates/ops", default-features = false, features = ["svg"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "892bf014b868f1ff94fcc1f7cd89a0034f00f3ae", default-features = false, features = [
+    "audio-decode", "desktop-shell", "hunspell", "svg", "svg-raster",
 ] }
 
 # The browser: the File and FileSystemFileHandle reads and writes Rune's file handles make are
@@ -174,13 +182,15 @@ objc2-app-kit = { version = "0.3", features = ["std", "objc2-core-foundation", "
 objc2-core-foundation = { version = "0.3", features = ["std", "CFData", "CFString", "CFURL", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3", features = ["std", "CGColorSpace", "CGContext", "CGDataProvider", "CGImage", "CGPDFDocument", "CGPDFPage"] }
 
-# Printing (src/print): the desktop portal's Print over D-Bus, parented on Wayland through
-# xdg-foreign on the window's own connection.
-[target.'cfg(target_os = "linux")'.dependencies]
 # Text recognition's models (src/ocr_models.rs), as on Windows: checked against their SHA-256, and
 # put where reader-ocr reads them (`default_models_dir`).
+[target.'cfg(target_os = "linux")'.dependencies]
 reader-ocr = { path = "../../crates/ocr" }
 sha2 = "0.11"
+
+# Printing (src/print): the desktop portal's Print over D-Bus, parented on Wayland through
+# xdg-foreign on the window's own connection.
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }

@@ -358,6 +358,7 @@ pub fn stop(s: &mut App) {
     let session = w.session.clone();
     s.agents.pointers = None;
     // Its scan stops (the pages so far kept).
+    #[cfg(feature = "scanner")]
     if s.agents.scanning.as_ref().is_some_and(|sc| sc.session == session) {
         crate::scan::agent_stop(s);
     }

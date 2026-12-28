@@ -126,8 +126,8 @@ pub struct State {
     color_open: bool,
     ink_open: bool,
     fill_open: bool,
-    /// What's being drawn: its page and its points (page space).
-    drawing: Option<(usize, Vec<[f64; 2]>)>,
+    /// What's being drawn: its page, its points (page space), and optional stylus pressures (0..1).
+    drawing: Option<Drawing>,
     /// The picked annotation: its page and object.
     pub picked: Option<(usize, Ref)>,
     /// The picked annotation being dragged: where the press was and how far it has moved.
@@ -187,6 +187,12 @@ impl Default for State {
             focus_note: false,
         }
     }
+}
+
+struct Drawing {
+    page: usize,
+    pts: Vec<[f64; 2]>,
+    pressures: Vec<Option<f64>>,
 }
 
 /// A drawing just turned, reshaped or moved, drawn as it now is over the page drawn without it
@@ -306,7 +312,7 @@ pub fn busy(s: &App) -> bool {
 
 fn markup(s: &App, shape: Shape) -> Markup {
     // Drawings, and text boxes (typed as a pen would write), take the drawing colour.
-    let lines = matches!(shape, Shape::Ink(_) | Shape::Square(_) | Shape::Circle(_) | Shape::Arrow(..) | Shape::Line { .. });
+    let lines = matches!(shape, Shape::Ink(_) | Shape::PressureInk(_) | Shape::Square(_) | Shape::Circle(_) | Shape::Arrow(..) | Shape::Line { .. });
     let i = if lines || matches!(shape, Shape::FreeText { .. }) { s.edit.mk.ink } else { s.edit.mk.color };
     let mut m = mark(shape, i);
     if lines {
@@ -750,6 +756,57 @@ pub fn click(s: &mut App, page: usize, pt: [f64; 2]) -> bool {
     found.is_some()
 }
 
+/// A pressure's share of the line's width, matching `reader_ops::edit::annots::pressed`.
+fn pressure_weight(p: f64) -> f64 {
+    if p.is_finite() { p.clamp(0.1, 1.0) } else { 1.0 }
+}
+
+/// A stylus's normalized contact pressure in `0..=1`, when the pointer carries one.
+fn pen_pressure(d: &Drag) -> Option<f64> {
+    if d.pointer_kind() != rune::PointerKind::Pen {
+        return None;
+    }
+    d.metrics()
+        .and_then(|m| m.pressure)
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .map(|p| f64::from(p.clamp(0.0, 1.0)))
+}
+
+/// Resolves optional per-point pressures into `0.1..=1.0` weights when any sample reported pressure.
+fn resolve_pressures(pressures: &[Option<f64>]) -> Option<Vec<f64>> {
+    let first = pressures.iter().position(Option::is_some)?;
+    let mut out = Vec::with_capacity(pressures.len());
+    let mut last = pressure_weight(pressures[first].unwrap_or(1.0));
+    for (i, p) in pressures.iter().enumerate() {
+        if let Some(v) = *p {
+            last = pressure_weight(v);
+        } else if i < first {
+            out.push(0.1);
+            continue;
+        }
+        out.push(last);
+    }
+    Some(out)
+}
+
+/// Draws a pressure-sensitive ink stroke as round-capped segments matching the PDF appearance stream.
+fn draw_pressure_stroke(mut d: Drawn, st: &[[f64; 3]], lw: f32, c: Color, z: f32) -> Drawn {
+    if st.is_empty() {
+        return d;
+    }
+    let zp = |q: &[f64; 3]| [q[0] as f32 * z, q[1] as f32 * z];
+    if st.len() == 1 {
+        let p = zp(&st[0]);
+        return d.segment(p, p, lw * pressure_weight(st[0][2]) as f32, LineCap::Round, c);
+    }
+    for seg in st.windows(2) {
+        let (a, b) = (seg[0], seg[1]);
+        let w = lw * ((pressure_weight(a[2]) + pressure_weight(b[2])) * 0.5) as f32;
+        d = d.segment(zp(&a), zp(&b), w, LineCap::Round, c);
+    }
+    d
+}
+
 fn page_point(s: &App, page: usize, d: &Drag) -> Option<[f64; 2]> {
     let tab = s.tab()?;
     let l = &tab.view.layout;
@@ -774,12 +831,14 @@ pub fn on_drag(s: &mut App, d: &mut Drag, alt: bool, shift: bool) -> bool {
         }
         return false;
     }
-    // The editor opens for a tool, or a press on an annotation (found in the shown document's
-    // listing, `hit`): opening it reads the file again, 17–49 ms on a 756- to 1,310-page document,
-    // which a press that only selects text shouldn't pay. A save closes it.
+    let is_pen = d.pointer_kind() == rune::PointerKind::Pen;
+    let is_eraser = is_pen && d.metrics().is_some_and(|m| m.eraser);
+    // The editor opens for a tool, a stylus stroke/erase, or a press on an annotation (found in
+    // the shown document's listing, `hit`): opening it reads the file again, 17–49 ms on a 756-
+    // to 1,310-page document, which a press that only selects text shouldn't pay. A save closes it.
     let under = tab.view.layout.to_page(Point::new(tab.view.scroll[0] + d.x, tab.view.scroll[1] + d.y)).0;
     if d.phase == Phase::Down && tab.edit.editor.is_none() {
-        if !busy(s) && page_point(s, under, d).and_then(|pt| hit(s, under, pt)).is_none() {
+        if !busy(s) && !is_pen && page_point(s, under, d).and_then(|pt| hit(s, under, pt)).is_none() {
             return false;
         }
         if super::editor(s).is_none() {
@@ -793,15 +852,38 @@ pub fn on_drag(s: &mut App, d: &mut Drag, alt: bool, shift: bool) -> bool {
     }
     let page = match (d.phase, &s.edit.mk.drawing, s.edit.mk.picked) {
         (Phase::Down, _, _) => under,
-        (_, Some((p, _)), _) => *p,
+        (_, Some(drawing), _) => drawing.page,
         (_, None, Some((p, _))) => p,
         _ => under,
     };
     let Some(pt) = page_point(s, page, d) else { return false };
+    if is_eraser {
+        if matches!(d.phase, Phase::Down | Phase::Move)
+            && let Some(r) = pick(s, page, pt)
+        {
+            if s.edit.mk.picked == Some((page, r)) {
+                s.edit.mk.picked = None;
+                s.edit.mk.note_open = false;
+                s.edit.mk.handling = None;
+            }
+            super::apply(s, Op::DeleteAnnots { items: vec![(page, r)] });
+        }
+        return true;
+    }
     if super::stamping::on_drag(s, page, pt, d) || super::sign::on_drag(s, page, pt, d) || super::picture::on_drag(s, page, pt, d) {
         return true;
     }
-    let tool = s.edit.mk.tool;
+    let mut tool = s.edit.mk.tool;
+    if is_pen && tool == Tool::Select {
+        // Only let the stylus grab an already-picked annotation's handle/edge; pressing over
+        // existing strokes must continue writing rather than popping up a selection box.
+        let on_handle = d.phase == Phase::Down
+            && (handle_at(s, page, pt).is_some()
+                || text_box_edge(s, page, pt).is_some());
+        if s.edit.mk.drawing.is_some() || (d.phase == Phase::Down && !on_handle) {
+            tool = Tool::Ink;
+        }
+    }
     match tool {
         Tool::Highlight | Tool::Underline | Tool::StrikeOut => false,
         Tool::Text => {
@@ -978,26 +1060,44 @@ pub fn on_drag(s: &mut App, d: &mut Drag, alt: bool, shift: bool) -> bool {
                     close_note(s);
                     s.edit.mk.picked = None;
                     (s.edit.mk.ink_open, s.edit.mk.fill_open) = (false, false);
-                    s.edit.mk.drawing = Some((page, vec![pt]));
+                    s.edit.mk.drawing = Some(Drawing {
+                        page,
+                        pts: vec![pt],
+                        pressures: vec![pen_pressure(d)],
+                    });
                 }
                 Phase::Move => {
-                    if let Some((_, pts)) = &mut s.edit.mk.drawing {
+                    if let Some(drawing) = &mut s.edit.mk.drawing {
                         match tool {
                             // A point at least half a point from the last one.
                             Tool::Ink => {
-                                if pts.last().is_none_or(|l| (l[0] - pt[0]).abs() + (l[1] - pt[1]).abs() > 0.5) {
-                                    pts.push(pt);
+                                let p = pen_pressure(d);
+                                if drawing.pts.last().is_none_or(|l| (l[0] - pt[0]).abs() + (l[1] - pt[1]).abs() > 0.5) {
+                                    drawing.pts.push(pt);
+                                    drawing.pressures.push(p);
+                                } else if let (Some(last_p), Some(p)) = (drawing.pressures.last_mut(), p) {
+                                    *last_p = Some(last_p.map_or(p, |prev| prev.max(p)));
                                 }
                             }
                             _ => {
-                                pts.truncate(1);
-                                pts.push(if shift { snapped(tool, pts[0], pt) } else { pt });
+                                drawing.pts.truncate(1);
+                                drawing.pts.push(if shift { snapped(tool, drawing.pts[0], pt) } else { pt });
+                                drawing.pressures.truncate(1);
                             }
                         }
                     }
                 }
                 Phase::Up => {
-                    if let Some((page, pts)) = s.edit.mk.drawing.take() {
+                    if let Some(mut drawing) = s.edit.mk.drawing.take() {
+                        if tool == Tool::Ink
+                            && !d.cancelled()
+                            && drawing.pts.last().is_none_or(|l| (l[0] - pt[0]).abs() + (l[1] - pt[1]).abs() > 0.5)
+                        {
+                            drawing.pts.push(pt);
+                            drawing.pressures.push(pen_pressure(d));
+                        }
+                        let page = drawing.page;
+                        let pts = drawing.pts;
                         let (a, b) = (pts[0], *pts.last().unwrap_or(&pts[0]));
                         let size = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
                         let r = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
@@ -1011,7 +1111,10 @@ pub fn on_drag(s: &mut App, d: &mut Drag, alt: bool, shift: bool) -> bool {
                             return true;
                         }
                         let shape = match tool {
-                            Tool::Ink => Some(Shape::Ink(vec![pts])),
+                            Tool::Ink => match resolve_pressures(&drawing.pressures) {
+                                Some(ws) => Some(Shape::PressureInk(vec![pts.into_iter().zip(ws).map(|(p, w)| [p[0], p[1], w]).collect()])),
+                                None => Some(Shape::Ink(vec![pts])),
+                            },
                             Tool::Rect if size > 2.0 => Some(Shape::Square(r)),
                             Tool::Ellipse if size > 2.0 && r[2] > r[0] && r[3] > r[1] => Some(Shape::Circle(r)),
                             Tool::Arrow if size > 4.0 => Some(Shape::Arrow(a, b)),
@@ -1758,15 +1861,22 @@ pub fn overlay(s: &App, i: usize, z: f32, k: &Kit, mut e: El) -> El {
     let (w, h) = (sz.w * z, sz.h * z);
     let mk = &s.edit.mk;
     e = super::redact::overlay(s, i, z, paper, e);
-    if let Some((p, pts)) = &mk.drawing
-        && *p == i
+    if let Some(drawing) = &mk.drawing
+        && drawing.page == i
     {
+        let pts = &drawing.pts;
         let c = as_written(color(mk.ink, false), tab.view.page_theme);
         let zp = |q: &[f64; 2]| [q[0] as f32 * z, q[1] as f32 * z];
         let lw = mk.width as f32 * z;
         let (a, b) = (zp(&pts[0]), zp(pts.last().unwrap_or(&pts[0])));
         let shape = match mk.tool {
-            Tool::Ink => Drawn::new().stroke(pts.iter().map(zp).collect::<Vec<_>>(), lw, c),
+            Tool::Ink | Tool::Select => match resolve_pressures(&drawing.pressures) {
+                Some(ws) => {
+                    let st: Vec<[f64; 3]> = pts.iter().zip(ws).map(|(p, w)| [p[0], p[1], w]).collect();
+                    draw_pressure_stroke(Drawn::new(), &st, lw, c, z)
+                }
+                None => Drawn::new().stroke(pts.iter().map(zp).collect::<Vec<_>>(), lw, c),
+            },
             Tool::Rect | Tool::Ellipse => {
                 let (p, q) = (pts[0], *pts.last().unwrap_or(&pts[0]));
                 let r = [p[0].min(q[0]), p[1].min(q[1]), p[0].max(q[0]), p[1].max(q[1])];
@@ -1927,7 +2037,7 @@ fn preview(m: &Markup, shape: &Shape, z: f32, theme: reader_core::PageTheme) -> 
     };
     match shape {
         Shape::Ink(st) => st.iter().fold(Drawn::new(), |d, s| d.stroke(s.iter().map(zp).collect::<Vec<_>>(), lw, c)),
-        Shape::PressureInk(st) => st.iter().fold(Drawn::new(), |d, s| d.stroke(s.iter().map(|q| zp(&[q[0], q[1]])).collect::<Vec<_>>(), lw, c)),
+        Shape::PressureInk(st) => st.iter().fold(Drawn::new(), |d, s| draw_pressure_stroke(d, s, lw, c, z)),
         Shape::Square(r) => closed(vec![zp(&[r[0], r[1]]), zp(&[r[2], r[1]]), zp(&[r[2], r[3]]), zp(&[r[0], r[3]])]),
         // 64 sides: smooth at any zoom a drawing is made at.
         Shape::Circle(r) => {
@@ -1945,7 +2055,7 @@ fn preview(m: &Markup, shape: &Shape, z: f32, theme: reader_core::PageTheme) -> 
 fn previewable(m: &Markup) -> bool {
     let shape = match &m.shape {
         Shape::Line { start_end, end_end, .. } => *start_end == annots::LineEnding::None && *end_end == annots::LineEnding::None,
-        s => matches!(s, Shape::Ink(_) | Shape::Square(_) | Shape::Circle(_) | Shape::Polygon(_) | Shape::Arrow(..)),
+        s => matches!(s, Shape::Ink(_) | Shape::PressureInk(_) | Shape::Square(_) | Shape::Circle(_) | Shape::Polygon(_) | Shape::Arrow(..)),
     };
     shape && m.dash.is_empty() && m.opacity >= 1.0
 }
@@ -2012,5 +2122,160 @@ pub fn pressed(s: &App, id: &str) -> bool {
         "sign" => super::sign::placing(s),
         "stamps" => super::stamping::placing(s),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tab::Tab;
+    use reader_core::Document;
+    use rune::{Env, PointerKind, PointerMetrics, Runtime};
+
+    fn test_app() -> App {
+        let mut s = crate::app::init_headless();
+        let mut tab = Tab::new(1, "stylus.pdf".into());
+        tab.doc = Some(Document::from_bytes(reader_ops::edit::blank_pdf(400.0, 600.0), None).unwrap());
+        s.tabs = vec![tab];
+        s.active = 0;
+        s.viewport = [400.0, 600.0];
+        s.canvas = [400.0, 600.0];
+        s.scale = 1.0;
+        crate::edit::editor(&mut s).unwrap();
+        crate::edit::show(&mut s, 0);
+        s
+    }
+
+    fn drag_view(s: &App, _cx: &mut rune::Cx<App>) -> El {
+        let _ = s;
+        el().key("page")
+            .size(400.0, 600.0)
+            .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| {
+                let mods = tx.mods();
+                on_drag(s, d, mods.alt, mods.shift);
+            })
+    }
+
+    #[test]
+    fn resolve_pressures_handles_missing_and_out_of_range_samples() {
+        assert_eq!(resolve_pressures(&[]), None);
+        assert_eq!(resolve_pressures(&[None, None]), None);
+        assert_eq!(resolve_pressures(&[Some(0.45)]), Some(vec![0.45]));
+        assert_eq!(
+            resolve_pressures(&[None, Some(0.05), Some(0.6), None, Some(1.5)]),
+            Some(vec![0.1, 0.1, 0.6, 0.6, 1.0]),
+        );
+    }
+
+    #[test]
+    fn stylus_preserves_pressure_and_draws_over_existing_strokes() {
+        let mut s = test_app();
+        s.edit.mk.ink = BLACK;
+        s.edit.mk.width = 5.0;
+        let expected_color = rgb(color(BLACK, false));
+        let mut rt = Runtime::new(s, drag_view, (400.0, 600.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        let left = rt.state.tab().unwrap().view.layout.lefts[0];
+        let top = rt.state.tab().unwrap().view.layout.tops[0];
+        let at = |x: f32, y: f32| (left + x, top + y);
+
+        // First stylus stroke in default Tool::Select mode with varying pressure.
+        let (x0, y0) = at(60.0, 80.0);
+        let (x1, y1) = at(120.0, 140.0);
+        let (x2, y2) = at(180.0, 200.0);
+        rt.pointer_down_with(x0, y0, PointerKind::Pen, 7, None);
+        rt.pointer_move_with(x1, y1, PointerKind::Pen, 7, Some(PointerMetrics::new().with_pressure(0.25)));
+        rt.pointer_move_with(x2, y2, PointerKind::Pen, 7, Some(PointerMetrics::new().with_pressure(0.85)));
+        rt.pointer_up_with(x2, y2, PointerKind::Pen, 7, None);
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.edit.mk.picked, None, "finishing a stroke must not select it");
+        assert!(rt.state.edit.mk.linger.is_some(), "pressure ink must linger while tiles refresh");
+        let list = {
+            let doc = &rt.state.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            annots::list(doc, 0).unwrap()
+        };
+        assert_eq!(list.len(), 1);
+        let m = list[0].markup.as_ref().unwrap();
+        for i in 0..3 {
+            assert!((m.color[i] - expected_color[i]).abs() < 1e-3, "pressure ink must use drawing ink color: {:?} vs {:?}", m.color, expected_color);
+        }
+        assert_eq!(m.width, 5.0, "pressure ink must use configured drawing width");
+        match &m.shape {
+            Shape::PressureInk(strokes) => {
+                assert_eq!(strokes.len(), 1);
+                let ps: Vec<f64> = strokes[0].iter().map(|p| p[2]).collect();
+                assert_eq!(ps, vec![0.1, 0.25, 0.85]);
+            }
+            other => panic!("expected PressureInk, got {other:?}"),
+        }
+
+        // Preview emits variable-width segments instead of a uniform polyline.
+        let d = preview(m, &m.shape, 1.0, reader_core::PageTheme::Original);
+        let widths: Vec<f32> = d.ops.iter().filter_map(|op| match op {
+            rune::shape::Op::Segment { width, .. } => Some(*width),
+            _ => None,
+        }).collect();
+        assert_eq!(widths.len(), 2);
+        assert!(widths[1] > widths[0] * 2.0, "expected segment widths to grow with pressure: {widths:?}");
+
+        // Second stylus stroke crossing right over the first stroke's body and bounding box.
+        let (ax, ay) = at(120.0, 140.0);
+        let (bx, by) = at(150.0, 100.0);
+        rt.pointer_down_with(ax, ay, PointerKind::Pen, 8, Some(PointerMetrics::new().with_pressure(0.4)));
+        rt.frame(0.0);
+        assert_eq!(rt.state.edit.mk.picked, None, "stylus down on existing stroke must not open selection box");
+        assert!(rt.state.edit.mk.drawing.is_some(), "stylus down on existing stroke must start drawing");
+        rt.pointer_move_with(bx, by, PointerKind::Pen, 8, Some(PointerMetrics::new().with_pressure(0.7)));
+        rt.pointer_up_with(bx, by, PointerKind::Pen, 8, Some(PointerMetrics::new().with_pressure(0.7)));
+        rt.frame(0.0);
+
+        let list = {
+            let doc = &rt.state.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            annots::list(doc, 0).unwrap()
+        };
+        assert_eq!(list.len(), 2, "second overlapping stylus stroke must be added");
+        assert!(matches!(list[1].markup.as_ref().unwrap().shape, Shape::PressureInk(_)));
+
+        // Mouse click on the stroke still selects it normally.
+        rt.pointer_down_with(ax, ay, PointerKind::Mouse, 0, None);
+        rt.pointer_up_with(ax, ay, PointerKind::Mouse, 0, None);
+        rt.frame(0.0);
+        assert!(rt.state.edit.mk.picked.is_some(), "mouse click should still pick an annotation");
+
+        // Stylus down inside an already-picked stroke (off its turn handle) starts drawing and clears picked.
+        rt.pointer_down_with(ax, ay, PointerKind::Pen, 9, Some(PointerMetrics::new().with_pressure(0.5)));
+        rt.frame(0.0);
+        assert_eq!(rt.state.edit.mk.picked, None);
+        assert!(rt.state.edit.mk.drawing.is_some());
+        rt.pointer_up_with(bx, by, PointerKind::Pen, 9, Some(PointerMetrics::new().with_pressure(0.5)));
+        rt.frame(0.0);
+        let list = {
+            let doc = &rt.state.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            annots::list(doc, 0).unwrap()
+        };
+        assert_eq!(list.len(), 3);
+    }
+
+    #[test]
+    fn pen_without_pressure_produces_uniform_ink() {
+        let s = test_app();
+        let mut rt = Runtime::new(s, drag_view, (400.0, 600.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        let left = rt.state.tab().unwrap().view.layout.lefts[0];
+        let top = rt.state.tab().unwrap().view.layout.tops[0];
+        rt.pointer_down_with(left + 40.0, top + 40.0, PointerKind::Pen, 3, None);
+        rt.pointer_move_with(left + 80.0, top + 80.0, PointerKind::Pen, 3, None);
+        rt.pointer_up_with(left + 80.0, top + 80.0, PointerKind::Pen, 3, None);
+        rt.frame(0.0);
+
+        let list = {
+            let doc = &rt.state.tab().unwrap().edit.editor.as_ref().unwrap().doc;
+            annots::list(doc, 0).unwrap()
+        };
+        assert_eq!(list.len(), 1);
+        assert!(matches!(list[0].markup.as_ref().unwrap().shape, Shape::Ink(_)));
     }
 }

@@ -134,9 +134,11 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
 }
 
 fn title(d: &Dialog) -> String {
-    match d.phase {
+    match &d.phase {
         Phase::Connecting => t::agents_connecting().to_string(),
         Phase::Connected(_) => t::agents_connected_title().to_string(),
+        #[cfg(target_env = "ohos")]
+        Phase::Failed(Why::Status(Status::NeedsTrust { .. })) => t::agents_trust_title().to_string(),
         Phase::Failed(_) => t::agents_connect_failed().to_string(),
     }
 }
@@ -147,6 +149,10 @@ fn reason(why: &Why) -> String {
         Why::Silent => t::agents_connect_silent().to_string(),
         Why::Status(Status::NotInstalled) => t::agents_opencode_not_installed().to_string(),
         Why::Status(Status::NotOurs) => t::agents_opencode_not_ours().to_string(),
+        #[cfg(target_env = "ohos")]
+        Why::Status(Status::NeedsTrust { url, pid, source }) => {
+            t::agents_trust_about(url.clone(), pid.map_or_else(|| "—".into(), |p| p.to_string()), source.display().to_string())
+        }
         Why::Status(Status::TooOld(running)) => match opencode::installed_version() {
             Some(i) if opencode::new_enough(&i) => t::agents_opencode_server_old(i, running.clone()),
             _ => t::agents_opencode_too_old(running.clone()),
@@ -164,6 +170,17 @@ fn done(s: &mut App, _: &mut Tx) {
 }
 
 fn try_again(s: &mut App, _: &mut Tx) {
+    opencode::connect();
+    s.agents.connect = Some(Dialog::connecting());
+}
+
+#[cfg(target_env = "ohos")]
+fn trust_and_connect(s: &mut App, _: &mut Tx) {
+    if let Some(d) = &s.agents.connect
+        && let Phase::Failed(Why::Status(Status::NeedsTrust { url, .. })) = &d.phase
+    {
+        opencode::trust_url(url);
+    }
     opencode::connect();
     s.agents.connect = Some(Dialog::connecting());
 }
@@ -293,11 +310,21 @@ pub fn dialog(s: &App, k: &Kit, still: bool, layer: &mut Vec<El>) {
         Phase::Failed(why) => reason(why),
     };
     // Two lines kept for it, so the card doesn't change height as it connects.
-    let about = text(about).font(k.ty.ui).color(c.text_muted).wrap().align(rune::Align::Center).max_w(280.0);
+    #[cfg(target_env = "ohos")]
+    let about_max_w = if matches!(d.phase, Phase::Failed(Why::Status(Status::NeedsTrust { .. }))) { 336.0 } else { 280.0 };
+    #[cfg(not(target_env = "ohos"))]
+    let about_max_w = 280.0;
+    let about = text(about).font(k.ty.ui).color(c.text_muted).wrap().align(rune::Align::Center).max_w(about_max_w);
     let button = |label: &str, variant: ButtonVariant, key: &'static str, f: fn(&mut App, &mut Tx)| Button::new(label.to_string()).variant(variant).on_press(f).build(k).key(key);
-    let actions = match d.phase {
+    let actions = match &d.phase {
         Phase::Connecting => vec![button(t::close(), ButtonVariant::Neutral, "connect-close", done)],
         Phase::Connected(_) => vec![button(t::done(), ButtonVariant::Submit, "connect-done", done).default_button()],
+        #[cfg(target_env = "ohos")]
+        Phase::Failed(Why::Status(Status::NeedsTrust { .. })) => vec![
+            button(t::close(), ButtonVariant::Ghost, "connect-close", done),
+            button(t::agents_open_settings(), ButtonVariant::Neutral, "connect-settings", open_settings),
+            button(t::agents_trust_connect(), ButtonVariant::Submit, "connect-trust", trust_and_connect).default_button(),
+        ],
         Phase::Failed(_) => vec![
             button(t::close(), ButtonVariant::Ghost, "connect-close", done),
             button(t::agents_open_settings(), ButtonVariant::Neutral, "connect-settings", open_settings),

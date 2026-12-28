@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Darkline PDF Reader"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Darkline PDF Reader"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Darkline"
+    }
+  ]
+}

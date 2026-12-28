@@ -135,7 +135,7 @@ impl ClipSource {
 pub enum ActiveClip {
     #[cfg(not(target_arch = "wasm32"))]
     Audio(super::audio_clip::RuneAudioClip),
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     Gst(super::gst::GstClip),
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     Player(super::rune_player::RuneClip),
@@ -163,7 +163,7 @@ impl ActiveClip {
             Ok(Self::Web(super::web_source::WebClip::open(source.stream, None)?))
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         {
             if audio_in_memory
                 && let Ok(clip) = super::audio_clip::RuneAudioClip::decode(&source.stream)
@@ -175,6 +175,14 @@ impl ActiveClip {
             // than RAM holds, a codec it lacks) still plays through the pipeline, which writes
             // nothing.
             Ok(Self::Gst(super::gst::GstClip::open(source)?))
+        }
+
+        #[cfg(target_env = "ohos")]
+        {
+            if audio_in_memory {
+                return super::audio_clip::RuneAudioClip::decode(&source.stream).map(Self::Audio);
+            }
+            Err("video and large streaming media aren't supported on HarmonyOS yet".into())
         }
 
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -203,7 +211,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.play(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.play(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.play(),
@@ -216,7 +224,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.pause(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.pause(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.pause(),
@@ -229,7 +237,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.seek(seconds, exact),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.seek(seconds, exact),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.seek(seconds, exact),
@@ -242,7 +250,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.set_volume(volume),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.set_volume(volume),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.set_volume(volume),
@@ -255,7 +263,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.set_muted(muted),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.set_muted(muted),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.set_muted(muted),
@@ -268,7 +276,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.set_looping(looping),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.set_looping(looping),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.set_looping(looping),
@@ -281,7 +289,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.state(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.state(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.state(),
@@ -294,7 +302,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.time(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.time(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.time(),
@@ -307,7 +315,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.duration(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.duration(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.duration(),
@@ -320,7 +328,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.natural_size(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.natural_size(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.natural_size(),
@@ -333,7 +341,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.surface(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.surface(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.surface(),
@@ -346,7 +354,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.set_waker(waker),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.set_waker(waker),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.set_waker(waker),
@@ -368,7 +376,7 @@ impl ClipBackend for ActiveClip {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Audio(clip) => clip.poll(),
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             Self::Gst(clip) => clip.poll(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             Self::Player(clip) => clip.poll(),

@@ -107,7 +107,17 @@ fn serif_name(name: &str) -> bool {
 }
 
 fn system() -> &'static Mutex<System> {
-    SYSTEM.get_or_init(|| Mutex::new(System { collection: Collection::new(CollectionOptions { shared: false, system_fonts: true }), sources: SourceCache::default(), chosen: HashMap::new(), families: None, named: HashMap::new() }))
+    SYSTEM.get_or_init(|| {
+        #[cfg(target_env = "ohos")]
+        let collection = {
+            let mut c = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+            c.load_fonts_from_paths(["/system/fonts"]);
+            c
+        };
+        #[cfg(not(target_env = "ohos"))]
+        let collection = Collection::new(CollectionOptions { shared: false, system_fonts: true });
+        Mutex::new(System { collection, sources: SourceCache::default(), chosen: HashMap::new(), families: None, named: HashMap::new() })
+    })
 }
 
 /// A regular face of the system's fonts that has `c`: of the fallback families for its script
@@ -214,6 +224,11 @@ fn cjk(f: &FallbackFontQuery) -> Option<(FontData, u32)> {
     let System { collection, sources, chosen, .. } = &mut *s;
     let fallback = FallbackKey::new(Script::from_bytes(*b"Hani"), Language::parse(lang).ok().as_ref());
     let mut families: Vec<_> = collection.fallback_families(fallback).collect();
+    // On platforms without fontconfig/OS fallback maps (e.g. HarmonyOS `/system/fonts`),
+    // scan all registered families so non-embedded CJK PDF fonts resolve cleanly.
+    if families.is_empty() {
+        families = collection.family_ids().collect();
+    }
     // The flags' design first: serif families for a serif font, the others otherwise.
     families.sort_by_key(|id| collection.family_name(*id).is_some_and(serif_name) != serif);
     let mut query = collection.query(sources);

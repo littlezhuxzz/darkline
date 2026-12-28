@@ -12,11 +12,13 @@ description = "Text recognition for image content in PDFs: words with quads, con
 doctest = false
 
 [features]
-default = ["paddle", "vision", "windows"]
+default = ["paddle", "vision", "ohos-vision", "windows"]
 # PP-OCR (PaddleOCR v5/v6) models run with the pure-Rust rten runtime. All platforms.
 paddle = ["dep:rten", "dep:rten-tensor"]
 # Apple Vision (VNRecognizeTextRequest). Only has an effect on macOS and iOS.
 vision = []
+# HarmonyOS Core Vision Kit (`@kit.CoreVisionKit` textRecognition).
+ohos-vision = []
 # Windows.Media.Ocr, the recognizer in Windows 10 and 11. Only has an effect on Windows.
 windows = ["dep:windows"]
 
