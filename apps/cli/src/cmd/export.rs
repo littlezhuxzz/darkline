@@ -3,7 +3,7 @@
 use crate::Global;
 use crate::input::Common;
 use crate::out::{Fail, emit, line, print_json, schema};
-use crate::write::{check_not_input, write_file};
+use crate::write::{InputPaths, write_file};
 use clap::{Args, ValueEnum};
 use reader_core::CancelToken;
 use reader_export::{Format, Options, Report, Sheets, Tables, TextMode};
@@ -180,13 +180,8 @@ fn stem(name: &str) -> String {
 
 pub fn run(a: &ExportArgs, g: &Global) -> Result<(), Fail> {
     let files = a.common.inputs()?;
+    let inputs = InputPaths::new(&files);
     let many = files.len() > 1;
-    if let Some(o) = &a.output {
-        check_not_input(o, &files)?;
-        if many && !Path::new(o).is_dir() {
-            return Err(Fail::usage(format!("{o}: with several inputs, -o names a folder")).hint("create it first"));
-        }
-    }
     let mut opts = options(a);
     opts.threads = g.threads;
     let ext = match a.to {
@@ -196,44 +191,55 @@ pub fn run(a: &ExportArgs, g: &Global) -> Result<(), Fail> {
         To::Xlsx => "xlsx",
         To::Json => "json",
     };
+    let destination = |o: &str, name: &str| Path::new(o).join(format!("{}.{ext}", stem(name))).to_string_lossy().into_owned();
+    if let Some(o) = &a.output {
+        inputs.check_export(o)?;
+        if many {
+            if !Path::new(o).is_dir() {
+                return Err(Fail::usage(format!("{o}: with several inputs, -o names a folder")).hint("create it first"));
+            }
+            for name in &files {
+                inputs.check_export(&destination(o, name))?;
+            }
+            crate::write::OutputPaths::check_stems(&files, stem)?;
+        }
+    }
     if matches!(a.to, To::Docx | To::Xlsx) && g.json && a.output.is_none() {
         return Err(Fail::usage(format!("--to {ext} with --json writes a file")).hint(format!("add -o NAME.{ext}")));
     }
     let mut first = true;
-    a.common.each(g.json, |input| {
+    crate::input::each_input(&files, a.common.password.get()?, g.json, |input| {
         let pages = a.common.pages(input)?;
         let doc = input.doc_for_ocr(a.ocr)?;
         crate::cmd::ocr::prepare(&doc, &pages, a.ocr, &a.ocr_opts)?;
-        let out_path = a.output.as_ref().map(|o| if many { Path::new(o).join(format!("{}.{ext}", stem(&input.name))).to_string_lossy().into_owned() } else { o.clone() }).filter(|o| o != "-");
+        let out_path = a.output.as_ref().map(|o| if many { destination(o, &input.name) } else { o.clone() }).filter(|o| o != "-");
         if a.to == To::Json {
-            return flow(&doc, &pages, out_path.as_deref());
+            return flow(&doc, &pages, opts.tables, out_path.as_deref());
         }
         // Images: beside the output file, or where --images-dir says.
         let want_images = a.to == To::Md && a.images.unwrap_or(if out_path.is_some() { ImagesMode::Dir } else { ImagesMode::None }) == ImagesMode::Dir;
-        let (dir, href) = match (&a.images_dir, &out_path) {
-            (Some(d), Some(o)) => {
-                let base = Path::new(o).parent().unwrap_or(Path::new(""));
-                let href = Path::new(d).strip_prefix(base).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| d.clone());
-                (d.clone(), href)
-            }
-            (Some(d), None) => (d.clone(), d.clone()),
-            (None, Some(o)) => {
-                let p = Path::new(o);
-                let name = format!("{}_images", p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into()));
-                (p.with_file_name(&name).to_string_lossy().into_owned(), name)
-            }
-            (None, None) => {
-                let name = format!("{}_images", stem(&input.name));
-                (name.clone(), name)
-            }
+        let dir = match (&a.images_dir, &out_path) {
+            (Some(d), _) => d.clone(),
+            (None, Some(o)) => Path::new(o).with_file_name(format!("{}_images", stem(o))).to_string_lossy().into_owned(),
+            (None, None) => format!("{}_images", stem(&input.name)),
         };
         if want_images {
-            crate::confine::write(&dir)?;
+            inputs.check_export(&dir)?;
         }
         let insp = if want_images { Some(input.inspector()?) } else { None };
-        let files = insp.map(|i| reader_export::files::ImageFiles::new(i, &dir, &href));
+        let files = insp.map(|i| {
+            use reader_export::files::ImageFiles;
+            let files = match &out_path {
+                Some(o) => ImageFiles::for_output(i, Path::new(&dir), Path::new(o)),
+                None => ImageFiles::new(i, &dir, &dir),
+            };
+            files.with_blocked(inputs.paths().clone())
+        });
         let mut bytes: Vec<u8> = Vec::new();
         let report = reader_export::export(&doc, &pages, &opts, files.as_ref().map(|f| f as &dyn reader_export::ImageWriter), &CancelToken::new(), &mut bytes).map_err(Fail::from)?;
+        if let Some(path) = files.as_ref().and_then(reader_export::files::ImageFiles::refused) {
+            return Err(Fail::new("would_overwrite_input", 2, format!("{} is an input file", path.display())).hint("choose a different output path"));
+        }
         let mut warnings = files.map(|f| f.errors()).unwrap_or_default();
         if a.to == To::Xlsx && report.tables.is_empty() {
             warnings.push("no tables found: the sheet holds the paragraphs, one a row".into());
@@ -264,13 +270,13 @@ pub fn run(a: &ExportArgs, g: &Global) -> Result<(), Fail> {
 
 /// `--to json`: the pages flowed (`reader.flow/1`), the document measured from a sample of its
 /// pages as the apps' reader_flow does, so a window gives what the apps get.
-fn flow(doc: &reader_core::Document, pages: &[usize], out: Option<&str>) -> Result<(), Fail> {
+fn flow(doc: &reader_core::Document, pages: &[usize], tables: Tables, out: Option<&str>) -> Result<(), Fail> {
     if pages.windows(2).any(|w| w[1] != w[0] + 1) {
         return Err(Fail::usage("--to json takes a run of pages (--pages 5-9)"));
     }
     let cancel = CancelToken::new();
     let pass = reader_export::Pass::sample(doc, &cancel).map_err(Fail::from)?;
-    let f = reader_export::flow(doc, pages, &pass, &cancel).map_err(Fail::from)?;
+    let f = reader_export::flow_with_tables(doc, pages, &pass, tables, &cancel).map_err(Fail::from)?;
     let mut bytes = serde_json::to_vec(&f.to_json()).map_err(|e| Fail::io(e.to_string()))?;
     bytes.push(b'\n');
     match out {

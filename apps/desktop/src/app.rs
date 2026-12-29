@@ -7,13 +7,13 @@ use crate::session::{self, SavedTab, Session};
 use crate::tab::{Fit, OutlineRow, SearchMsg, Tab};
 use crate::tiles::{self, Shown};
 use reader_core::tabs::{TabGroup, TabLayout};
-use reader_core::{CancelToken, Document, FindEvent, FindRequest, OutlineItem, PageRenderer, PageTheme, Query, SearchOptions, Selection, TextPos, TileKey};
+use reader_core::{CancelToken, Document, FindEvent, FindRequest, OutlineItem, PageAppearance, PagePreset, PageRenderer, PageTheme, Query, SearchOptions, Selection, TextPos, TileKey};
 use rune::dirs::AppDirs;
 use rune::{TextEdit, Tx, Waker};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use rune::time::Instant;
 use std::time::Duration;
@@ -173,6 +173,18 @@ pub struct App {
     /// The viewer's size in points, and the display's pixels per point.
     pub viewport: [f32; 2],
     pub scale: f32,
+    /// The system text scale the interface is zoomed by.
+    pub text_scale: f32,
+    /// The system text scale the last view saw.
+    pub observed_text_scale: std::cell::Cell<f32>,
+    /// The appearance changed: the window is told on the next `poll` (appearance.rs).
+    pub sync_color_scheme: bool,
+    /// The OS light/dark appearance last applied to page themes following the app.
+    pub system_dark: bool,
+    /// The OS light/dark appearance the last view saw (`Cx::system_dark`).
+    pub observed_system_dark: std::cell::Cell<bool>,
+    /// The page appearance preferences last read from settings.toml.
+    pub page_prefs: crate::tab::PageThemePrefs,
     pub waker: Option<Waker>,
     #[cfg(feature = "fs")]
     pub(crate) watcher: crate::files::watch::Watcher,
@@ -186,6 +198,9 @@ pub struct App {
     pub image_export: crate::image_export::State,
     pub snapshot: crate::snapshot::State,
     pub sidebar: bool,
+    /// The left sidebar's preferred width in points, dragged at its edge and kept in the session.
+    /// Layout clamps it to the current window via `chrome::sidebar_w_in`.
+    pub sidebar_w: f32,
     pub search_open: bool,
     pub search_edit: TextEdit,
     pub goto_open: bool,
@@ -193,14 +208,26 @@ pub struct App {
     /// The name typed in Save as (Drive)…, while it asks (the browser's Google Drive, src/drive).
     pub drive_name: Option<TextEdit>,
     pub session_dirty: Option<Instant>,
+    /// Serializes session saves: an in-flight background save can't overwrite a newer quit save.
+    pub session_save: Arc<(AtomicUsize, std::sync::Mutex<()>)>,
     pub dirs: Option<AppDirs>,
     pub trace: bool,
     pub headless: bool,
     /// Reduce Motion as the last view saw it (`Cx::is_reduced_motion`): a mouse wheel's notches
     /// land at once rather than glide.
     pub reduced_motion: std::cell::Cell<bool>,
+    /// Whether the primary pointer cannot hover (`Cx::hover_none`), as the last view saw it:
+    /// hover-revealed controls stay visible on touchscreens instead of hiding a live hit target.
+    pub hover_none: std::cell::Cell<bool>,
+    /// Closing the last tab asked to quit (`close_app_on_last_tab`); drained by `flush_quit`.
+    pub quit_requested: bool,
+    /// `smooth-scroll` changed outside a `Tx` (config reload/import); `poll` syncs Rune's scroll views.
+    pub sync_wheel_glide: bool,
     pub ocr: crate::ocr::Ocr,
     pub title: String,
+    /// Last value sent to `Tx::set_document_edited` (macOS close-button dot), so `poll` only
+    /// touches `Tx`'s cold state when the window's dirty state changes.
+    pub document_edited: bool,
     /// Headless frame benchmarks: don't wait for renders (`READER_BENCH`).
     pub bench: bool,
     /// A headless `--settle` run: Rune waits for the renders (`settled`), so nothing blocks for them.
@@ -267,6 +294,8 @@ pub struct App {
     pub split: Option<crate::split::Split>,
     /// A comparison of the split's two documents (compare.rs).
     pub compare: Option<crate::compare::Compare>,
+    /// Visual overlay of two revisions (overlay.rs).
+    pub overlay: crate::overlay::State,
     pub canvas: [f32; 2],
     pub canvas_at: [f32; 2],
     /// A tab dragged off the strip over the canvas's left (0) or right (1) third, and the tab
@@ -305,6 +334,7 @@ pub struct App {
     pub about: crate::about::About,
     pub(crate) signatures: Box<crate::signatures::Viewer>,
     pub whats_new: crate::releases::WhatsNew,
+    pub(crate) whats_new_timer: Option<crate::chrome::Countdown>,
     /// The updater's toast and Restart to update (src/updater).
     pub updates: crate::updater::view::Updates,
     #[cfg(feature = "scanner")]
@@ -319,12 +349,10 @@ pub struct App {
     pub style: Option<crate::reading::Style>,
     /// Reading mode's Aa popover is open.
     pub aa_open: bool,
-    /// The modifiers down at the last change, whether Alt went down alone and nothing has come
-    /// since, whether it came up so (the ≡ menu on the next frame), and whether the window has
-    /// the keys, as `App::on_focus` last said (`keymap::alt_tap`).
-    pub last_mods: rune::Mods,
-    pub alt_tap: bool,
-    pub alt_menu: bool,
+    /// Pending lone-Alt tap state, carried-over Alt-from-focus state, and whether the window has
+    /// the keys in action-queue order (`keymap::after`).
+    pub alt_tap: Option<crate::keymap::AltTap>,
+    pub alt_carry: crate::keymap::AltCarry,
     pub window_focused: bool,
     /// The renderer's byte budget now: `RENDER_BUDGET`, or in the grid what it shows (`tiles::sync`).
     pub render_budget: usize,
@@ -349,6 +377,8 @@ pub struct App {
     pub gotor_notice: Option<(String, Option<crate::nav::PendingGoToR>)>,
     /// SyncTeX Settings editor fields and inverse-search notice state.
     pub synctex: crate::synctex::State,
+    /// Hover preview card for internal PDF links (`link_preview.rs`).
+    pub link_preview: crate::link_preview::State,
 }
 
 /// How many recent files the empty window lists.
@@ -383,18 +413,68 @@ pub fn agents_prefs() -> [bool; 2] {
     [crate::agents::PREF_OPENCODE, crate::agents::PREF_LOCAL].map(crate::agents::pref)
 }
 
+pub const CLOSE_APP_ON_LAST_TAB: &str = "close-app-on-last-tab";
+pub const SMOOTH_SCROLL: &str = "smooth-scroll";
+
+/// Whether closing the last open tab quits the app instead of showing the start screen.
+/// Desktop only: a browser page cannot quit the browser (`Needs::Quit` in commands.rs).
+pub fn close_app_on_last_tab() -> bool {
+    !cfg!(target_arch = "wasm32") && crate::config::switch(CLOSE_APP_ON_LAST_TAB).unwrap_or(false)
+}
+
+/// Turn quitting on closing the last tab on or off (only `true` is written; the default is off).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_close_app_on_last_tab(on: bool) {
+    crate::config::set(CLOSE_APP_ON_LAST_TAB, on.then_some(true));
+}
+
+/// Whether notched mouse-wheel steps glide smoothly rather than landing at once (on by default;
+/// Reduce Motion also lands them at once).
+pub fn smooth_scroll() -> bool {
+    crate::config::switch(SMOOTH_SCROLL).unwrap_or(true)
+}
+
+/// Turn smooth scrolling on or off (only `false` is written; the default is on), stopping any
+/// in-flight wheel glide and syncing Rune's own scroll views immediately.
+pub fn set_smooth_scroll(s: &mut App, on: bool, tx: &mut Tx) {
+    crate::config::set(SMOOTH_SCROLL, (!on).then_some(false));
+    apply_smooth_scroll(s);
+    s.sync_wheel_glide = false;
+    tx.set_wheel_glide(on);
+}
+
+/// Apply the current `smooth-scroll` setting to open views and queue a sync for Rune's own
+/// scroll views on the next `poll`.
+pub fn apply_smooth_scroll(s: &mut App) {
+    if !smooth_scroll() {
+        for t in &mut s.tabs {
+            t.view.stop_notch();
+            if let Some(v) = &mut t.second {
+                v.stop_notch();
+            }
+        }
+    }
+    s.sync_wheel_glide = true;
+}
+
 /// The settings file read again (changed on disk, or imported): what it sets in use at once.
 /// `agents`: `agents_prefs` before, to start or stop only what changed.
 pub fn apply_config(s: &mut App, agents: [bool; 2]) {
     crate::i18n::reread();
     crate::theme_color::reread();
+    if crate::appearance::reread() {
+        s.sync_color_scheme = true;
+    }
     s.apply_page_theme_default();
     crate::reading::reread(s);
     crate::js::reread(s);
     crate::media::reread(s);
     crate::scene3d::reread(s);
     crate::recents::reread(s);
+    apply_smooth_scroll(s);
+    crate::ocr::reread(s);
     crate::tools::load(s);
+    crate::edit::tool_palette::load(s);
     crate::keymap::reread();
     crate::synctex::reread(s);
     let [opencode, local] = agents_prefs();
@@ -419,6 +499,13 @@ pub fn init_headless() -> App {
 /// The app, told whether this process runs headless. The flag must be known before the session
 /// is restored and before a tab's open starts (start_open opens on this thread when headless).
 pub fn init_with(headless: bool) -> App {
+    let mut app = restored(headless);
+    crate::task::launch(&mut app);
+    app
+}
+
+/// The app with the session and files this launch has.
+fn restored(headless: bool) -> App {
     crate::launch::mark("app.init");
     let boot = crate::boot::get();
     let (opened_tx, opened_rx) = match boot.and_then(|b| b.rx.lock().unwrap().take().map(|rx| (b.tx.clone(), rx))) {
@@ -430,6 +517,8 @@ pub fn init_with(headless: bool) -> App {
     // Text edits look for characters in the document's other subsets of a font: what was found
     // is kept with the OCR cache, by file.
     reader_ops::edit::text::set_font_cache_dir(app_dirs().map(|d| d.cache().join("fonts")));
+    let system_dark = boot.is_some_and(|b| b.system_dark);
+    let page_prefs = crate::tab::PageThemePrefs::configured();
     let mut app = App {
         tabs: Vec::new(),
         active: 0,
@@ -442,6 +531,12 @@ pub fn init_with(headless: bool) -> App {
         staged: HashMap::new(),
         viewport: [0.0, 0.0],
         scale: 2.0,
+        text_scale: 1.0,
+        observed_text_scale: std::cell::Cell::new(1.0),
+        sync_color_scheme: false,
+        system_dark,
+        observed_system_dark: std::cell::Cell::new(system_dark),
+        page_prefs,
         waker: None,
         #[cfg(feature = "fs")]
         watcher: Default::default(),
@@ -460,18 +555,24 @@ pub fn init_with(headless: bool) -> App {
         image_export: crate::image_export::State::default(),
         snapshot: crate::snapshot::State::default(),
         sidebar: false,
+        sidebar_w: crate::chrome::SIDEBAR_W,
         search_open: false,
         search_edit: TextEdit::new(""),
         goto_open: false,
         goto_edit: TextEdit::new(""),
         drive_name: None,
         session_dirty: None,
+        session_save: Arc::new((AtomicUsize::new(0), std::sync::Mutex::new(()))),
         dirs: app_dirs(),
         trace: std::env::var_os(brand::env_var("TRACE")).is_some(),
         headless,
         reduced_motion: Default::default(),
+        hover_none: Default::default(),
+        quit_requested: false,
+        sync_wheel_glide: false,
         ocr: Default::default(),
         title: brand::NAME.to_string(),
+        document_edited: false,
         bench: std::env::var_os(brand::env_var("BENCH")).is_some(),
         settle: headless && std::env::args_os().any(|a| a == "--settle"),
         polled: false,
@@ -492,6 +593,7 @@ pub fn init_with(headless: bool) -> App {
         about: Default::default(),
         signatures: Default::default(),
         whats_new: Default::default(),
+        whats_new_timer: None,
         #[cfg(feature = "scanner")]
         scan: Default::default(),
         recovery: Default::default(),
@@ -500,9 +602,8 @@ pub fn init_with(headless: bool) -> App {
         layout_open: false,
         style: None,
         aa_open: false,
-        last_mods: rune::Mods::default(),
-        alt_tap: false,
-        alt_menu: false,
+        alt_tap: None,
+        alt_carry: crate::keymap::AltCarry::None,
         window_focused: true,
         render_budget: RENDER_BUDGET,
         sharp_scale: None,
@@ -513,6 +614,7 @@ pub fn init_with(headless: bool) -> App {
         pending_gotor_pick_dest: None,
         gotor_notice: None,
         synctex: Default::default(),
+        link_preview: Default::default(),
         gpu: crate::gpu::Scenes::new(std::env::var_os(brand::env_var("TRACE")).is_some()),
         recent: Vec::new(),
         recents: Default::default(),
@@ -535,6 +637,7 @@ pub fn init_with(headless: bool) -> App {
         panning: None,
         split: None,
         compare: None,
+        overlay: Default::default(),
         canvas: [0.0, 0.0],
         canvas_at: [0.0, 0.0],
         split_drop: None,
@@ -548,23 +651,26 @@ pub fn init_with(headless: bool) -> App {
     mark(&app, "init");
     crate::launch::mark("app.state");
     crate::tools::load(&mut app);
+    crate::edit::tool_palette::load(&mut app);
     // A normal launch: `boot` read the session and arguments in `main` and is already opening
     // the document on screen.
     if let Some(b) = boot {
         app.sidebar = b.sidebar;
+        app.sidebar_w = b.sidebar_w;
         crate::edit::restore_panel(&mut app, &b.sidebar_panel);
         app.recent = b.recent.clone();
         crate::recents::restore(&mut app, &b.recent_meta);
         app.folds = b.folds.clone();
         app.reading_docs = b.reading.clone();
         (app.window, app.last_view) = (b.window, b.view.clone());
-        app.viewport = crate::boot::viewport_guess(b.sidebar, b.tab_layout);
+        app.viewport = crate::boot::viewport_guess(b.sidebar, b.sidebar_w, b.tab_layout);
         app.canvas = app.viewport;
         app.scale = crate::boot::scale_guess();
         app.tab_layout = b.tab_layout;
         app.tab_groups = b.tab_groups.clone();
+        let default_theme = app.default_page_theme();
         for t in b.tabs.lock().unwrap().drain(..) {
-            let mut tab = Tab::new(t.id, t.path.clone());
+            let mut tab = Tab::new_themed(t.id, t.path.clone(), default_theme);
             tab.view.fit = t.fit;
             tab.view.restore = t.restore;
             tab.group = t.group;
@@ -601,6 +707,7 @@ pub fn init_with(headless: bool) -> App {
     let restored = if app.use_session() { app.dirs.as_ref().and_then(|d| session::load_for_launch(d.state())).or_else(session::load_web) } else { None };
     if let Some(sess) = restored {
         app.sidebar = sess.sidebar;
+        app.sidebar_w = sess.sidebar_w.map_or(crate::chrome::SIDEBAR_W, crate::chrome::clamp_sidebar_w);
         crate::edit::restore_panel(&mut app, &sess.sidebar_panel);
         app.tab_layout = sess.tab_layout;
         app.tab_groups = sess.tab_groups.clone();
@@ -660,14 +767,21 @@ pub fn init_with(headless: bool) -> App {
 /// short pause. True when the view changed.
 pub fn settle(s: &mut App, tx: &mut Tx) -> bool {
     let mut changed = false;
-    // A mouse wheel's notch gliding or a touchscreen fling coasting: a frame at a time until it lands.
+    // A mouse wheel's notch gliding or Linux/BSD touchpad coasting: a frame at a time until it lands.
     if let Some(tab) = s.tabs.get_mut(s.active) {
-        let moved_notch = tab.view.step_notch(tx.clock(), s.viewport, s.scale);
-        let moved_fling = tab.view.step_fling(tx.clock(), s.viewport, s.scale);
-        if tab.view.notching() || tab.view.flinging() {
+        let mut moved = if tab.view.notching() && !smooth_scroll() {
+            tab.view.stop_notch();
+            false
+        } else {
+            tab.view.step_notch(tx.clock(), s.viewport, s.scale)
+        };
+        moved |= tab.view.step_coast(tx.clock(), s.viewport, s.scale, !s.reduced_motion.get());
+        // Touchscreen fling inertia on HarmonyOS (and any touch pan that opted in).
+        moved |= tab.view.step_fling(tx.clock(), s.viewport, s.scale);
+        if tab.view.notching() || tab.view.coasting() || tab.view.flinging() {
             tx.wake_after(Duration::ZERO);
         }
-        if moved_notch || moved_fling {
+        if moved {
             changed |= s.panned();
         }
     }
@@ -731,6 +845,7 @@ pub fn setup(s: &mut App, waker: Waker) {
 
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    s.flush_quit(tx);
     if std::mem::take(&mut s.reveal_tab)
         && let Some(t) = s.tabs.get(s.active)
     {
@@ -747,7 +862,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if std::mem::take(&mut s.edit.tb.focus) {
         tx.focus_when_shown("text-box-edit", false);
     }
-    changed |= crate::keymap::alt_menu(s, tx);
+    crate::keymap::alt_poll(s, tx);
     if !s.polled {
         s.polled = true;
         crate::launch::mark("app.poll.first");
@@ -757,9 +872,19 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         reload_config(s);
         changed = true;
     }
+    if std::mem::take(&mut s.sync_wheel_glide) {
+        tx.set_wheel_glide(smooth_scroll());
+    }
+    if std::mem::take(&mut s.sync_color_scheme) {
+        crate::appearance::apply(tx);
+    }
+    if s.set_system_dark(s.observed_system_dark.get()) {
+        changed = true;
+    }
     if crate::store::take_blobs_ready() {
         crate::edit::sign::sync_store(s);
         crate::edit::stamping::sync_store(s);
+        s.edit.placement.invalidate();
         changed = true;
     }
     // Let deferred work go once the first page is up (or after a second and a half, whatever
@@ -793,10 +918,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     } else if !s.released {
         tx.wake_after(Duration::from_millis(50));
     }
-    let scale = tx.scale();
-    if scale > 0.0 && (scale - s.scale).abs() > 1e-3 {
-        s.scale = scale;
-        s.relayout();
+    if s.sync_scale(tx.scale()) {
         changed = true;
     }
     changed |= crate::edit::poll(s, tx);
@@ -813,6 +935,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::updater::view::poll(s, tx);
     changed |= crate::agents::poll(s, tx);
     changed |= crate::synctex::poll(s, tx);
+    changed |= crate::link_preview::poll(s, now, tx);
     changed |= crate::reading::poll(s, tx);
     changed |= crate::reading::images::poll(s, tx);
     changed |= crate::media::poll(s, tx);
@@ -836,6 +959,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     crate::edit::document::focus_password(s, tx);
+    changed |= crate::task::poll(s, tx);
     if let Some(rx) = &s.copy_rx
         && let Ok(text) = rx.try_recv()
     {
@@ -853,17 +977,22 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::edit::sign::graph::tick(s, tx);
     changed |= crate::about::poll(s, now, tx);
     changed |= crate::edit::replace::tick(s, tx);
+    changed |= crate::whats_new::tick(s, tx);
+    changed |= crate::edit::sign::tick(s, now, tx);
     // The browser's prompt moves on its own, between inputs: the models' download starting and
     // its bytes arriving, a batch's pages, a failure. Its pill follows, as the touch surface's
     // does (`mobile_web::poll`); a frame that only woke for the bridge rebuilt nothing, and the
     // download showed no pill until something else changed.
     let prompt = crate::ocr::web_prompt(s);
+    let done_until = crate::ocr::done_toast(s).map(|(_, c)| c.until);
     let recognised = crate::ocr::finished(s);
     if !recognised.is_empty() {
         changed = true;
         s.on_recognised(&recognised);
     }
     changed |= crate::ocr::web_prompt(s) != prompt;
+    changed |= crate::ocr::done_toast(s).map(|(_, c)| c.until) != done_until;
+    changed |= crate::ocr::tick(s, tx);
     // After the first frame: prepare Vision in the background (once; see ocr::warm_up).
     if crate::launch::page_shown() {
         s.ocr.warm_up(s.headless);
@@ -909,7 +1038,11 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= settle(s, tx);
     // The other pane of a split, the same.
     changed |= crate::split::poll(s, tx);
+    changed |= crate::edit::placement::poll(s, tx);
     changed |= crate::compare::poll(s, tx);
+    changed |= crate::overlay::poll(s);
+    // The pages are where this frame has them: what the Edit tool's pointer is over, told again.
+    changed |= crate::edit::elements::follow(s);
     crate::edit::bookmarks::reveal_active(s, tx);
     if s.landed.swap(false, Ordering::AcqRel) {
         changed |= tiles::sync(s);
@@ -926,6 +1059,14 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if s.snapshot_blocks() && s.ocr.busy() {
         let t0 = Instant::now();
         while s.ocr.busy() && t0.elapsed() < Duration::from_secs(30) {
+            let recognised = crate::ocr::finished(s);
+            if !recognised.is_empty() {
+                changed = true;
+                s.on_recognised(&recognised);
+            }
+            if !s.ocr.busy() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -937,6 +1078,8 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     // Settings ▸ General's Auto-save: edits that have rested, saved.
     changed |= crate::edit::autosave::poll(s, now, tx);
+    // After auto-save so a save landing on this poll clears the macOS close-button dot at once.
+    sync_document_edited(s, tx);
     if let Some(t) = s.session_dirty
         && t.elapsed() > Duration::from_millis(800)
     {
@@ -950,7 +1093,80 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Whether the window should show the native unsaved-changes indicator in its close button
+/// (macOS `NSWindow.documentEdited`). Closing the window closes every tab in it and prompts when
+/// any tab has unsaved changes (`edit::on_close_request`), so this reflects all open tabs rather
+/// than only the active one.
+pub(crate) fn window_document_edited(s: &App) -> bool {
+    s.tabs.iter().any(|t| !t.start && t.edit.dirty())
+}
+
+/// Push `window_document_edited` to Rune when it changes. `Tx::set_document_edited` updates
+/// `NSWindow.documentEdited` on macOS (retained across native window recreation) and is a no-op on
+/// platforms without a close-button edited dot; those keep the title, tab dot and (on web)
+/// `beforeunload`.
+pub(crate) fn sync_document_edited(s: &mut App, tx: &mut Tx) {
+    let edited = window_document_edited(s);
+    if edited != s.document_edited {
+        tx.set_document_edited(edited);
+        s.document_edited = edited;
+    }
+}
+
+pub fn sanitize_text_scale(scale: f32) -> f32 {
+    crate::tab::sanitize_ui_scale(scale)
+}
+
 impl App {
+    pub fn display_scale(&self) -> f32 {
+        (self.scale / sanitize_text_scale(self.text_scale)).max(0.1)
+    }
+
+    /// Sync the display and system text scales. True when either changed.
+    pub fn sync_scale(&mut self, tx_scale: f32) -> bool {
+        self.sync_scale_with_other(tx_scale, None)
+    }
+
+    pub fn sync_scale_with_other(&mut self, tx_scale: f32, other_vp: Option<[f32; 2]>) -> bool {
+        let new_k = sanitize_text_scale(self.observed_text_scale.get());
+        let old_k = sanitize_text_scale(self.text_scale);
+        let text_changed = (new_k - old_k).abs() > 1e-4;
+        let scale_changed = tx_scale > 0.0 && (tx_scale - self.scale).abs() > 1e-3;
+        if !text_changed && !scale_changed {
+            return false;
+        }
+        crate::link_preview::dismiss(self);
+        self.text_scale = new_k;
+        if tx_scale > 0.0 {
+            self.scale = tx_scale;
+        }
+        if text_changed {
+            let ratio = old_k / new_k;
+            for tab in &mut self.tabs {
+                let fix = |v: &mut crate::tab::View| {
+                    v.ui_scale = new_k;
+                    v.zoomed_from = None;
+                    v.back_scroll = None;
+                    if let Some(b) = &mut v.back {
+                        b.1 *= ratio;
+                    }
+                };
+                fix(&mut tab.view);
+                if let Some(v) = &mut tab.second {
+                    fix(v);
+                }
+            }
+            if self.viewport[0] > 0.0 {
+                self.refit_views_with_zoom_ratio(ratio, other_vp);
+                tiles::sync(self);
+            }
+        } else if scale_changed && self.viewport[0] > 0.0 {
+            self.refit_views_with_zoom_ratio(1.0, other_vp);
+            tiles::sync(self);
+        }
+        true
+    }
+
     /// A headless snapshot without `--settle` (nor `READER_BENCH`) waits for its renders on the UI
     /// thread, so the one frame it captures shows finished pages.
     pub fn snapshot_blocks(&self) -> bool {
@@ -964,6 +1180,8 @@ impl App {
             && !self.ocr.busy()
             && self.gpu.as_ref().is_none_or(|g| g.idle())
             && self.tabs.iter().all(|t| t.scene3d.is_idle())
+            && !crate::overlay::busy(self)
+            && !crate::edit::elements::busy(self)
             && !self.landed.load(Ordering::Acquire)
     }
 
@@ -974,40 +1192,190 @@ impl App {
         self.tabs.get_mut(self.active)
     }
 
+    pub fn app_dark(&self) -> bool {
+        crate::appearance::dark(self.system_dark)
+    }
+
+    pub fn default_page_theme(&self) -> PageTheme {
+        self.page_prefs.default_theme(self.app_dark())
+    }
+
+    pub fn page_theme(&self) -> PageTheme {
+        self.tab().map_or_else(|| self.default_page_theme(), |tab| tab.view.page_theme)
+    }
+
+    pub fn page_theme_override(&self) -> Option<PagePreset> {
+        self.tab().and_then(|tab| tab.page_theme_override)
+    }
+
     pub fn dark_pages(&self) -> bool {
-        self.tab().is_some_and(|tab| tab.view.page_theme == PageTheme::Night)
+        self.page_theme().is_dark()
     }
 
-    /// Choosing the default again returns this document to following Settings.
-    pub fn set_dark_pages(&mut self, tab_index: usize, dark: bool) {
-        let Some(tab) = self.tabs.get_mut(tab_index) else { return };
-        let default = crate::tab::default_page_theme();
-        let theme = PageTheme::from_dark(dark);
-        tab.page_theme_override = (theme != default).then_some(theme);
-        if tab.apply_page_theme(default) {
-            tiles::handoff(self);
-        }
+    pub fn any_tab_uses_custom(&self) -> bool {
+        self.tabs.iter().any(|t| t.page_theme_override == Some(PagePreset::Custom))
     }
 
-    pub fn apply_page_theme_default(&mut self) {
-        let default = crate::tab::default_page_theme();
+    fn reapply_page_themes(&mut self) -> bool {
+        let (prefs, app_dark) = (self.page_prefs, self.app_dark());
         let presenting = crate::present::tab_id(self);
         let mut changed = false;
         for tab in &mut self.tabs {
-            // A presentation keeps its original frames. Pick up a new default on exit.
-            if Some(tab.id) != presenting || tab.page_theme_override.is_some() {
-                changed |= tab.apply_page_theme(default);
+            // A presentation keeps the theme it started with; present::exit restores this.
+            if Some(tab.id) == presenting {
+                continue;
             }
+            changed |= tab.apply_page_theme_prefs(prefs, app_dark);
         }
+        changed
+    }
+
+    /// Sync the OS light/dark appearance. Non-overridden tabs following the app update when the
+    /// effective app appearance changes. Returns true if any open tab's theme changed.
+    pub fn set_system_dark(&mut self, system_dark: bool) -> bool {
+        self.observed_system_dark.set(system_dark);
+        let was_dark = self.app_dark();
+        self.system_dark = system_dark;
+        if was_dark == self.app_dark() {
+            return false;
+        }
+        let changed = self.reapply_page_themes();
+        crate::link_preview::dismiss(self);
         if changed {
             tiles::jumped(self);
+            crate::menu::sync(self);
+        }
+        changed
+    }
+
+    /// Reapply page themes after the app appearance changed. Returns true if any tab changed.
+    pub fn sync_app_dark(&mut self) -> bool {
+        let changed = self.reapply_page_themes();
+        crate::link_preview::dismiss(self);
+        if changed {
+            tiles::jumped(self);
+            crate::menu::sync(self);
+        }
+        changed
+    }
+
+    /// Menu action: `None` is Use default; any `Some` pins that preset even when it matches the
+    /// current default.
+    pub fn set_page_preset(&mut self, tab_index: usize, preset: Option<PagePreset>) {
+        let (prefs, app_dark) = (self.page_prefs, self.app_dark());
+        let Some(tab) = self.tabs.get_mut(tab_index) else { return };
+        let was = tab.page_theme_override;
+        tab.page_theme_override = preset;
+        let changed = tab.apply_page_theme_prefs(prefs, app_dark);
+        if changed {
+            crate::link_preview::dismiss(self);
+            tiles::handoff(self);
+        }
+        if changed || was != preset {
+            crate::menu::sync(self);
+        }
+    }
+
+    /// Shortcut and agent action: toggle dark pages, returning to the default when it matches.
+    pub fn set_dark_pages(&mut self, tab_index: usize, dark: bool) {
+        let Some(tab) = self.tabs.get(tab_index) else { return };
+        if tab.view.page_theme.is_dark() == dark {
+            return;
+        }
+        let default_dark = self.default_page_theme().is_dark();
+        let preset = if dark {
+            if default_dark { None } else { Some(PagePreset::Dark) }
+        } else if !default_dark {
+            None
+        } else {
+            Some(PagePreset::Original)
+        };
+        let (prefs, app_dark) = (self.page_prefs, self.app_dark());
+        let Some(tab) = self.tabs.get_mut(tab_index) else { return };
+        let was = tab.page_theme_override;
+        tab.page_theme_override = preset;
+        let changed = tab.apply_page_theme_prefs(prefs, app_dark);
+        if changed {
+            crate::link_preview::dismiss(self);
+            tiles::handoff(self);
+        }
+        if changed || was != preset {
+            crate::menu::sync(self);
+        }
+    }
+
+    /// Choose the default page appearance. Explicit per-tab overrides stay pinned.
+    pub fn set_page_appearance(&mut self, choice: PageAppearance) {
+        if self.page_prefs.appearance == choice {
+            return;
+        }
+        crate::tab::PageThemePrefs::save_appearance(choice);
+        self.page_prefs.appearance = choice;
+        let changed = self.reapply_page_themes();
+        crate::link_preview::dismiss(self);
+        if changed {
+            tiles::jumped(self);
+            crate::menu::sync(self);
+        }
+    }
+
+    /// Set custom page colours. `sync_drafts` also rewrites the Settings colour fields.
+    pub fn set_custom_page_colours(&mut self, paper: [u8; 3], ink: [u8; 3], sync_drafts: bool) {
+        crate::tab::PageThemePrefs::save_custom(paper, ink);
+        self.page_prefs.custom_paper = paper;
+        self.page_prefs.custom_ink = ink;
+        if sync_drafts {
+            self.settings.sync_page_colours(paper, ink, true);
+        }
+        let changed = self.reapply_page_themes();
+        for tab in &self.tabs {
+            if tab.view.page_theme.is_custom()
+                && let Some(doc) = &tab.doc
+            {
+                self.renderer.forget_other_custom_themes(doc.id(), tab.view.page_theme);
+            }
+        }
+        crate::link_preview::dismiss(self);
+        if changed {
+            tiles::jumped(self);
+            crate::menu::sync(self);
+        }
+    }
+
+    /// Keep raster image colours on dark pages or invert them too.
+    pub fn set_keep_image_colours(&mut self, keep: bool) {
+        if self.page_prefs.keep_images == keep {
+            return;
+        }
+        crate::tab::PageThemePrefs::save_keep_images(keep);
+        self.page_prefs.keep_images = keep;
+        let changed = self.reapply_page_themes();
+        crate::link_preview::dismiss(self);
+        if changed {
+            tiles::jumped(self);
+            crate::menu::sync(self);
+        }
+    }
+
+    /// Config reload or import: reread page appearance prefs and apply them without clearing
+    /// explicit per-tab overrides.
+    pub fn apply_page_theme_default(&mut self) {
+        let prefs = crate::tab::PageThemePrefs::configured();
+        self.page_prefs = prefs;
+        self.settings.sync_page_colours(prefs.custom_paper, prefs.custom_ink, false);
+        let changed = self.reapply_page_themes();
+        crate::link_preview::dismiss(self);
+        if changed {
+            tiles::jumped(self);
+            crate::menu::sync(self);
         }
     }
 
     fn add_tab(&mut self, path: PathBuf) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.tabs.push(Tab::new(id, path));
+        let theme = self.default_page_theme();
+        self.tabs.push(Tab::new_themed(id, path, theme));
         id
     }
 
@@ -1036,7 +1404,9 @@ impl App {
             None => {
                 let id = self.next_id;
                 self.next_id += 1;
-                self.tabs.push(Tab::start(id));
+                let theme = self.default_page_theme();
+                self.tabs.push(Tab::start_themed(id, theme));
+                self.start.task = None;
                 id
             }
         };
@@ -1056,9 +1426,12 @@ impl App {
     /// files, Open…, a drop) the file takes that tab, in its place and group; one already open
     /// comes forward and the Start tab goes.
     pub fn open_path(&mut self, path: PathBuf) {
+        crate::link_preview::dismiss(self);
         let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let task = crate::task::take(self);
         let start = self.tab().filter(|t| t.start && !crate::split::choosing(self)).map(|t| t.id);
         if let Some(i) = self.tabs.iter().position(|t| !t.start && t.path == path) {
+            self.tabs[i].task = task;
             if !crate::split::into_chooser(self, i) {
                 self.activate(i);
             }
@@ -1072,7 +1445,8 @@ impl App {
         let id = match start.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
             Some(i) => {
                 let (id, group) = (self.tabs[i].id, self.tabs[i].group);
-                self.tabs[i] = Tab { group, ..Tab::new(id, path.clone()) };
+                let theme = self.default_page_theme();
+                self.tabs[i] = Tab { group, ..Tab::new_themed(id, path.clone(), theme) };
                 // As a new tab's would: an untitled document's cache file is named by it.
                 self.next_id += 1;
                 id
@@ -1083,8 +1457,13 @@ impl App {
         if let (Some(v), Some(t)) = (view, self.tabs.get_mut(i)) {
             (t.view.fit, t.view.restore) = (v.fit(), Some(v.restore()));
         }
+        self.tabs[i].task = task;
         // Opened from the split's chooser: into its pane.
         if start.is_none() && !crate::split::into_chooser(self, i) {
+            crate::edit::markup::leave_tab(self);
+            if let Some(t) = self.tabs.get_mut(self.active) {
+                t.view.stop_scroll_motion();
+            }
             self.active = i;
             crate::split::left(self);
         }
@@ -1158,6 +1537,7 @@ impl App {
 
     fn on_opened(&mut self, o: Opened) {
         let (viewport, scale, trace) = (self.viewport, self.scale, self.trace);
+        let text_scale = sanitize_text_scale(self.text_scale);
         let (id, result, ms) = match o {
             Opened::Outline { tab, rows } => {
                 // An edit or a reload since the open has already put the current outline in.
@@ -1233,20 +1613,25 @@ impl App {
                 let sizes = Arc::new(doc.page_sizes_quick(&anchor).0);
                 // A document opened again in its tab (reloaded, repaired): the old one's clips stop.
                 crate::media::replaced(&mut self.media, tab.doc.as_ref(), &doc);
+                if let Some(old_id) = tab.doc.as_ref().map(|d| d.id()) {
+                    self.link_preview.forget_doc(old_id);
+                }
                 tab.doc = Some(doc);
                 // A document left in reading mode reopens in it (reading::poll, once it's shown).
                 tab.reading.resume = !tab.reading.on && self.reading_docs.contains(&tab.path);
                 crate::repair::check(tab);
                 crate::js::opened(tab);
-                tab.view.layout = Layout::new(sizes.clone(), 1.0, [viewport[0].max(1.0), viewport[1]], scale);
+                tab.view.layout = Layout::new(sizes.clone(), 1.0 / text_scale, [viewport[0].max(1.0), viewport[1]], scale);
+                tab.view.ui_scale = text_scale;
                 if viewport[0] > 0.0 {
-                    Self::place(tab, viewport, scale);
+                    Self::place(tab, viewport, scale, text_scale);
                 }
                 // A document split against itself in the saved session: its second view too.
                 if let Some(v) = tab.second.as_mut().filter(|v| !v.placed) {
                     let vp = other.flatten().unwrap_or(viewport);
-                    v.layout = Layout::new(sizes, 1.0, [vp[0].max(1.0), vp[1]], scale);
-                    Self::place_second(tab, vp, scale);
+                    v.layout = Layout::new(sizes, 1.0 / text_scale, [vp[0].max(1.0), vp[1]], scale);
+                    v.ui_scale = text_scale;
+                    Self::place_second(tab, vp, scale, text_scale);
                 }
             }
         }
@@ -1260,15 +1645,16 @@ impl App {
     }
 
     /// First placement once both the document and the viewport size are known.
-    fn place(tab: &mut Tab, viewport: [f32; 2], scale: f32) {
+    fn place(tab: &mut Tab, viewport: [f32; 2], scale: f32, text_scale: f32) {
         // The size it's laid out for is its pane's (a split swaps the app's viewport with it).
         tab.view.viewport = viewport;
+        tab.view.ui_scale = text_scale;
         let restore = tab.view.restore.take();
         if let Some(r) = restore {
             (tab.view.cover, tab.view.r2l) = (tab.view.cover.or(r.cover), tab.view.r2l.or(r.r2l));
         }
         let arrange = tab.arrangement(restore.map_or(1, |r| r.per_row));
-        let (layout, scroll) = crate::tab::initial_view(tab.view.layout.sizes.clone(), tab.view.fit, restore, arrange, viewport, scale);
+        let (layout, scroll) = crate::tab::initial_view_scaled(tab.view.layout.sizes.clone(), tab.view.fit, restore, arrange, viewport, scale, text_scale);
         tab.view.layout = layout;
         tab.view.scroll = scroll;
         // Auto unless the reader had locked the count when it was saved.
@@ -1276,7 +1662,7 @@ impl App {
         // A restored grid rings its page and goes back to the column it was saved with.
         if let Some(r) = restore.filter(|_| arrange.grid()) {
             tab.view.current = Some(r.page);
-            tab.view.back = Some((crate::layout::Arrange::default(), r.zoom, tab.view.fit, false));
+            tab.view.back = Some((crate::layout::Arrange::default(), r.zoom / text_scale, tab.view.fit, false));
             tab.view.fit = Fit::None;
         }
         tab.view.placed = true;
@@ -1290,14 +1676,14 @@ impl App {
     }
 
     /// `place` for the second view of a document split against itself (split.rs).
-    fn place_second(tab: &mut Tab, viewport: [f32; 2], scale: f32) {
+    fn place_second(tab: &mut Tab, viewport: [f32; 2], scale: f32, text_scale: f32) {
         let Some(v) = tab.second.as_mut() else { return };
         v.viewport = viewport;
         if viewport[0] <= 0.0 || v.layout.is_empty() {
             return;
         }
         std::mem::swap(&mut tab.view, v);
-        Self::place(tab, viewport, scale);
+        Self::place(tab, viewport, scale, text_scale);
         if let Some(v) = tab.second.as_mut() {
             std::mem::swap(&mut tab.view, v);
         }
@@ -1310,7 +1696,9 @@ impl App {
             return self.viewport;
         }
         let (w, h) = crate::boot::window_size();
-        crate::chrome::viewport_in((w - crate::rail::reserved(self.tab_layout, w), h), self.sidebar, self.edit.cr.on, self.large_icons)
+        let bw = w - crate::rail::reserved(self.tab_layout, w);
+        let side = self.sidebar.then(|| crate::chrome::sidebar_w_in(self.sidebar_w, bw, 0.0));
+        crate::chrome::viewport_in_with((bw, h), side, self.edit.cr.on, self.large_icons, 1.0)
     }
 
     /// The viewer resized or the display scale changed: keep fit modes fitting and the
@@ -1319,6 +1707,7 @@ impl App {
         if self.viewport[0] <= 0.0 {
             return;
         }
+        crate::link_preview::dismiss(self);
         self.refit_views();
         // The pages' shown tiles stay: the zoom left behind stays under the new one until a page's
         // new tiles have all landed (`tiles::sync`). Letting go of them here left the pages on
@@ -1329,37 +1718,57 @@ impl App {
     /// Every view fitted to its pane: the other pane's (split.rs) to its own size, the rest to
     /// the focused one's.
     pub fn refit_views(&mut self) {
+        self.refit_views_with_zoom_ratio(1.0, None);
+    }
+
+    pub fn refit_views_with_zoom_ratio(&mut self, ratio: f32, other_vp: Option<[f32; 2]>) {
         let (viewport, scale) = (self.viewport, self.scale);
         if viewport[0] <= 0.0 {
             return;
         }
+        let text_scale = sanitize_text_scale(self.text_scale);
         let other = crate::split::other(self).filter(|_| crate::split::two(self));
         let refit = |v: &mut crate::tab::View, vp: [f32; 2]| {
+            let old_vp = if v.viewport[0] > 0.0 { v.viewport } else { vp };
             v.viewport = vp;
-            let zoom = v.fit_zoom(v.fit, vp).unwrap_or(v.layout.zoom);
-            v.zoom_to(zoom, [vp[0] * 0.5, 0.0], vp, scale);
-            if v.fit != Fit::None {
-                v.centre_across(vp);
+            let (min_z, max_z) = v.zoom_bounds();
+            let zoom = v.fit_zoom(v.fit, vp).unwrap_or(v.layout.zoom * ratio).clamp(min_z, max_z);
+            if (ratio - 1.0).abs() > 1e-4 && !v.layout.is_empty() {
+                let anchor = [old_vp[0] * 0.5, 0.0];
+                let w = reader_core::Point::new(v.scroll[0] + anchor[0], v.scroll[1] + anchor[1]);
+                let (page, pt) = v.layout.to_page(w);
+                v.layout = Layout::arranged(v.layout.sizes.clone(), zoom, vp, scale, v.layout.arrange);
+                let nw = v.layout.to_view(page, pt);
+                v.scroll = [nw.x - vp[0] * 0.5, nw.y];
+                if v.fit != Fit::None {
+                    v.centre_across(vp);
+                }
                 v.apply_scroll(vp, scale);
+            } else {
+                v.zoom_to(zoom, [vp[0] * 0.5, 0.0], vp, scale);
+                if v.fit != Fit::None {
+                    v.centre_across(vp);
+                    v.apply_scroll(vp, scale);
+                }
             }
         };
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if tab.doc.is_none() {
                 continue;
             }
-            let vp = if other == Some((i, false)) { tab.view.viewport } else { viewport };
+            let vp = if other == Some((i, false)) { other_vp.unwrap_or(tab.view.viewport) } else { viewport };
             if !tab.view.placed {
                 tab.view.viewport = vp;
-                Self::place(tab, vp, scale);
+                Self::place(tab, vp, scale, text_scale);
             } else {
                 refit(&mut tab.view, vp);
             }
             if let Some(v) = tab.second.as_mut() {
-                let vp = if other == Some((i, true)) { v.viewport } else { viewport };
+                let vp = if other == Some((i, true)) { other_vp.unwrap_or(v.viewport) } else { viewport };
                 if v.placed {
                     refit(v, vp);
                 } else {
-                    Self::place_second(tab, vp, scale);
+                    Self::place_second(tab, vp, scale, text_scale);
                 }
             }
         }
@@ -1367,6 +1776,8 @@ impl App {
 
     pub fn activate(&mut self, i: usize) {
         if i < self.tabs.len() && i != self.active {
+            crate::edit::markup::leave_tab(self);
+            crate::link_preview::dismiss(self);
             // One of the split's tabs: the split, with its pane focused.
             self.prev_tab = self.tabs.get(self.active).map(|t| t.id);
             if crate::split::activated(self, i) {
@@ -1377,7 +1788,7 @@ impl App {
             let vp = self.viewport;
             if let Some(t) = self.tabs.get_mut(self.active) {
                 t.view.clear_bar(vp);
-                t.view.stop_notch();
+                t.view.stop_scroll_motion();
                 if let Some(doc) = t.doc.as_ref().map(|d| d.id()) {
                     crate::media::hidden(&mut self.media, doc);
                 }
@@ -1414,6 +1825,9 @@ impl App {
         if crate::drive::defer_close(self, i) {
             return;
         }
+        if i == self.active || self.split.is_some() {
+            crate::edit::markup::leave_tab(self);
+        }
         crate::js::closing(self, i);
         // The last view goes on to the next document opened, also once no tab is left.
         if let Some(v) = self.tabs.get(i).and_then(|t| self.last_view_of(&t.view)) {
@@ -1421,8 +1835,16 @@ impl App {
         }
         // In the split: it ends, and the tab of the other pane stays active.
         let in_split = self.split.is_some();
-        let keep = crate::split::closing(self, self.tabs[i].id);
+        let closed_id = self.tabs[i].id;
+        let keep = crate::split::closing(self, closed_id);
         let mut tab = self.tabs.remove(i);
+        // The file couldn't be opened: the start screen waits for another. A Start tab's own goes.
+        if tab.start {
+            self.start.task = None;
+        } else if self.tabs.is_empty() {
+            self.start.task = tab.task.take();
+        }
+        crate::edit::replace_pages::on_tab_closed(self, closed_id);
         tab.search.stop();
         if tab.edit.untitled {
             crate::edit::image_pages::forget(&tab.path);
@@ -1442,6 +1864,7 @@ impl App {
                 gpu.forget(doc.id());
             }
             let id = doc.id();
+            crate::link_preview::forget_doc(self, id);
             self.prefetch.forget(id);
             self.prefetched.retain(|(d, _)| *d != id);
         }
@@ -1478,6 +1901,12 @@ impl App {
         tiles::sync(self);
         self.prune_tab_groups();
         self.mark_dirty();
+        if self.tabs.is_empty() && close_app_on_last_tab() {
+            self.quit_requested = true;
+            if let Some(w) = &self.waker {
+                w();
+            }
+        }
         if self.trace {
             let (lists, _) = reader_core::display_list_usage();
             eprintln!("trace: {:>7.1} ms tab closed, {} open ({} documents alive, display lists {} MB, tiles {} MB)", process_ms(), self.tabs.len(), reader_core::live_documents(), lists >> 20, self.renderer.stats().bytes >> 20);
@@ -1540,6 +1969,17 @@ impl App {
         }
     }
 
+    /// If closing the last tab asked to quit (`close_app_on_last_tab`) and no tab has opened since,
+    /// quit cleanly (still running `on_quit_request` so an in-flight signing job defers it).
+    pub fn flush_quit(&mut self, tx: &mut Tx) {
+        if std::mem::take(&mut self.quit_requested)
+            && self.tabs.is_empty()
+            && matches!(crate::edit::on_quit_request(self, tx), rune::QuitResponse::Quit)
+        {
+            tx.quit();
+        }
+    }
+
     pub fn mark_dirty(&mut self) {
         if let Some(dirty) = &mut self.in_other {
             *dirty = true;
@@ -1550,7 +1990,7 @@ impl App {
             return;
         }
         if self.dirs.is_none() {
-            session::save_web_ui(self.sidebar, self.edit.preferred_panel.as_pref_str().into(), self.sync_two, self.settings.page_id(), self.tab_layout);
+            session::save_web_ui(self.sidebar, self.edit.preferred_panel.as_pref_str().into(), self.saved_sidebar_w(), self.sync_two, self.settings.page_id(), self.tab_layout);
             return;
         }
         if self.session_dirty.is_none() {
@@ -1574,6 +2014,7 @@ impl App {
         };
         // The grid keeps the zoom and fit it goes back to.
         let (zoom, fit) = v.back.filter(|_| v.layout.arrange.grid()).map_or((v.layout.zoom, v.fit), |b| (b.1, b.2));
+        let zoom = if zoom > 0.0 { zoom * crate::tab::sanitize_ui_scale(v.ui_scale) } else { 1.0 };
         let (per_row, cover, r2l) = match (v.layout.len(), v.restore) {
             (0, Some(r)) => (r.per_row, r.cover, r.r2l),
             _ => (v.layout.arrange.per_row, v.cover, v.r2l),
@@ -1582,36 +2023,51 @@ impl App {
             (0, Some(r)) => r.per_row_locked,
             _ => v.per_row_locked,
         };
-        SavedTab { path: path.to_path_buf(), page, page_offset, zoom: if zoom > 0.0 { zoom } else { 1.0 }, fit: fit.as_str().into(), per_row, per_row_locked, cover, r2l, group: None, second: None }
+        SavedTab { path: path.to_path_buf(), page, page_offset, zoom, fit: fit.as_str().into(), per_row, per_row_locked, cover, r2l, group: None, second: None }
+    }
+
+    fn saved_sidebar_w(&self) -> Option<f32> {
+        let w = crate::chrome::clamp_sidebar_w(self.sidebar_w);
+        ((w - crate::chrome::SIDEBAR_W).abs() > f32::EPSILON).then_some(w)
     }
 
     pub fn session(&self) -> Session {
+        self.session_with(false)
+    }
+
+    /// The session as it is kept: `reopen_once` marks an update restart so the next launch
+    /// restores the tabs once even when Reopen documents on launch is off.
+    pub fn session_with(&self, reopen_once: bool) -> Session {
         // Untitled documents live in the cache until saved: not brought back, nor Start tabs,
         // which have no file. No tab is, when they don't reopen (Settings ▸ General): none is left
         // in the session either.
-        let reopen = session::reopens();
+        let reopen = session::reopens() || reopen_once;
         let kept = || self.tabs.iter().filter(move |t| reopen && !t.edit.untitled && !t.start);
         let active = self.tabs.iter().take(self.active).filter(|t| reopen && !t.edit.untitled && !t.start).count();
+        let tabs: Vec<SavedTab> = kept()
+            .map(|t| {
+                let mut saved = SavedTab { group: t.group, second: t.second.as_ref().map(|v| Box::new(self.camera(v, &t.path))), ..self.camera(&t.view, &t.path) };
+                if let Some((page, offset)) = crate::reading::kept_place(t) {
+                    (saved.page, saved.page_offset) = (page, offset);
+                }
+                saved
+            })
+            .collect();
+        let reopen_once = reopen_once && !tabs.is_empty();
         Session {
             version: session::VERSION,
             active,
             sidebar: self.sidebar,
             sidebar_panel: self.edit.preferred_panel.as_pref_str().into(),
+            sidebar_w: self.saved_sidebar_w(),
             tab_layout: self.tab_layout,
             tab_groups: self.tab_groups.clone(),
             recent: self.recent.clone(),
             recent_meta: crate::recents::saved(self),
             folds: self.folds.clone(),
             reading: self.reading_docs.clone(),
-            tabs: kept()
-                .map(|t| {
-                    let mut saved = SavedTab { group: t.group, second: t.second.as_ref().map(|v| Box::new(self.camera(v, &t.path))), ..self.camera(&t.view, &t.path) };
-                    if let Some((page, offset)) = crate::reading::kept_place(t) {
-                        (saved.page, saved.page_offset) = (page, offset);
-                    }
-                    saved
-                })
-                .collect(),
+            tabs,
+            reopen_once,
             split: crate::split::saved(self, |id| kept().position(|t| t.id == id)),
             sync_two: self.sync_two,
             settings_page: self.settings.page_id(),
@@ -1631,7 +2087,8 @@ impl App {
         if v.layout.is_empty() || v.layout.arrange.grid() {
             return None;
         }
-        let zoom = if v.layout.zoom.is_finite() && v.layout.zoom > 0.0 { v.layout.zoom } else { 1.0 };
+        let uz = v.user_zoom();
+        let zoom = if uz.is_finite() && uz > 0.0 { uz } else { 1.0 };
         Some(session::LastView { fit: v.fit.as_str().into(), zoom, per_row: v.layout.arrange.per_row, per_row_locked: v.per_row_locked, cover: v.cover })
     }
 
@@ -1662,16 +2119,34 @@ impl App {
     /// Save the session: on a worker thread, or right here when quitting (and in headless
     /// tests, which have no quit).
     pub fn save_session(&self, now: bool) {
+        self.save_session_with(now, false);
+    }
+
+    /// Save at quit, carrying `reopen_once` for an update restart.
+    pub fn save_session_for_quit(&self, reopen_once: bool) {
+        self.save_session_with(true, reopen_once);
+    }
+
+    fn save_session_with(&self, now: bool, reopen_once: bool) {
         if !self.use_session() {
             return;
         }
         let now = now || self.headless;
         let Some(dir) = self.dirs.as_ref().map(|d| d.state().to_path_buf()) else { return };
-        let sess = self.session();
-        if now {
+        let sess = self.session_with(reopen_once);
+        let seq = self.session_save.0.fetch_add(1, Ordering::AcqRel) + 1;
+        let save = Arc::clone(&self.session_save);
+        let write = move || {
+            let _guard = save.1.lock().unwrap_or_else(|e| e.into_inner());
+            if save.0.load(Ordering::Acquire) != seq {
+                return;
+            }
             session::save_or_log(&dir, &sess);
+        };
+        if now {
+            write();
         } else {
-            let _ = crate::background::spawn("session", move || session::save_or_log(&dir, &sess));
+            let _ = crate::background::spawn("session", write);
         }
     }
 
@@ -1686,15 +2161,16 @@ impl App {
     pub fn pan(&mut self, dx: f32, dy: f32) -> bool {
         let (viewport, scale) = (self.viewport, self.scale);
         let Some(tab) = self.tab_mut() else { return false };
-        tab.view.stop_notch();
+        tab.view.stop_scroll_motion();
         tab.view.pan([dx, dy], false, viewport, scale);
         self.panned()
     }
 
     /// A notched mouse wheel's step by (dx, dy) content points at `now`, the frame clock
-    /// (`View::notch`; `settle` glides it on, Reduce Motion lands it at once); true as for `pan`.
+    /// (`View::notch`; `settle` glides it on, Reduce Motion or `smooth-scroll = false` lands it
+    /// at once); true as for `pan`.
     pub fn notch(&mut self, dx: f32, dy: f32, now: f64) -> bool {
-        let (viewport, scale, glide) = (self.viewport, self.scale, !self.reduced_motion.get());
+        let (viewport, scale, glide) = (self.viewport, self.scale, !self.reduced_motion.get() && smooth_scroll());
         let Some(tab) = self.tab_mut() else { return false };
         tab.view.notch([dx, dy], viewport, scale, now, glide);
         self.panned()
@@ -1712,12 +2188,13 @@ impl App {
         tab.view.stop_fling()
     }
 
-    /// A trackpad's scroll by (dx, dy) content points, as `Tab::wheel` takes it; true as for
-    /// `pan`.
-    pub fn wheel(&mut self, e: &rune::WheelEvent, dx: f32, dy: f32) -> bool {
+    /// A trackpad's scroll by (dx, dy) content points at frame clock `now`, as `View::wheel_at`
+    /// takes it; true as for `pan`.
+    pub fn wheel(&mut self, e: &rune::WheelEvent, dx: f32, dy: f32, now: f64) -> bool {
         let (viewport, scale) = (self.viewport, self.scale);
+        let coast = crate::tab::View::synth_trackpad_momentum() && !self.reduced_motion.get();
         let Some(tab) = self.tab_mut() else { return false };
-        tab.view.wheel(e, [dx, dy], viewport, scale);
+        tab.view.wheel_at(e, [dx, dy], viewport, scale, now, coast);
         self.panned()
     }
 
@@ -1736,8 +2213,9 @@ impl App {
 
     /// After a scroll: the overlay scroll bars show, and the view follows the pages in view.
     fn panned(&mut self) -> bool {
+        let preview_dismissed = crate::link_preview::dismiss(self);
         let (viewport, scale) = (self.viewport, self.scale);
-        let Some(tab) = self.tab_mut() else { return false };
+        let Some(tab) = self.tab_mut() else { return preview_dismissed };
         tab.view.show_bars();
         let changed = tiles::vis_key(&tab.view, viewport, scale) != tab.view.vis;
         // Split and synced: the other pane follows.
@@ -1747,21 +2225,28 @@ impl App {
             tiles::sync(self);
             true
         } else {
-            false
+            preview_dismissed
         }
     }
 
     pub fn set_zoom(&mut self, zoom: f32, anchor: Option<[f32; 2]>) {
+        crate::link_preview::dismiss(self);
+        if self.overlay.active {
+            crate::overlay::set_zoom(self, zoom);
+            return;
+        }
         let (viewport, scale) = (self.viewport, self.scale);
         // A set zoom is a column's (or a spread's): the grid's is its own.
         if crate::arrange::grid(self) {
             crate::arrange::leave_grid(self);
         }
+        let text_scale = sanitize_text_scale(self.text_scale);
         let Some(tab) = self.tab_mut() else { return };
         tab.view.fit = Fit::None;
+        tab.view.ui_scale = text_scale;
         let a = anchor.unwrap_or([viewport[0] * 0.5, viewport[1] * 0.5]);
         let was = tab.view.layout.zoom;
-        tab.view.zoom_to(zoom, a, viewport, scale);
+        tab.view.zoom_to(zoom / tab.view.ui_scale, a, viewport, scale);
         let factor = tab.view.layout.zoom / was.max(1e-4);
         crate::split::zoomed(self, factor);
         tiles::sync(self);
@@ -1769,12 +2254,16 @@ impl App {
     }
 
     pub fn zoom_step(&mut self, up: bool) {
+        if self.overlay.active {
+            crate::overlay::zoom_step(self, up);
+            return;
+        }
         // Reading mode: ⌘+ and ⌘− set the text's size.
         if crate::reading::active(self) {
             if up { crate::reading::bigger(self) } else { crate::reading::smaller(self) }
             return;
         }
-        let Some((z, before)) = self.tab().map(|t| (t.view.zoom(), t.view.place())) else { return };
+        let Some((z, before)) = self.tab().map(|t| (t.view.user_zoom(), t.view.place())) else { return };
         if crate::arrange::zoom_step(self, up) {
             crate::arrange::zoomed(self, before, !up);
             return;
@@ -1783,7 +2272,7 @@ impl App {
         let next = if up { STEPS.iter().copied().find(|s| *s > z * 1.01) } else { STEPS.iter().rev().copied().find(|s| *s < z * 0.99) };
         // Out, it stops at fit page; the next ⌘− goes on to the next layout. A count the reader
         // locked has no floor: it zooms to the bottom of the ladder and stays there.
-        let floor = crate::arrange::floor(self);
+        let floor = crate::arrange::floor(self).map(|f| f * sanitize_text_scale(self.text_scale));
         match next {
             Some(n) if !up && floor.is_some_and(|f| n < f) => self.fit(Fit::Page),
             Some(n) => self.set_zoom(n, None),
@@ -1794,6 +2283,15 @@ impl App {
     }
 
     pub fn fit(&mut self, fit: Fit) {
+        crate::link_preview::dismiss(self);
+        if self.overlay.active {
+            match fit {
+                Fit::Width => crate::overlay::fit(self, true),
+                Fit::Page => crate::overlay::fit(self, false),
+                Fit::None => {}
+            }
+            return;
+        }
         let (viewport, scale) = (self.viewport, self.scale);
         if crate::arrange::grid(self) {
             crate::arrange::leave_grid(self);
@@ -1818,11 +2316,13 @@ impl App {
 
     /// A pinch step about `p` (view points): only the live camera moves.
     pub fn pinch(&mut self, delta: f32, p: [f32; 2]) {
+        crate::link_preview::dismiss(self);
         let (viewport, scale) = (self.viewport, self.scale);
         let Some(tab) = self.tab_mut() else { return };
         if tab.view.layout.is_empty() {
             return;
         }
+        tab.view.stop_scroll_motion();
         // A locked count keeps the pinch to its own zoom; the grid's count is fixed.
         if tab.view.per_row_locked && tab.view.layout.arrange.grid() {
             return;
@@ -1831,8 +2331,9 @@ impl App {
         let f0 = tab.view.pinch;
         // The grid scales freely (it lands on a count when the fingers lift).
         let grid = tab.view.layout.arrange.grid();
-        let low = if grid { 0.5 } else { crate::layout::MIN_ZOOM / z };
-        let f1 = (f0 * (1.0 + delta)).clamp(low, crate::layout::MAX_ZOOM / z);
+        let (min_z, max_z) = tab.view.zoom_bounds();
+        let low = if grid { 0.5 } else { min_z / z };
+        let f1 = (f0 * (1.0 + delta)).clamp(low, max_z / z);
         let off = tab.view.offset.get();
         let w = [(p[0] - off[0]) / f0, (p[1] - off[1]) / f0];
         tab.view.pinch = f1;
@@ -1852,6 +2353,7 @@ impl App {
 
     /// The pinch ended: lay out at the new zoom, keeping what's under the fingers.
     pub fn commit_pinch(&mut self) {
+        crate::link_preview::dismiss(self);
         let (viewport, scale) = (self.viewport, self.scale);
         let Some(tab) = self.tab_mut() else { return };
         let anchor = tab.view.pinch_at.take().map_or([viewport[0] * 0.5, viewport[1] * 0.5], |(_, p)| p);
@@ -1872,7 +2374,7 @@ impl App {
         tab.view.fit = Fit::None;
         tab.view.apply_scroll(viewport, scale);
         if self.trace {
-            eprintln!("trace: {:>7.1} ms zoom committed at {:.0}%", process_ms(), z * 100.0);
+            eprintln!("trace: {:>7.1} ms zoom committed at {:.0}%", process_ms(), z * sanitize_text_scale(self.text_scale) * 100.0);
         }
         crate::split::zoomed(self, z / was.max(1e-4));
         tiles::sync(self);
@@ -1881,7 +2383,12 @@ impl App {
     }
 
     pub fn go_to_page(&mut self, page: usize, top: Option<f32>) {
+        crate::link_preview::dismiss(self);
         self.goto_open = false;
+        if self.overlay.active {
+            crate::overlay::set_page(self, page);
+            return;
+        }
         let (viewport, scale) = (self.viewport, self.scale);
         if let Some(tab) = self.tab_mut() {
             tab.view.go_to(page, top, viewport, scale);
@@ -1928,6 +2435,7 @@ impl App {
         }
         let end = TextPos::new(n - 1, usize::MAX);
         tab.view.selection = Some(Selection { anchor_start: TextPos::new(0, 0), anchor_end: end, focus: end, granularity: reader_core::Granularity::Char });
+        self.edit.mk.picked = None;
     }
 
     /// Copy the selection; the text is gathered on a worker (a whole-book selection reads

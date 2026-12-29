@@ -35,6 +35,7 @@
 
 // Exact Rust C ABI exported by the Rune OHOS backend crate (cdylib).
 extern "C" {
+void rune_ohos_set_device_model(const char* utf8, size_t len);
 int32_t rune_ohos_start();
 int32_t rune_ohos_surface_created(void* window, int32_t width_px, int32_t height_px, double scale);
 void rune_ohos_surface_changed(void* window, int32_t width_px, int32_t height_px, double scale);
@@ -2505,12 +2506,24 @@ napi_value NapiDispatchPenHover(napi_env env, napi_callback_info info) {
     return MakeUndefined(env);
 }
 
+napi_value NapiSetDeviceModel(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string model;
+    if (argc >= 1 && ReadStringArg(env, args[0], model)) {
+        rune_ohos_set_device_model(model.data(), model.size());
+    }
+    return MakeUndefined(env);
+}
+
 EXTERN_C_START
 static napi_value Init(napi_env env, napi_value exports) {
     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Init entry module");
     napi_property_descriptor desc[] = {
         Prop("start", NapiStart),
         Prop("setDensity", NapiSetDensity),
+        Prop("setDeviceModel", NapiSetDeviceModel),
         Prop("onBackground", NapiOnBackground),
         Prop("onForeground", NapiOnForeground),
         Prop("shutdown", NapiShutdown),

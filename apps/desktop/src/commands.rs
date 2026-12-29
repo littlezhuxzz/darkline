@@ -7,6 +7,7 @@ use crate::app::App;
 use crate::edit::bookmarks;
 use crate::keymap::{Keys, Layer, per, same};
 use crate::tab::Fit;
+use reader_core::PagePreset;
 use reader_i18n::{Msg, msg, t};
 use rune::{FileDialogOptions, Icon, Tx};
 use rune_theme_opencode::icons as ic;
@@ -20,6 +21,8 @@ enum Title {
     Tab(u8),
     /// Theme colour n (0: Auto; `theme_color`).
     Colour(u8),
+    /// App appearance n (0: System, 1: Light, 2: Dark; `appearance`).
+    AppAppearance(u8),
     /// Switch the tab strip between the top and the side.
     Vertical,
     /// Collapse or expand the vertical tab rail.
@@ -41,9 +44,9 @@ enum Needs {
     /// An app of its own to quit: not a page in the browser, which closes it (Quit would stop
     /// the page's app and leave it frozen).
     Quit,
-    /// The browser's text recognition, asked for (src/ocr_web.rs); a desktop's is automatic.
-    WebOcr,
-    /// A desktop's own text recognition (src/ocr.rs), for a page the person asks to recognise.
+    /// Text recognition in either the desktop app (src/ocr.rs) or the browser (src/ocr_web.rs).
+    Ocr,
+    /// A desktop's own text recognition (src/ocr.rs), for a page the person asks to recognise whole.
     NativeOcr,
     /// The browser's Google Drive files (src/drive).
     Drive,
@@ -57,7 +60,7 @@ impl Needs {
             Needs::Printing => cfg!(feature = "printing"),
             Needs::Agents => cfg!(feature = "agents"),
             Needs::Quit => !cfg!(target_arch = "wasm32"),
-            Needs::WebOcr => cfg!(all(not(feature = "ocr-native"), target_arch = "wasm32")),
+            Needs::Ocr => cfg!(any(feature = "ocr-native", target_arch = "wasm32")),
             Needs::NativeOcr => cfg!(feature = "ocr-native"),
             Needs::Drive => cfg!(target_arch = "wasm32"),
         }
@@ -107,6 +110,8 @@ pub struct Command {
     about: bool,
     /// Its id and icon in the toolbar's tool group (`tools::DEFAULT`, or the person's own list).
     pub tool: Option<(&'static str, &'static Icon)>,
+    /// A tool that leaves reading mode as it is (`Command::run`).
+    over_reading: bool,
     /// Whether it can run now; always when unset.
     enabled: Option<fn(&App) -> bool>,
     /// What the build must do for it to be there at all.
@@ -149,6 +154,7 @@ fn plain(menu: &'static str, title: Msg, action: fn(&mut App, &mut Tx)) -> Comma
         app_menu: false,
         about: false,
         tool: None,
+        over_reading: false,
         enabled: None,
         needs: None,
         keywords: None,
@@ -218,6 +224,12 @@ pub const fn save_as_keys(web: bool) -> Keys {
     if web { per("mod+shift+s", "shift+alt+s, ctrl+shift+s", "shift+alt+s, ctrl+shift+s") } else { per("mod+shift+s", "ctrl+shift+s, shift+alt+s", "ctrl+shift+s, shift+alt+s") }
 }
 
+/// The Edit tool's chords. In a browser off macOS Shift+Alt+E comes first, as Save as's does:
+/// Firefox opens its network tools with Ctrl+Shift+E there, before the page hears it.
+const fn edit_page_keys(web: bool) -> Keys {
+    if web { per("ctrl+cmd+e", "shift+alt+e, ctrl+shift+e", "shift+alt+e, ctrl+shift+e") } else { per("ctrl+cmd+e", "ctrl+shift+e", "ctrl+shift+e") }
+}
+
 fn drive_save_as(_s: &mut App, _: &mut Tx) {
     #[cfg(target_arch = "wasm32")]
     crate::drive::save_as(_s);
@@ -225,6 +237,27 @@ fn drive_save_as(_s: &mut App, _: &mut Tx) {
 
 fn has_document(s: &App) -> bool {
     s.tab().is_some_and(|t| t.doc.is_some())
+}
+
+/// The per-tab page appearance menu shows with a document, outside reading and presentation.
+fn page_appearance_available(s: &App) -> bool {
+    has_document(s) && !reading(s) && !crate::present::is_active(s)
+}
+
+fn app_appearance_id(n: u8) -> &'static str {
+    match n {
+        0 => "system",
+        1 => "light",
+        _ => "dark",
+    }
+}
+
+fn app_appearance_name(n: u8) -> &'static str {
+    match n {
+        0 => t::mobile_appearance_system(),
+        1 => t::mobile_appearance_light(),
+        _ => t::mobile_appearance_dark(),
+    }
 }
 
 /// Presenting shows the document's pages: there must be at least one.
@@ -267,6 +300,15 @@ impl Command {
     /// A tool for the toolbar: it acts on the open document, so it waits for one.
     fn tool(self, id: &'static str, icon: &'static Icon) -> Self {
         Self { tool: Some((id, icon)), enabled: Some(has_document), layer: Layer::Document, ..self }
+    }
+    /// A tool for the toolbar whose dialog has nothing to do with the page in view: reading mode
+    /// stays as it is under it.
+    fn pinned(self, id: &'static str, icon: &'static Icon) -> Self {
+        Self { over_reading: true, ..self.tool(id, icon) }
+    }
+    /// `pinned`, with no document open too.
+    fn pinned_always(self, id: &'static str, icon: &'static Icon) -> Self {
+        Self { tool: Some((id, icon)), over_reading: true, ..self }
     }
     /// Enabled only while `f` says so.
     fn when(self, f: fn(&App) -> bool) -> Self {
@@ -317,7 +359,7 @@ impl Command {
             Title::Vertical => msg::SWITCH_VERTICAL_TABS.text(),
             Title::TabRail => msg::COLLAPSE_TAB_RAIL.text(),
             Title::TabGroup => msg::COLLAPSE_TAB_GROUP.text(),
-            Title::Tab(_) | Title::Colour(_) => "",
+            Title::Tab(_) | Title::Colour(_) | Title::AppAppearance(_) => "",
         }
     }
     /// Its title in `s`: the tabs, rail and group commands say what picking them does now.
@@ -338,6 +380,22 @@ impl Command {
             (Some(l), _) => l.text().to_string(),
             (None, Title::Tab(n)) => t::show_tab_n(n),
             (None, Title::Colour(n)) => t::theme_colour_named(crate::theme_color::name(n.into())),
+            (None, Title::AppAppearance(n)) => t::app_appearance_named(app_appearance_name(n)),
+            (None, Title::Msg(m)) if self.id.starts_with("page-appearance-") => {
+                if self.id == "page-appearance-change-colours" {
+                    return t::page_appearance_change_colours().trim_end_matches('…').trim_end().to_string();
+                }
+                let name = match self.id {
+                    "page-appearance-default" => t::page_appearance_use_default(),
+                    "page-appearance-original" => t::page_appearance_original(),
+                    "page-appearance-sepia" => t::page_appearance_sepia(),
+                    "page-appearance-sage" => t::page_appearance_sage(),
+                    "page-appearance-dark" => t::page_appearance_dark(),
+                    "page-appearance-custom" => t::page_appearance_custom(),
+                    _ => m.text(),
+                };
+                t::page_appearance_named(name)
+            }
             (None, Title::Vertical | Title::TabRail | Title::TabGroup) => self.title().trim_end_matches('…').trim_end().to_string(),
             // German sets a space before it ("Signieren …").
             (None, Title::Msg(_)) => self.title().trim_end_matches('…').trim_end().to_string(),
@@ -435,7 +493,7 @@ impl Command {
         {
             // A page tool while reading (its shortcut, a menu, the palette): the pages first,
             // as on iOS and Android, where the tools are.
-            if self.tool.is_some() {
+            if self.tool.is_some() && !self.over_reading {
                 crate::reading::leave(s);
             }
             action(s, tx);
@@ -483,6 +541,7 @@ pub fn all() -> &'static [Command] {
                 (_, _, Title::Vertical | Title::TabRail | Title::TabGroup) => unreachable!("dynamic commands name their ids"),
                 (_, _, Title::Tab(n)) => Box::leak(format!("show-tab-{n}").into_boxed_str()),
                 (_, _, Title::Colour(n)) => Box::leak(format!("theme-colour-{}", crate::theme_color::id(n.into())).into_boxed_str()),
+                (_, _, Title::AppAppearance(n)) => Box::leak(format!("app-appearance-{}", app_appearance_id(n)).into_boxed_str()),
             };
         }
         let (list, out): (Vec<Command>, Vec<Command>) = list.into_iter().partition(|c| c.needs.is_none_or(Needs::built));
@@ -570,7 +629,7 @@ pub fn open_dialog(tx: &mut Tx) {
 }
 
 pub fn open_search(s: &mut App, tx: &mut Tx) {
-    if s.tab().is_none_or(|t| t.doc.is_none()) {
+    if crate::overlay::active(s) || s.tab().is_none_or(|t| t.doc.is_none()) {
         return;
     }
     s.search_open = true;
@@ -640,9 +699,45 @@ fn show_tab(s: &mut App, i: usize) {
 fn screen(s: &mut App, tx: &mut Tx, down: bool) {
     if crate::reading::active(s) {
         tx.scroll_page("reading", if down { 1 } else { -1 });
-    } else {
-        let h = s.viewport[1] - 40.0;
-        s.scroll_by(0.0, if down { h } else { -h });
+        return;
+    }
+    let h = (s.viewport[1] - 40.0).max(0.0);
+    let dy = fitted_screen(s, down).unwrap_or(if down { h } else { -h });
+    s.scroll_by(0.0, dy);
+}
+
+/// The usual 40-point overlap drifts out of alignment in Fit Page. Use the next
+/// row's actual top, keeping the overlap if a taller page would skip content.
+fn fitted_screen(s: &App, down: bool) -> Option<f32> {
+    let view = &s.tab()?.view;
+    if view.fit != Fit::Page || view.layout.arrange.grid() || s.overlay.active {
+        return None;
+    }
+    if !s.viewport[1].is_finite() || s.viewport[1] <= 0.0 {
+        return None;
+    }
+    let scale = if s.scale.is_finite() { s.scale.max(0.1) } else { 1.0 };
+    let maxy = (view.layout.height - s.viewport[1]).max(0.0);
+    let mut row = view.layout.row_of(view.current_page(s.viewport));
+    loop {
+        let target = if down { row.end } else { row.start.checked_sub(1)? };
+        let dy = view.layout.row_tops.get(target)? - crate::layout::GAP - view.scroll[1];
+        let signed = if down { dy } else { -dy };
+        if !signed.is_finite() || signed > s.viewport[1] {
+            return None;
+        }
+        if signed > 0.0 {
+            // Mixed-height rows can make the current page's forward probe skip a
+            // row, and fractional DPI snapping can round a move back to where it
+            // started. Only take a step whose snapped result actually progresses
+            // in the requested direction; otherwise keep walking to the next row
+            // instead of scrolling backward or deadlocking.
+            let snapped = ((view.scroll[1] + dy).clamp(0.0, maxy) * scale).round() / scale;
+            if if down { snapped > view.scroll[1] } else { snapped < view.scroll[1] } {
+                return Some(dy);
+            }
+        }
+        row = view.layout.row_of(target);
     }
 }
 
@@ -703,15 +798,17 @@ fn table() -> Vec<Command> {
         // the ≡ menu opens on it.
         plain("File", msg::OPEN_RECENT, crate::chrome::open_recent).when(|s| !s.recent.is_empty()),
         plain("File", msg::SCAN_NEW, crate::scan::new_document).needs(Needs::Scanner),
-        plain("File", msg::MERGE_PDFS, crate::edit::split_merge::open_merge).id_("merge-pdfs"),
-        plain("File", msg::CREATE_PDF_FROM_IMAGES, crate::edit::split_merge::create_from_images).id_("create-pdf-from-images"),
-        item("File", msg::CLOSE_TAB, same("mod+w"), |s, _| {
+        plain("File", msg::MERGE_PDFS, crate::edit::split_merge::open_merge).pinned_always("merge-pdfs", &crate::toolbox::MERGE),
+        plain("File", msg::CREATE_PDF_FROM_IMAGES, crate::edit::split_merge::create_from_images).pinned_always("create-pdf-from-images", &crate::toolbox::FROM_IMAGES),
+        item("File", msg::CLOSE_TAB, same("mod+w"), |s, tx| {
             // Split: the focused pane (only its view, for one document split against itself).
             if crate::split::close_focused(s) {
+                s.flush_quit(tx);
                 return;
             }
             let i = s.active;
             s.close_tab(i);
+            s.flush_quit(tx);
         })
         .when(|s| !s.tabs.is_empty()),
         separator("File"),
@@ -723,14 +820,14 @@ fn table() -> Vec<Command> {
         // In All commands while Drive is connected: forgets its kept sign-in.
         plain("", msg::DRIVE_DISCONNECT, drive_disconnect).listed().when(drive_connected).needs(Needs::Drive),
         item("File", msg::SAVE_AS, save_as_keys(cfg!(target_arch = "wasm32")), save_as).doc(),
-        plain("File", msg::SAVE_AS_PDFA, crate::edit::pdfa::open).id_("save-as-pdfa").keywords_(msg::KW_PDFA).when(has_document).doc(),
+        plain("File", msg::SAVE_AS_PDFA, crate::edit::pdfa::open).pinned("save-as-pdfa", &crate::toolbox::PDFA).keywords_(msg::KW_PDFA).when(has_document).doc(),
         plain("File", msg::SAVE_REPAIRED_COPY, crate::repair::save_copy_dialog).when(crate::repair::is_repaired).doc(),
-        // The browser's text recognition, which waits to be asked (src/ocr_web.rs).
-        plain("File", msg::OCR_RECOGNIZE_ALL, |s, _| crate::ocr::recognize_all(s)).doc().needs(Needs::WebOcr),
-        plain("File", msg::OCR_SAVE_SEARCHABLE, crate::ocr::save_searchable_pdf).doc().needs(Needs::WebOcr),
-        // A desktop's recognition is automatic, for scans; this reads the page in view whole when
-        // it draws an image, whatever text it has (a screenshot, a text layer that reads as nonsense).
-        plain("File", msg::OCR_RECOGNIZE_PAGE, |s, _| crate::ocr::recognize_page(s)).when(crate::ocr::can_recognize_page).doc().needs(Needs::NativeOcr),
+        // Text recognition: the page in view whole when it draws an image (desktop), every
+        // scanned page in the document, and saving a copy with the invisible text layer embedded
+        // (both desktop and browser).
+        plain("File", msg::OCR_RECOGNIZE_PAGE, |s, _| crate::ocr::recognize_page(s)).keywords_(msg::KW_OCR_PAGE).when(crate::ocr::can_recognize_page).doc().needs(Needs::NativeOcr),
+        plain("File", msg::OCR_RECOGNIZE_ALL, |s, _| crate::ocr::recognize_all(s)).pinned("recognise-all-pages", &crate::toolbox::RECOGNISE).keywords_(msg::KW_OCR_ALL).needs(Needs::Ocr),
+        plain("File", msg::OCR_SAVE_SEARCHABLE, crate::ocr::save_searchable_pdf).pinned("save-searchable-pdf", &crate::toolbox::SEARCHABLE).keywords_(msg::KW_OCR_SAVE).needs(Needs::Ocr),
         separator("File"),
         plain("File", msg::REDUCE_FILE_SIZE, |s, tx| crate::edit::document::pick(s, "reduce", tx)).tool("reduce", &crate::tools::REDUCE).keywords_(msg::KW_SIZE),
         plain("File", msg::ENCRYPT, |s, tx| crate::edit::document::pick(s, "encrypt", tx)).tool("encrypt", &ic::LOCK),
@@ -740,13 +837,16 @@ fn table() -> Vec<Command> {
         plain("File", msg::CHECK_ACCESSIBILITY, |s, tx| crate::edit::accessibility::open(s, crate::edit::accessibility::Pane::Findings, tx)).id_("check-accessibility").tool("check-accessibility", &crate::tools::ACCESSIBILITY).keywords_(msg::CHECK_ACCESSIBILITY_WORDS).when(has_document).doc(),
         separator("File"),
         plain("File", msg::SAVE_AS_PDF, crate::print::save_as_pdf).doc().needs(Needs::Printing),
-        plain("File", msg::EXPORT_MARKDOWN, |s, _| crate::export::open(s, crate::export::Kind::Markdown)).sub_(msg::EXPORT, msg::EXPORT_AS_MARKDOWN).when(has_document).doc(),
-        plain("File", msg::EXPORT_TEXT, |s, _| crate::export::open(s, crate::export::Kind::Text)).sub_(msg::EXPORT, msg::EXPORT_AS_TEXT).when(has_document).doc(),
-        plain("File", msg::EXPORT_WORD, |s, _| crate::export::open(s, crate::export::Kind::Word)).sub_(msg::EXPORT, msg::EXPORT_AS_WORD).when(has_document).doc(),
-        plain("File", msg::EXPORT_EXCEL, |s, _| crate::export::open(s, crate::export::Kind::Excel)).sub_(msg::EXPORT, msg::EXPORT_AS_EXCEL).when(has_document).doc(),
+        plain("File", msg::EXPORT_MARKDOWN, |s, _| crate::export::open(s, crate::export::Kind::Markdown)).sub_(msg::EXPORT, msg::EXPORT_AS_MARKDOWN).pinned("export-markdown", &crate::toolbox::TO_MARKDOWN),
+        plain("File", msg::EXPORT_TEXT, |s, _| crate::export::open(s, crate::export::Kind::Text)).sub_(msg::EXPORT, msg::EXPORT_AS_TEXT).pinned("export-text", &crate::toolbox::TO_TEXT),
+        plain("File", msg::EXPORT_WORD, |s, _| crate::export::open(s, crate::export::Kind::Word)).sub_(msg::EXPORT, msg::EXPORT_AS_WORD).pinned("export-word", &crate::toolbox::TO_WORD),
+        plain("File", msg::EXPORT_EXCEL, |s, _| crate::export::open(s, crate::export::Kind::Excel)).sub_(msg::EXPORT, msg::EXPORT_AS_EXCEL).pinned("export-excel", &crate::toolbox::TO_EXCEL),
         plain("File", msg::EXPORT_PAGE_IMAGES, |s, _| crate::image_export::open_pages(s)).sub_(msg::EXPORT, msg::EXPORT_AS_IMAGES).id_("export-images").tool("export-images", &ic::PHOTO).when(has_document).doc(),
-        plain("File", msg::EXPORT_EMBEDDED_IMAGES, |s, _| crate::image_export::open_embedded(s)).sub_(msg::EXPORT, msg::EXPORT_AS_EMBEDDED_IMAGES).id_("export-embedded-images").when(has_document).doc(),
+        plain("File", msg::EXPORT_EMBEDDED_IMAGES, |s, _| crate::image_export::open_embedded(s)).sub_(msg::EXPORT, msg::EXPORT_AS_EMBEDDED_IMAGES).pinned("export-embedded-images", &crate::toolbox::EMBEDDED_IMAGES),
+        plain("File", msg::MEASURE_EXPORT_CSV_MENU, crate::edit::measure::export_csv_dialog).sub_(msg::EXPORT, msg::MEASURE_EXPORT_CSV).id_("export-takeoff-csv").tool("export-takeoff-csv", &crate::toolbox::TAKEOFF_CSV).when(has_document).doc(),
+        plain("File", msg::MARKUPS_EXPORT_SUMMARY_MENU, crate::edit::markups_list::export_summary_dialog).sub_(msg::EXPORT, msg::MARKUPS_EXPORT_SUMMARY).id_("export-markup-summary").tool("export-markup-summary", &crate::toolbox::MARKUP_SUMMARY).when(has_document).doc(),
         item("File", msg::PRINT, same("mod+p"), crate::print::open).tool("print", &crate::tools::PRINTER).needs(Needs::Printing),
+        plain("File", msg::PRINT_ALL_TABS, crate::print::open_all).pinned_always("print-all-tabs", &crate::toolbox::PRINT_TABS).keywords_(msg::KW_PRINT_ALL_TABS).when(crate::print::has_printable_tabs).needs(Needs::Printing),
         separator("File").popup_only_(),
         // Titled "About <the app>" (`about::title`); its words here give it the id `about`.
         plain("File", msg::ABOUT_BACK, crate::about::open).about_(),
@@ -788,16 +888,17 @@ fn table() -> Vec<Command> {
         // turns the page in view with nothing selected); into a gap or on the document, the
         // document's (an insert with no gap pointed at goes where `page_commands::insert_gap` says).
         plain("Edit", msg::DUPLICATE_PAGES, |s, _| crate::edit::duplicate(s)).after_standard().layer_(PagesSelected).when(has_document),
-        plain("Edit", msg::REVERSE_PAGES, |s, _| crate::edit::split_merge::reverse_pages(s)).after_standard().id_("reverse-pages").when(|s| s.tab().is_some_and(|t| t.view.layout.len() >= 2)).doc(),
+        plain("Edit", msg::REVERSE_PAGES, |s, _| crate::edit::split_merge::reverse_pages(s)).after_standard().pinned("reverse-pages", &crate::tools::REVERSE).when(|s| s.tab().is_some_and(|t| t.view.layout.len() >= 2)).doc(),
         plain("Edit", msg::INSERT_BLANK_PAGE, |s, _| crate::edit::insert_blank(s)).after_standard().doc(),
         // ⇧⌘I, Ctrl+Shift+I off macOS: the chord PDF editors commonly give it.
         item("Edit", msg::INSERT_FROM_FILE, same("mod+shift+i"), crate::edit::insert_dialog).after_standard().tool("insert", &crate::tools::INSERT),
+        plain("Edit", msg::REPLACE_PAGES_COMMAND, crate::edit::replace_pages::open).after_standard().id_("replace-pages").tool("replace-pages", &crate::toolbox::REPLACE_PAGES).keywords_(msg::REPLACE_PAGES_KEYWORDS).when(has_document).doc(),
         plain("Edit", msg::SCAN_INSERT, crate::scan::insert).after_standard().tool("scan", &crate::scan::SCANNER).needs(Needs::Scanner),
         plain("Edit", msg::EXTRACT_PAGES, crate::edit::extract_dialog).after_standard().tool("extract", &crate::tools::EXTRACT).layer_(PagesSelected),
         plain("Edit", msg::SPLIT_PDF, crate::edit::split_merge::open_split).after_standard().id_("split").tool("split", &crate::tools::SPLIT_PAGES).when(|s| s.tab().is_some_and(|t| t.view.layout.len() >= 2)).doc(),
         plain("Edit", msg::CROP, crate::edit::crop::open).after_standard().tool("crop", &crate::edit::crop::ICON),
-        plain("Edit", msg::PAGE_SIZE, crate::edit::crop::open_size).after_standard().doc(),
-        plain("Edit", msg::ARRANGE_ON_SHEETS, |s, tx| crate::edit::impose::open(s, crate::edit::impose::Mode::NUp, tx)).after_standard().id_("arrange-on-sheets").keywords_(msg::KW_ARRANGE).when(has_document).doc(),
+        plain("Edit", msg::PAGE_SIZE, crate::edit::crop::open_size).after_standard().pinned("page-size", &crate::toolbox::PAGE_SIZE),
+        plain("Edit", msg::ARRANGE_ON_SHEETS, |s, tx| crate::edit::impose::open(s, crate::edit::impose::Mode::NUp, tx)).after_standard().pinned("arrange-on-sheets", &crate::toolbox::SHEETS).keywords_(msg::KW_ARRANGE),
         separator("Edit").after_standard(),
         // Edit ▸ Mark up: every markup tool a command, with a shortcut (off macOS no Ctrl+Alt, see
         // keymap.rs; Linux keeps Ctrl+Shift+U for typing a character by its code).
@@ -807,8 +908,10 @@ fn table() -> Vec<Command> {
         item("Edit", msg::MARKUP_NOTE, per("ctrl+cmd+n", "ctrl+shift+m", "ctrl+shift+m"), |s, _| crate::edit::markup::command(s, crate::edit::markup::Tool::Note)).after_standard().tool("note", &ic::COMMENT).sub_(msg::MARK_UP, msg::ADD_NOTE),
         item("Edit", msg::DRAW, per("ctrl+cmd+d", "ctrl+shift+d", "ctrl+shift+d"), |s, _| crate::edit::markup::command(s, crate::edit::markup::Tool::Ink)).after_standard().tool("draw", &ic::PENCIL_LINE).sub_(msg::MARK_UP, msg::DRAW),
         item("Edit", msg::TEXT_BOX, per("ctrl+cmd+t", "ctrl+shift+t", "ctrl+shift+t"), |s, _| crate::edit::markup::command(s, crate::edit::markup::Tool::TextBox)).after_standard().tool("text-box", &ic::OUTLINE_TEXT).sub_(msg::MARK_UP, msg::ADD_TEXT_BOX),
+        item("Edit", msg::MARKUP_FORMAT_PAINTER, per("ctrl+cmd+y", "ctrl+shift+y", "ctrl+shift+y"), |s, _| crate::edit::markup::command(s, crate::edit::markup::Tool::FormatPainter)).after_standard().tool("format-painter", &crate::edit::markup::FORMAT_PAINTER).sub_(msg::MARK_UP, msg::MARKUP_FORMAT_PAINTER).keywords_(msg::KW_FORMAT_PAINTER),
         item("Edit", msg::MARKUP_REDACT, per("shift+cmd+r", "ctrl+shift+r", "ctrl+shift+r"), |s, _| crate::edit::markup::command(s, crate::edit::markup::Tool::Redact)).after_standard().tool("redact", &crate::edit::markup::REDACT).sub_(msg::MARK_UP, msg::MARKUP_REDACT),
-        item("Edit", msg::MARKUP_EDIT_TEXT, per("ctrl+cmd+e", "ctrl+shift+e", "ctrl+shift+e"), |s, _| crate::edit::markup::command(s, crate::edit::markup::Tool::Text)).after_standard().tool("edit-text", &crate::edit::text_edit::ICON).sub_(msg::MARK_UP, msg::MARKUP_EDIT_TEXT),
+        item("Edit", msg::EDIT_PAGE, edit_page_keys(cfg!(target_arch = "wasm32")), |s, _| crate::edit::markup::command(s, crate::edit::markup::Tool::Text)).after_standard().tool("edit-text", &crate::edit::text_edit::ICON).sub_(msg::MARK_UP, msg::EDIT_PAGE_LONG),
+        item("Edit", msg::MEASURE_TOOL, per("ctrl+cmd+m", "shift+alt+m", "shift+alt+m"), |s, _| crate::edit::measure::open(s)).after_standard().id_("measure").tool("measure", &crate::edit::measure::ICON).sub_(msg::MARK_UP, msg::MEASURE_TOOL).keywords_(msg::MEASURE_KEYWORDS).when(has_document).doc(),
         item("Edit", msg::SIGN, per("ctrl+cmd+k", "ctrl+shift+k", "ctrl+shift+k"), |s, _| crate::edit::sign::start(s)).after_standard().tool("sign", &crate::edit::sign::SIGN),
         #[cfg(feature = "fs")]
         plain("Edit", msg::CERT_COMMAND, |s, _| crate::edit::sign::certificate::open(s)).after_standard().doc(),
@@ -816,27 +919,29 @@ fn table() -> Vec<Command> {
         plain("Edit", msg::CERT_COMMAND, |s, _| crate::signatures::sign(s)).after_standard().doc(),
         item("Edit", msg::STAMPS, per("ctrl+cmd+j", "ctrl+shift+j", "ctrl+shift+j"), |s, _| crate::edit::stamping::start(s)).after_standard().tool("stamps", &crate::edit::stamping::ICON),
         plain("Edit", msg::STAMP, |s, tx| crate::edit::document::pick(s, "stamp", tx)).after_standard().tool("stamp", &crate::tools::STAMP),
-        plain("Edit", msg::REMOVE_WATERMARKS, crate::edit::watermarks::open).after_standard().id_("remove-watermarks").keywords_(msg::KW_WATERMARKS).when(has_document).doc(),
+        plain("Edit", msg::REMOVE_WATERMARKS, crate::edit::watermarks::open).after_standard().pinned("remove-watermarks", &crate::toolbox::NO_WATERMARK).keywords_(msg::KW_WATERMARKS),
         plain("Edit", msg::HEADER_FOOTER, |s, tx| crate::edit::document::pick(s, "header-footer", tx)).after_standard().tool("header-footer", &crate::tools::HEADER_FOOTER).keywords_(msg::KW_HEADER_FOOTER).when(has_document).doc(),
         plain("Edit", msg::NUMBER_PAGES, |s, tx| crate::edit::document::pick(s, "number", tx)).after_standard().tool("number", &crate::tools::NUMBER),
         plain("Edit", msg::ADD_IMAGE, crate::edit::picture::add_dialog).after_standard().tool("image", &ic::PHOTO),
         plain("Edit", msg::FLATTEN_FORMS_AND_MARKUP, crate::edit::flatten::open).after_standard().id_("flatten-forms-and-markup").tool("flatten", &crate::tools::FLATTEN).when(crate::edit::flatten::can_flatten).doc(),
-        plain("Edit", msg::CONVERT_TO_GREYSCALE, crate::edit::greyscale::open).after_standard().id_("convert-to-greyscale").keywords_(msg::KW_GREYSCALE).when(has_document).doc(),
-        // Command palette only: properties, permissions and crop shortcuts.
-        plain("", msg::REPAIR_ACCESSIBILITY, |s, tx| crate::edit::accessibility::open(s, crate::edit::accessibility::Pane::Repair, tx)).id_("repair-accessibility").listed().keywords_(msg::REPAIR_ACCESSIBILITY_WORDS).when(has_document).doc(),
-        plain("", msg::REMOVE_METADATA_CMD, |s, tx| crate::edit::document::open_properties_tab(s, crate::edit::document::PropsTab::Info, true, tx)).id_("remove-metadata").listed().when(has_document).doc(),
-        plain("", msg::RESTRICT_PERMISSIONS_CMD, crate::edit::document::open_encrypt_restrict).id_("restrict-permissions").listed().when(has_document).doc(),
-        plain("", msg::CROP_TRIM_MARGINS, |s, _| crate::edit::crop::trim_margins_direct(s)).id_("trim-margins").listed().when(has_document).doc(),
-        plain("", msg::SHOW_SECURITY, |s, tx| crate::edit::document::open_properties_tab(s, crate::edit::document::PropsTab::Security, false, tx)).id_("show-security").listed().when(has_document).doc(),
-        plain("", msg::SHOW_FONTS, |s, tx| crate::edit::document::open_properties_tab(s, crate::edit::document::PropsTab::Fonts, false, tx)).id_("show-fonts").listed().when(has_document).doc(),
-        plain("", msg::SHOW_ATTACHMENTS, |s, tx| crate::edit::document::open_properties_tab(s, crate::edit::document::PropsTab::Attachments, false, tx)).id_("show-attachments").listed().when(has_document).doc(),
-        plain("", msg::SHOW_PAGE_BOXES, |s, tx| crate::edit::document::open_properties_tab(s, crate::edit::document::PropsTab::Pages, false, tx)).id_("show-page-boxes").listed().when(has_document).doc(),
-        plain("", msg::MAKE_BOOKLET_CMD, |s, tx| crate::edit::impose::open(s, crate::edit::impose::Mode::Booklet, tx)).id_("make-booklet").keywords_(msg::KW_ARRANGE).listed().when(has_document).doc(),
-        plain("", msg::ADD_MARGINS_CMD, crate::edit::crop::open_margins).id_("add-margins").keywords_(msg::KW_MARGINS).listed().when(has_document).doc(),
-        plain("", msg::SHOW_SIZE_BREAKDOWN, |s, tx| crate::edit::document::open_reduce(s, 0, false, tx)).id_("show-size-breakdown").keywords_(msg::KW_SIZE).listed().when(has_document).doc(),
-        plain("", msg::SAVE_FAST_WEB_VIEW_COPY, |s, tx| crate::edit::document::open_reduce(s, 0, true, tx)).id_("save-fast-web-view-copy").keywords_(msg::KW_FAST_WEB).listed().when(has_document).doc(),
-        plain("", msg::SHOW_COLOUR_SPACES, |s, tx| crate::edit::document::open_properties_section(s, crate::edit::document::PropsTab::Pages, crate::edit::document::PropsSection::Colour, tx)).id_("show-colour-spaces").listed().when(has_document).doc(),
-        plain("", msg::SHOW_ANNOTATION_COUNTS, |s, tx| crate::edit::document::open_properties_section(s, crate::edit::document::PropsTab::Pages, crate::edit::document::PropsSection::Annotations, tx)).id_("show-annotation-counts").listed().when(has_document).doc(),
+        plain("Edit", msg::CONVERT_TO_GREYSCALE, crate::edit::greyscale::open).after_standard().pinned("convert-to-greyscale", &crate::toolbox::GREYSCALE).keywords_(msg::KW_GREYSCALE),
+        // The Tools menu's own: the rest of its groups (`toolbox::GROUPS`) are in File and Edit too.
+        plain("Tools", msg::ALL_TOOLS, crate::toolbox::toggle).pinned(crate::toolbox::ID, &crate::toolbox::TOOLBOX),
+        plain("Tools", msg::REPAIR_ACCESSIBILITY, |s, tx| crate::edit::accessibility::open(s, crate::edit::accessibility::Pane::Repair, tx)).pinned("repair-accessibility", &ic::CHECKLIST).keywords_(msg::REPAIR_ACCESSIBILITY_WORDS),
+        plain("Tools", msg::REMOVE_METADATA_CMD, |s, tx| crate::edit::document::open_properties_tab(s, crate::edit::document::PropsTab::Info, true, tx)).pinned("remove-metadata", &crate::toolbox::NO_METADATA),
+        plain("Tools", msg::RESTRICT_PERMISSIONS_CMD, crate::edit::document::open_encrypt_restrict).pinned("restrict-permissions", &ic::CIRCLE_BAN_SIGN),
+        plain("Tools", msg::CROP_TRIM_MARGINS, |s, _| crate::edit::crop::trim_margins_direct(s)).pinned("trim-margins", &crate::toolbox::TRIM_MARGINS),
+        plain("Tools", msg::SHOW_SECURITY, |s, tx| crate::edit::document::open_properties_tab(s, crate::edit::document::PropsTab::Security, false, tx)).pinned("show-security", &ic::SHIELD),
+        plain("Tools", msg::SHOW_FONTS, |s, tx| crate::edit::document::open_properties_tab(s, crate::edit::document::PropsTab::Fonts, false, tx)).pinned("show-fonts", &crate::toolbox::FONTS),
+        plain("Tools", msg::SHOW_ATTACHMENTS, |s, tx| crate::edit::document::open_properties_tab(s, crate::edit::document::PropsTab::Attachments, false, tx)).pinned("show-attachments", &crate::tools::PAPERCLIP),
+        plain("Tools", msg::SHOW_PAGE_BOXES, |s, tx| crate::edit::document::open_properties_tab(s, crate::edit::document::PropsTab::Pages, false, tx)).pinned("show-page-boxes", &crate::toolbox::PAGE_BOXES),
+        plain("Tools", msg::MAKE_BOOKLET_CMD, |s, tx| crate::edit::impose::open(s, crate::edit::impose::Mode::Booklet, tx)).pinned("make-booklet", &crate::toolbox::BOOKLET).keywords_(msg::KW_ARRANGE),
+        plain("Tools", msg::ADD_MARGINS_CMD, crate::edit::crop::open_margins).pinned("add-margins", &crate::toolbox::ADD_MARGINS).keywords_(msg::KW_MARGINS),
+        plain("Tools", msg::SHOW_SIZE_BREAKDOWN, |s, tx| crate::edit::document::open_reduce(s, 0, false, tx)).pinned("show-size-breakdown", &crate::toolbox::SIZE_BREAKDOWN).keywords_(msg::KW_SIZE),
+        plain("Tools", msg::SAVE_FAST_WEB_VIEW_COPY, |s, tx| crate::edit::document::open_reduce(s, 0, true, tx)).pinned("save-fast-web-view-copy", &crate::toolbox::FAST_WEB).keywords_(msg::KW_FAST_WEB),
+        plain("Tools", msg::SHOW_COLOUR_SPACES, |s, tx| crate::edit::document::open_properties_section(s, crate::edit::document::PropsTab::Pages, crate::edit::document::PropsSection::Colour, tx)).pinned("show-colour-spaces", &crate::toolbox::COLOUR_SPACES),
+        plain("Tools", msg::SHOW_ANNOTATION_COUNTS, |s, tx| crate::edit::document::open_properties_section(s, crate::edit::document::PropsTab::Pages, crate::edit::document::PropsSection::Annotations, tx)).pinned("show-annotation-counts", &crate::toolbox::ANNOTATION_COUNTS),
+        plain("Tools", msg::SHOW_HIDDEN_TEXT, |s, tx| crate::edit::document::open_properties_section(s, crate::edit::document::PropsTab::Pages, crate::edit::document::PropsSection::HiddenText, tx)).pinned("show-hidden-text", &ic::OUTLINE_EYE_SLASH),
         separator("Edit").after_standard(),
         item("Edit", msg::FIND_MENU, same("mod+f"), open_search).after_standard().doc(),
         // Off macOS Ctrl+H is Reading mode's (below); Ctrl+Shift+F, free, instead.
@@ -856,7 +961,42 @@ fn table() -> Vec<Command> {
         item("View", msg::USE_DARK_PAGES, per("mod+shift+d", "shift+alt+d", "shift+alt+d"), |s, tx| {
             tx.instant();
             s.set_dark_pages(s.active, !s.dark_pages());
-        }).id_("dark-pages").when(|s| has_document(s) && !reading(s) && !crate::present::is_active(s)).doc(),
+        }).id_("dark-pages").when(page_appearance_available).doc(),
+        // Per-tab page appearance: one radio group with exactly one checkmark; picking a preset
+        // always pins it, Use default unpins. Change page colours… opens Settings and changes no
+        // preset. Keep image colours is global and lives in Settings (and the palette).
+        plain("View", msg::PAGE_APPEARANCE_USE_DEFAULT, |s, tx| {
+            tx.instant();
+            s.set_page_preset(s.active, None);
+        }).sub_only(msg::PAGE_APPEARANCE).id_("page-appearance-default").when(page_appearance_available).doc(),
+        separator("View").sub_only(msg::PAGE_APPEARANCE),
+        plain("View", msg::PAGE_APPEARANCE_ORIGINAL, |s, tx| {
+            tx.instant();
+            s.set_page_preset(s.active, Some(PagePreset::Original));
+        }).sub_only(msg::PAGE_APPEARANCE).id_("page-appearance-original").when(page_appearance_available).doc(),
+        plain("View", msg::PAGE_APPEARANCE_SEPIA, |s, tx| {
+            tx.instant();
+            s.set_page_preset(s.active, Some(PagePreset::Sepia));
+        }).sub_only(msg::PAGE_APPEARANCE).id_("page-appearance-sepia").when(page_appearance_available).doc(),
+        plain("View", msg::PAGE_APPEARANCE_SAGE, |s, tx| {
+            tx.instant();
+            s.set_page_preset(s.active, Some(PagePreset::Sage));
+        }).sub_only(msg::PAGE_APPEARANCE).id_("page-appearance-sage").when(page_appearance_available).doc(),
+        plain("View", msg::PAGE_APPEARANCE_DARK, |s, tx| {
+            tx.instant();
+            s.set_page_preset(s.active, Some(PagePreset::Dark));
+        }).sub_only(msg::PAGE_APPEARANCE).id_("page-appearance-dark").when(page_appearance_available).doc(),
+        plain("View", msg::PAGE_APPEARANCE_CUSTOM, |s, tx| {
+            tx.instant();
+            s.set_page_preset(s.active, Some(PagePreset::Custom));
+        }).sub_only(msg::PAGE_APPEARANCE).id_("page-appearance-custom").when(page_appearance_available).doc(),
+        separator("View").sub_only(msg::PAGE_APPEARANCE),
+        plain("View", msg::PAGE_APPEARANCE_CHANGE_COLOURS, crate::settings::open_page_colours).sub_only(msg::PAGE_APPEARANCE).id_("page-appearance-change-colours").when(page_appearance_available),
+        // Global, so in the palette and Settings only (not the per-tab submenu).
+        plain("", msg::KEEP_IMAGE_COLOURS, |s, tx| {
+            tx.instant();
+            s.set_keep_image_colours(!s.page_prefs.keep_images);
+        }).listed().id_("keep-image-colours"),
         // ⌘+ and ⌘− are these while reading (`App::zoom_step`).
         plain("View", msg::READING_BIGGER, |s, _| crate::reading::bigger(s)).when(crate::reading::active).layer_(Reading),
         plain("View", msg::READING_SMALLER, |s, _| crate::reading::smaller(s)).when(crate::reading::active).layer_(Reading),
@@ -874,7 +1014,9 @@ fn table() -> Vec<Command> {
         item("View", msg::AUTOMATIC_LAYOUT, per("ctrl+cmd+0", "ctrl+5", "ctrl+shift+0"), |s, _| crate::arrange::set_auto(s)).doc(),
         item("View", msg::SINGLE_PAGE, per("ctrl+cmd+1", "ctrl+6", "ctrl+shift+1"), |s, _| crate::arrange::set(s, 1)).tool("single-page", &crate::arrange::SINGLE),
         item("View", msg::TWO_PAGES, per("ctrl+cmd+2", "ctrl+7", "ctrl+shift+2"), |s, _| crate::arrange::set(s, 2)).tool("two-pages", &crate::arrange::TWO),
-        item("View", msg::PAGE_GRID, per("ctrl+cmd+3", "ctrl+8", "ctrl+shift+3"), |s, _| crate::arrange::set(s, crate::arrange::per_row(s).max(4))).tool("page-grid", &crate::arrange::GRID),
+        // pinned so toggle_grid sees Reading mode before leaving it and shows an underlying grid
+        // instead of toggling it closed.
+        item("View", msg::PAGE_GRID, per("ctrl+cmd+3", "ctrl+8", "ctrl+shift+3"), |s, _| crate::arrange::toggle_grid(s)).pinned("page-grid", &crate::arrange::GRID),
         plain("View", msg::COVER_PAGE_ALONE, |s, _| crate::arrange::toggle_cover(s)).tool("cover-page", &crate::arrange::COVER),
         plain("View", msg::RIGHT_TO_LEFT, |s, _| crate::arrange::toggle_r2l(s)).tool("right-to-left", &crate::arrange::R2L),
         separator("View"),
@@ -886,6 +1028,7 @@ fn table() -> Vec<Command> {
         item("View", msg::OUTLINE, per("mod+alt+3", "f12", "ctrl+alt+3"), |s, _| crate::edit::show_panel(s, crate::edit::Panel::Outline)).doc(),
         // Only for a document with layers, as Next change only while comparing.
         item("View", msg::LAYERS, per("mod+alt+5", "ctrl+shift+6", "ctrl+alt+5"), |s, _| crate::layers::show(s)).when(crate::layers::available).doc(),
+        item("View", msg::TOOL_PALETTE_TITLE, per("mod+alt+6", "ctrl+shift+8", "ctrl+alt+6"), |s, _| crate::edit::tool_palette::toggle(s)).doc().id_("tool-palette").tool("tool-palette", &crate::edit::tool_palette::ICON).keywords_(msg::TOOL_PALETTE_KEYWORDS).when(has_document),
         #[cfg(feature = "fs")]
         plain("View", msg::SIGNATURES_TITLE, |s, _| crate::signatures::open(s)).doc().id_("signatures"),
         #[cfg(not(feature = "fs"))]
@@ -893,6 +1036,7 @@ fn table() -> Vec<Command> {
         // Preview's key for its notes; the list is on the right (edit::notes). Ctrl+Alt types
         // characters on Windows (AltGr), so Ctrl+Shift there.
         item("View", msg::NOTES, per("mod+alt+4", "ctrl+shift+4", "ctrl+alt+4"), |s, _| crate::edit::notes::toggle(s)).doc().id_("notes"),
+        item("View", msg::MARKUPS_TITLE, per("mod+alt+7", "ctrl+shift+9", "ctrl+alt+7"), |s, _| crate::edit::markups_list::toggle(s)).doc().id_("markups").tool("markups", &crate::toolbox::MARKUPS).keywords_(msg::MARKUPS_KEYWORDS).when(has_document),
         item("View", msg::SHOW_NOTES, per("shift+mod+alt+4", "ctrl+shift+5", "ctrl+alt+shift+4"), |s, _| crate::edit::notes::toggle_markers(s)).doc().id_("show-notes"),
         // Next/Previous comment as in Pages and Keynote (⌥⌘K, ⇧⌥⌘K) and LibreOffice (Ctrl+Alt+Page Down/Up).
         item("View", msg::NEXT_NOTE, per("mod+alt+k", "ctrl+alt+pagedown", "ctrl+alt+pagedown"), |s, _| crate::edit::notes::step(s, true)).doc().id_("next-note"),
@@ -944,6 +1088,7 @@ fn table() -> Vec<Command> {
         .sub_(msg::SPLIT_VIEW, msg::CLOSE_PANE)
         .when(crate::split::two),
         plain("View", msg::COMPARE_WITH, |s, _| crate::split::compare_with(s)).sub_(msg::SPLIT_VIEW, msg::COMPARE_WITH).when(has_document),
+        plain("View", msg::OVERLAY_COMMAND, crate::overlay::open_picker).sub_(msg::SPLIT_VIEW, msg::OVERLAY_COMMAND).id_("overlay-with").tool("overlay-with", &crate::toolbox::OVERLAY).keywords_(msg::OVERLAY_KEYWORDS).when(has_document).doc(),
         item("View", msg::NEXT_CHANGE, per("mod+alt+down", "f7", "f7"), |s, _| crate::compare::next(s)).when(crate::compare::active).doc(),
         item("View", msg::PREVIOUS_CHANGE, per("mod+alt+up", "shift+f7", "shift+f7"), |s, _| crate::compare::previous(s)).when(crate::compare::active).doc(),
         plain("View", msg::STOP_COMPARING, |s, _| crate::compare::stop(s)).when(crate::compare::active).doc(),
@@ -980,7 +1125,7 @@ fn table() -> Vec<Command> {
         // SumatraPDF, where Ctrl+0 and Ctrl+2 fit the page.
         key(Global, msg::SHOW_LAST_TAB, per("mod+9", "alt+9", "mod+9"), |s, _| show_tab(s, usize::MAX)),
         // The ≡ menu, as a menu bar's key opens it on Windows and Linux (a tap of Alt too:
-        // keymap::alt_tap); macOS has the system's menu bar, which Ctrl+F2 reaches.
+        // keymap::after); macOS has the system's menu bar, which Ctrl+F2 reaches.
         key(Global, msg::MAIN_MENU, per("", "f10", "f10"), |s, tx| crate::chrome::open_menu(s, tx, true)).id_("menu").system_(per("ctrl+f2", "", "")),
         // The page view: arrows by a line, Page Up and Down and Space by a screen (Space pans
         // while held, so it pages when let go), Home and End to the ends; ⌘↑ and ⌘↓ on macOS
@@ -1063,10 +1208,10 @@ fn table() -> Vec<Command> {
         key(Scene3D, msg::SCENE3D_ORBIT_DOWN, same("down"), |s, _| crate::scene3d::key_orbit(s, 0.0, 1.0)).id_("scene3d-orbit-down"),
         key(Scene3D, msg::SCENE3D_ZOOM_IN, same("plus, equal"), |s, _| crate::scene3d::key_zoom(s, true)).id_("scene3d-zoom-in"),
         key(Scene3D, msg::SCENE3D_ZOOM_OUT, same("minus"), |s, _| crate::scene3d::key_zoom(s, false)).id_("scene3d-zoom-out"),
-        key(Grid, msg::PAGE_ABOVE, same("up"), |s, _| crate::arrange::step(s, 0, -1)).instead(&["scroll-up"]).id_("grid-up"),
-        key(Grid, msg::PAGE_BELOW, same("down"), |s, _| crate::arrange::step(s, 0, 1)).instead(&["scroll-down"]).id_("grid-down"),
-        key(Grid, msg::PAGE_LEFT, same("left"), |s, _| crate::arrange::step(s, -1, 0)).instead(&["scroll-left"]).id_("grid-left"),
-        key(Grid, msg::PAGE_RIGHT, same("right"), |s, _| crate::arrange::step(s, 1, 0)).instead(&["scroll-right"]).id_("grid-right"),
+        key(Grid, msg::PAGE_ABOVE, same("up"), |s, _| crate::arrange::step(s, 0, -1)).instead(&["scroll-up", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("grid-up"),
+        key(Grid, msg::PAGE_BELOW, same("down"), |s, _| crate::arrange::step(s, 0, 1)).instead(&["scroll-down", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("grid-down"),
+        key(Grid, msg::PAGE_LEFT, same("left"), |s, _| crate::arrange::step(s, -1, 0)).instead(&["scroll-left", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("grid-left"),
+        key(Grid, msg::PAGE_RIGHT, same("right"), |s, _| crate::arrange::step(s, 1, 0)).instead(&["scroll-right", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("grid-right"),
         key(Grid, msg::OPEN_THE_PAGE, same("enter"), |s, _| crate::arrange::open_current(s)).id_("grid-open"),
         // The thumbnails with the keyboard on one.
         key(Thumbnails, msg::SELECT_PAGE_BEFORE, same("up"), |s, tx| crate::edit::pages::step(s, tx, false, false)).id_("thumbnail-previous"),
@@ -1089,15 +1234,25 @@ fn table() -> Vec<Command> {
         key(Picked, msg::DELETE_SELECTED, same("backspace, delete"), |s, _| crate::edit::markup::delete_selected(s)).instead(&["delete-pages", "remove-last-mark"]).id_("delete-selected"),
         key(Picked, msg::MARKUP_EDIT_TEXT, same("enter"), |s, _| crate::edit::markup::edit_picked(s)).when(crate::edit::markup::picked_text_box).instead(&["grid-open", "apply-crop", "place-text-box", "choose", "scan-next-page", "stamp-place-middle"]).id_("edit-text-box"),
         // A point at a time, ten with Shift.
-        key(Picked, msg::MARKUP_MOVE_LEFT, same("left"), |s, _| crate::edit::markup::nudge(s, [-1.0, 0.0])).when(crate::edit::markup::nudgeable).instead(&["scroll-left", "grid-left"]).id_("move-picked-left"),
-        key(Picked, msg::MARKUP_MOVE_RIGHT, same("right"), |s, _| crate::edit::markup::nudge(s, [1.0, 0.0])).when(crate::edit::markup::nudgeable).instead(&["scroll-right", "grid-right"]).id_("move-picked-right"),
-        key(Picked, msg::MARKUP_MOVE_UP, same("up"), |s, _| crate::edit::markup::nudge(s, [0.0, -1.0])).when(crate::edit::markup::nudgeable).instead(&["scroll-up", "grid-up", "choose-previous"]).id_("move-picked-up"),
-        key(Picked, msg::MARKUP_MOVE_DOWN, same("down"), |s, _| crate::edit::markup::nudge(s, [0.0, 1.0])).when(crate::edit::markup::nudgeable).instead(&["scroll-down", "grid-down", "choose-next"]).id_("move-picked-down"),
+        key(Picked, msg::MARKUP_MOVE_LEFT, same("left"), |s, _| crate::edit::markup::nudge(s, [-1.0, 0.0])).when(crate::edit::markup::nudgeable).instead(&["scroll-left", "grid-left", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("move-picked-left"),
+        key(Picked, msg::MARKUP_MOVE_RIGHT, same("right"), |s, _| crate::edit::markup::nudge(s, [1.0, 0.0])).when(crate::edit::markup::nudgeable).instead(&["scroll-right", "grid-right", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("move-picked-right"),
+        key(Picked, msg::MARKUP_MOVE_UP, same("up"), |s, _| crate::edit::markup::nudge(s, [0.0, -1.0])).when(crate::edit::markup::nudgeable).instead(&["scroll-up", "grid-up", "choose-previous", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("move-picked-up"),
+        key(Picked, msg::MARKUP_MOVE_DOWN, same("down"), |s, _| crate::edit::markup::nudge(s, [0.0, 1.0])).when(crate::edit::markup::nudgeable).instead(&["scroll-down", "grid-down", "choose-next", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("move-picked-down"),
         key(Picked, msg::MARKUP_MOVE_LEFT, same("shift+left"), |s, _| crate::edit::markup::nudge(s, [-10.0, 0.0])).when(crate::edit::markup::nudgeable).id_("move-picked-left-far"),
         key(Picked, msg::MARKUP_MOVE_RIGHT, same("shift+right"), |s, _| crate::edit::markup::nudge(s, [10.0, 0.0])).when(crate::edit::markup::nudgeable).id_("move-picked-right-far"),
         key(Picked, msg::MARKUP_MOVE_UP, same("shift+up"), |s, _| crate::edit::markup::nudge(s, [0.0, -10.0])).when(crate::edit::markup::nudgeable).id_("move-picked-up-far"),
         key(Picked, msg::MARKUP_MOVE_DOWN, same("shift+down"), |s, _| crate::edit::markup::nudge(s, [0.0, 10.0])).when(crate::edit::markup::nudgeable).id_("move-picked-down-far"),
         key(Markup, msg::ADD_TEXT_BOX, same("enter"), |s, _| crate::edit::markup::place_in_view(s)).when(crate::edit::markup::boxing).instead(&["grid-open", "choose", "scan-next-page"]).id_("place-text-box"),
+        key(Markup, msg::MEASURE_FINISH_SHAPE, same("enter"), |s, _| {
+            crate::edit::measure::finish_draft(s);
+        })
+        .when(crate::edit::measure::has_draft)
+        .instead(&["grid-open", "rename-bookmark"]),
+        key(Markup, msg::MEASURE_REMOVE_POINT, same("backspace"), |s, _| {
+            crate::edit::measure::remove_last_point(s);
+        })
+        .when(crate::edit::measure::has_draft)
+        .instead(&["remove-last-mark", "delete-pages"]),
         // A picked text box copied, to paste into this document or another (Edit ▸ Paste,
         // edit/text_box.rs); a focused field keeps ⌘C.
         key(Picked, msg::COPY, same("mod+c"), crate::edit::text_box::copy).when(crate::edit::text_box::copies).instead(&["copy"]).id_("copy-text-box"),
@@ -1116,8 +1271,8 @@ fn table() -> Vec<Command> {
         .id_("remove-last-mark"),
         key(Crop, msg::CROP_BUTTON, same("enter"), |s, _| crate::edit::crop::apply(s)).instead(&["grid-open"]).id_("apply-crop"),
         key(Snapshot, msg::SNAPSHOT_COPY, same("enter"), crate::snapshot::copy).instead(&["grid-open"]).id_("snapshot-copy"),
-        key(SplitChooser, msg::PREVIOUS_CHOICE, same("up"), |s, _| crate::split::chooser_step(s, false)).instead(&["scroll-up", "grid-up"]).id_("choose-previous"),
-        key(SplitChooser, msg::NEXT_CHOICE, same("down"), |s, _| crate::split::chooser_step(s, true)).instead(&["scroll-down", "grid-down"]).id_("choose-next"),
+        key(SplitChooser, msg::PREVIOUS_CHOICE, same("up"), |s, _| crate::split::chooser_step(s, false)).instead(&["scroll-up", "grid-up", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("choose-previous"),
+        key(SplitChooser, msg::NEXT_CHOICE, same("down"), |s, _| crate::split::chooser_step(s, true)).instead(&["scroll-down", "grid-down", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("choose-next"),
         key(SplitChooser, msg::CHOOSE, same("enter"), |s, _| crate::split::chooser_pick(s)).instead(&["grid-open"]).id_("choose"),
         key(Scan, msg::SCAN_NEXT_PAGE, same("enter"), |s, _| crate::scan::next_page(s)).when(crate::scan::can_next_page).instead(&["grid-open"]).needs(Needs::Scanner),
         // macOS's "stop" over Stop agents while scanning; elsewhere Esc stops.
@@ -1128,11 +1283,20 @@ fn table() -> Vec<Command> {
         key(GoTo, msg::OPEN_THE_PAGE, same("enter"), |s, _| goto_typed(s)).id_("go-to-typed-page"),
         key(OutlineFilter, msg::FIRST_MATCH, same("enter"), |s, _| crate::outline::filter_jump(s)).id_("outline-filter-jump"),
         key(TextEdit, msg::FINISH_EDITING, same("mod+enter"), |s, tx| {
-            crate::edit::text_edit::commit(s);
+            crate::edit::elements::finish(s);
             tx.blur();
         })
         // Return inserts a new line; Cmd/Ctrl+Return (or clicking elsewhere) finishes editing.
-        .when(|s| s.edit.te.open.is_some()),
+        .when(crate::edit::elements::typing),
+        // From cell to cell of a table being typed in, and with a cell picked.
+        key(TextEdit, msg::TABLE_NEXT_CELL, same("tab"), |s, _| crate::edit::table_edit::step(s, true)).when(crate::edit::table_edit::typing).id_("table-type-next"),
+        key(TextEdit, msg::TABLE_PREVIOUS_CELL, same("shift+tab"), |s, _| crate::edit::table_edit::step(s, false)).when(crate::edit::table_edit::typing).id_("table-type-previous"),
+        key(Cell, msg::TABLE_NEXT_CELL, same("tab"), |s, _| crate::edit::table_edit::step(s, true)).id_("table-next-cell"),
+        key(Cell, msg::TABLE_PREVIOUS_CELL, same("shift+tab"), |s, _| crate::edit::table_edit::step(s, false)).id_("table-previous-cell"),
+        key(Cell, msg::MARKUP_MOVE_LEFT, same("left"), |s, _| crate::edit::table_edit::go(s, 0, -1)).instead(&["move-picked-left", "scroll-left", "grid-left", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("table-cell-left"),
+        key(Cell, msg::MARKUP_MOVE_RIGHT, same("right"), |s, _| crate::edit::table_edit::go(s, 0, 1)).instead(&["move-picked-right", "scroll-right", "grid-right", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("table-cell-right"),
+        key(Cell, msg::MARKUP_MOVE_UP, same("up"), |s, _| crate::edit::table_edit::go(s, -1, 0)).instead(&["move-picked-up", "scroll-up", "grid-up", "choose-previous", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("table-cell-up"),
+        key(Cell, msg::MARKUP_MOVE_DOWN, same("down"), |s, _| crate::edit::table_edit::go(s, 1, 0)).instead(&["move-picked-down", "scroll-down", "grid-down", "choose-next", "previous-page", "next-page", "previous-screen", "next-screen"]).id_("table-cell-down"),
         // Tab and ⇧Tab while a field is being filled (elsewhere Tab moves through the window's
         // controls); from the palette, a document's fields to fill. Their ids from before "form"
         // was in their names, which the settings file's shortcuts go by.
@@ -1140,7 +1304,7 @@ fn table() -> Vec<Command> {
         key(FormField, msg::PREVIOUS_FIELD, same("shift+tab"), |s, tx| crate::edit::forms::step(s, false, tx)).when(crate::edit::forms::has_fillable).listed().id_("previous-field"),
         key(FormField, msg::PRESS_FIELD, same("enter, space"), |s, _| crate::edit::forms::act(s))
             .when(crate::edit::forms::on_widget)
-            .instead(&["next-screen-or-pan", "grid-open", "apply-crop", "choose", "scan-next-page", "edit-text-box", "place-text-box", "stamp-place-middle"])
+            .instead(&["next-screen-or-pan", "next-page", "previous-page", "next-screen", "previous-screen", "grid-open", "apply-crop", "choose", "scan-next-page", "edit-text-box", "place-text-box", "stamp-place-middle"])
             .id_("press-field"),
         // The palette, Settings, the toolbar being customised and the dialogs.
         key(Palette, msg::PREVIOUS_COMMAND, same("up"), |s, tx| crate::palette::step(s, tx, false)).id_("palette-previous"),
@@ -1154,6 +1318,7 @@ fn table() -> Vec<Command> {
         key(Customize, msg::REMOVE_TOOL, same("backspace, delete"), crate::tools::remove_focused),
         key(Customize, msg::MOVE_TOOL_LEFT, same("alt+left"), |s, tx| crate::tools::move_focused(s, tx, false)).instead(&["back", "picked-shrink"]),
         key(Customize, msg::MOVE_TOOL_RIGHT, same("alt+right"), |s, tx| crate::tools::move_focused(s, tx, true)).instead(&["forward", "picked-grow"]),
+        key(Dialog, msg::PASTE, same("mod+v"), crate::edit::sign::paste_image).when(crate::edit::sign::image_mode).id_("paste-signature-image"),
         key(Dialog, msg::CLOSE_ABOUT, same("mod+w"), |s, _| crate::about::close(s)).when(|s| s.about.open).id_("close-about"),
         key(Dialog, msg::CLOSE, same("mod+w"), |s, _| crate::whats_new::close(s)).when(|s| s.whats_new.open).id_("close-whats-new"),
         key(Dialog, msg::CLOSE, same("mod+w"), |s, _| crate::signatures::close(s)).when(crate::signatures::active).id_("close-signatures"),
@@ -1167,8 +1332,19 @@ fn table() -> Vec<Command> {
     for (n, set) in (0u8..).zip(SET_COLOUR) {
         list.push(Command { title: Title::Colour(n), ..key(Global, Msg::EMPTY, Keys::NONE, set).listed() });
     }
+    // App appearance: System, Light, Dark, from the palette (Settings ▸ Appearance has the control).
+    for (n, set) in (0u8..3).zip(SET_APP_APPEARANCE) {
+        list.push(Command { title: Title::AppAppearance(n), ..key(Global, Msg::EMPTY, Keys::NONE, set).listed() });
+    }
     list
 }
+
+/// App appearance n's actions (0: System, 1: Light, 2: Dark).
+const SET_APP_APPEARANCE: [fn(&mut App, &mut Tx); 3] = [
+    |s, tx| crate::appearance::set(s, 0, tx),
+    |s, tx| crate::appearance::set(s, 1, tx),
+    |s, tx| crate::appearance::set(s, 2, tx),
+];
 
 /// Theme colour n's actions, Auto first (a command's action is a plain function).
 const SET_COLOUR: [fn(&mut App, &mut Tx); 1 + crate::theme_color::ALL.len()] = [
@@ -1243,5 +1419,168 @@ mod tests {
         }
         let mac = keys(rune::KeyPlatform::Mac);
         assert_eq!(mac, ["mod+shift+z"]);
+    }
+
+    /// Both native desktop (`ocr-native`) and browser (`wasm32`) expose Recognise all pages and
+    /// Save searchable PDF in the File menu and command palette, gated on an open document.
+    #[test]
+    fn ocr_batch_commands_are_shared_by_desktop_and_web() {
+        let expected = cfg!(any(feature = "ocr-native", target_arch = "wasm32"));
+        assert_eq!(Needs::Ocr.built(), expected);
+        let app = crate::app::init_headless();
+        for msg in [msg::OCR_RECOGNIZE_ALL, msg::OCR_SAVE_SEARCHABLE] {
+            let found = all().iter().find(|c| matches!(c.title, Title::Msg(m) if m == msg));
+            assert_eq!(found.is_some(), expected, "{}", msg.english());
+            if let Some(c) = found {
+                assert_eq!(c.menu, "File");
+                assert_eq!(c.needs, Some(Needs::Ocr));
+                assert!(c.in_palette());
+                assert!(!c.is_enabled(&app), "disabled without an open document");
+            }
+        }
+    }
+
+    /// A headless app with one tab whose Fit Page layout is fitted to page 0.
+    fn screen_app(sizes: Vec<reader_core::Size>, viewport: [f32; 2], scale: f32, arrange: crate::layout::Arrange, fit: Fit) -> App {
+        let mut app = crate::app::init_headless();
+        (app.viewport, app.canvas, app.scale) = (viewport, viewport, scale);
+        let sizes = std::sync::Arc::new(sizes);
+        let zoom = crate::tab::fit_zoom_of(&sizes, 0, arrange, fit, viewport).unwrap_or(1.0);
+        let mut tab = crate::tab::Tab::new(1, std::path::PathBuf::from("test.pdf"));
+        tab.hints = Some((false, false));
+        tab.view.fit = fit;
+        tab.view.layout = crate::layout::Layout::arranged(sizes, zoom, viewport, scale, arrange);
+        (tab.view.placed, tab.view.viewport) = (true, viewport);
+        (app.tabs, app.active) = (vec![tab], 0);
+        app
+    }
+
+    /// Screen steps in Fit Page land on row tops without drift, while mixed-height,
+    /// thin and fractional-DPI rows never skip back or deadlock.
+    #[test]
+    fn fit_page_screen_steps_align_and_never_stall() {
+        use crate::layout::{Arrange, GAP};
+        use reader_core::Size;
+
+        let mut tx = rune::Tx::default();
+
+        // Uniform portrait pages: the usual overlap no longer accumulates drift.
+        let portrait = vec![Size::new(612.0, 792.0); 10];
+        let vp = [1694.0, 981.0];
+        let mut app = screen_app(portrait, vp, 1.0, Arrange::default(), Fit::Page);
+        for _ in 0..7 {
+            screen(&mut app, &mut tx, true);
+        }
+        let tab = app.tab().unwrap();
+        assert_eq!(tab.view.current_page(vp), 7);
+        assert_eq!(tab.view.scroll[1], tab.view.layout.row_tops[7] - GAP);
+        for _ in 0..7 {
+            screen(&mut app, &mut tx, false);
+        }
+        let tab = app.tab().unwrap();
+        assert_eq!(tab.view.current_page(vp), 0);
+        assert_eq!(tab.view.scroll[1], 0.0);
+        app.fit(Fit::Width);
+        let before = app.tab().unwrap().view.scroll[1];
+        screen(&mut app, &mut tx, true);
+        let after = app.tab().unwrap().view.scroll[1];
+        assert_eq!(after - before, vp[1] - 40.0);
+
+        // Two-up spreads, with and without a cover page.
+        for cover in [false, true] {
+            let arrange = Arrange { per_row: 2, cover, r2l: false };
+            let vp = [1600.0, 900.0];
+            let mut app = screen_app(vec![Size::new(612.0, 792.0); 8], vp, 1.0, arrange, Fit::Page);
+            let layout = app.tab().unwrap().view.layout.clone();
+            let mut rows = Vec::new();
+            let mut i = 0;
+            while i < layout.len() {
+                let row = layout.row_of(i);
+                rows.push(row.start);
+                i = row.end;
+            }
+            let maxy = (layout.height - vp[1]).max(0.0);
+            let mut tx = rune::Tx::default();
+            for &start in &rows[1..] {
+                screen(&mut app, &mut tx, true);
+                let want = layout.row_tops[start] - GAP;
+                let got = app.tab().unwrap().view.scroll[1];
+                if want <= maxy {
+                    assert_eq!(got, want, "cover {cover} down to {start}");
+                } else {
+                    assert_eq!(got, maxy.round(), "cover {cover} bottom at {start}");
+                }
+            }
+            for &start in rows[..rows.len() - 1].iter().rev() {
+                screen(&mut app, &mut tx, false);
+                assert_eq!(app.tab().unwrap().view.scroll[1], layout.row_tops[start] - GAP, "cover {cover} up to {start}");
+            }
+            assert_eq!(app.tab().unwrap().view.scroll[1], 0.0);
+        }
+
+        // A tall page drops to the 40-point overlap step from its top, so it skips nothing.
+        let vp = [1000.0, 900.0];
+        let mut app = screen_app(vec![Size::new(612.0, 792.0), Size::new(612.0, 2000.0), Size::new(612.0, 792.0)], vp, 1.0, Arrange::default(), Fit::Page);
+        screen(&mut app, &mut tx, true);
+        let tall_top = app.tab().unwrap().view.scroll[1];
+        assert_eq!(tall_top, app.tab().unwrap().view.layout.row_tops[1] - GAP);
+        screen(&mut app, &mut tx, true);
+        assert_eq!(app.tab().unwrap().view.scroll[1] - tall_top, vp[1] - 40.0);
+
+        // Mixed-height rows: up moves strictly upward back to the top at 1.0 and 1.2.
+        for scale in [1.0, 1.2] {
+            let vp = [1000.0, 900.0];
+            let sizes = vec![Size::new(612.0, 792.0), Size::new(612.0, 180.0), Size::new(612.0, 792.0), Size::new(612.0, 792.0)];
+            let mut app = screen_app(sizes, vp, scale, Arrange::default(), Fit::Page);
+            screen(&mut app, &mut tx, true);
+            let mut last = app.tab().unwrap().view.scroll[1];
+            assert!(last > 0.0, "down did not advance at {scale}");
+            for _ in 0..8 {
+                if last == 0.0 {
+                    break;
+                }
+                screen(&mut app, &mut tx, false);
+                let now = app.tab().unwrap().view.scroll[1];
+                assert!(now < last, "up stalled or reversed at {scale}: {last} -> {now}");
+                last = now;
+            }
+            assert_eq!(last, 0.0, "up never returned to the top at {scale}");
+
+            let vp = [1000.0, 816.0];
+            let sizes = vec![Size::new(612.0, 792.0), Size::new(612.0, 100.0), Size::new(612.0, 792.0)];
+            let mut app = screen_app(sizes, vp, 1.0, Arrange::default(), Fit::Page);
+            app.tab_mut().unwrap().view.scroll[1] = 700.0;
+            let mut last = 700.0;
+            for _ in 0..8 {
+                if last == 0.0 {
+                    break;
+                }
+                screen(&mut app, &mut tx, false);
+                let now = app.tab().unwrap().view.scroll[1];
+                assert!(now < last, "up from 700 reversed or stalled: {last} -> {now}");
+                last = now;
+            }
+            assert_eq!(last, 0.0);
+        }
+
+        // A thin row after fitting a wide page cannot deadlock or reverse on snappy steps.
+        for scale in [1.0, 1.3] {
+            let vp = [800.0, 800.0];
+            let sizes = vec![Size::new(6120.0, 80.0), Size::new(612.0, 7920.0), Size::new(612.0, 7920.0)];
+            let mut app = screen_app(sizes, vp, scale, Arrange::default(), Fit::Page);
+            let mut last = 0.0;
+            for _ in 0..3 {
+                screen(&mut app, &mut tx, true);
+                let now = app.tab().unwrap().view.scroll[1];
+                assert!(now > last, "down stalled or reversed at {scale}: {last} -> {now}");
+                last = now;
+            }
+        }
+        let vp = [800.0, 800.0];
+        let sizes = vec![Size::new(6120.0, 80.0), Size::new(612.0, 7920.0), Size::new(612.0, 7920.0)];
+        let mut app = screen_app(sizes, vp, 1.0, Arrange::default(), Fit::Page);
+        app.tab_mut().unwrap().view.scroll[1] = 23.0;
+        screen(&mut app, &mut tx, true);
+        assert!(app.tab().unwrap().view.scroll[1] > 23.0, "down reversed from 23 to {}", app.tab().unwrap().view.scroll[1]);
     }
 }

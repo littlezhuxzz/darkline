@@ -10,8 +10,9 @@ use crate::pdf::{Data, Dict, Obj, Ref, StreamObj};
 use crate::util::{decode_text, encode_text, invalid};
 use kurbo::{Affine, Point};
 use reader_core::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Shape {
@@ -140,6 +141,23 @@ impl Shape {
         })
     }
 
+    /// The rectangle round a drawing's points, its line's width apart; none for what has no points
+    /// to turn or stretch: text marks, notes, text boxes, carets.
+    pub fn extent(&self) -> Option<[f64; 4]> {
+        let pts: Vec<[f64; 2]> = match self {
+            Shape::Ink(st) => st.iter().flatten().copied().collect(),
+            Shape::PressureInk(st) => st.iter().flatten().map(|q| [q[0], q[1]]).collect(),
+            Shape::Square(r) | Shape::Circle(r) => vec![[r[0], r[1]], [r[2], r[3]]],
+            Shape::Arrow(a, b) | Shape::Line { from: a, to: b, .. } => vec![*a, *b],
+            Shape::Polygon(p) | Shape::PolyLine(p) => p.clone(),
+            _ => return None,
+        };
+        if pts.is_empty() || pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            return None;
+        }
+        Some(pts.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]))
+    }
+
     /// The shape turned `deg` degrees clockwise as shown (page space, y down) about the middle of
     /// its points: a rectangle becomes the polygon of its corners and an ellipse a polygon along
     /// it, as a `/Square` or `/Circle` can't turn. None for what has no points to turn: text
@@ -148,20 +166,11 @@ impl Shape {
         if !deg.is_finite() {
             return None;
         }
-        let pts: Vec<[f64; 2]> = match self {
-            Shape::Ink(st) => st.iter().flatten().copied().collect(),
-            Shape::PressureInk(st) => st.iter().flatten().map(|q| [q[0], q[1]]).collect(),
-            Shape::Square(r) => vec![[r[0], r[1]], [r[2], r[3]]],
-            Shape::Circle(r) => ellipse_points(r),
-            Shape::Arrow(a, b) | Shape::Line { from: a, to: b, .. } => vec![*a, *b],
-            Shape::Polygon(p) | Shape::PolyLine(p) => p.clone(),
-            _ => return None,
-        };
+        let b = self.extent()?;
         if deg % 360.0 == 0.0 {
             return Some(self.clone());
         }
-        let (lo, hi) = pts.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
-        let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+        let c = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
         let (sn, cs) = deg.to_radians().sin_cos();
         let t = |p: &[f64; 2]| {
             let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
@@ -270,6 +279,12 @@ pub struct Markup {
     /// Where it goes in the page's annotation list, when adding it.
     #[serde(default)]
     pub insert_at: Option<usize>,
+    /// Measurement settings and label, when this markup measures something.
+    #[serde(default)]
+    pub measure: Option<reader_core::measure::MeasureData>,
+    /// Review status.
+    #[serde(default)]
+    pub status: reader_core::measure::AnnotStatus,
 }
 
 impl Default for Markup {
@@ -289,6 +304,8 @@ impl Default for Markup {
             ocg: None,
             open: false,
             insert_at: None,
+            measure: None,
+            status: reader_core::measure::AnnotStatus::None,
         }
     }
 }
@@ -439,7 +456,7 @@ fn standard_by_resource(name: &str) -> Option<StandardFont> {
 
 /// A standard font's code for a character (Symbol's and ZapfDingbats' own encodings are the
 /// character's code).
-fn standard_code(f: StandardFont, c: char) -> Option<u8> {
+pub(super) fn standard_code(f: StandardFont, c: char) -> Option<u8> {
     if f.own_encoding() {
         ('\u{20}'..='\u{ff}').contains(&c).then_some(c as u8)
     } else {
@@ -466,7 +483,7 @@ fn seed_text_font(set: &mut Setter, font: &FontSpec) -> Result<()> {
             }
         }
         FontSpec::System(name) => {
-            let (data, index) = reader_core::fonts::family(name, false, false)
+            let (data, index) = super::fonts::system_face(name)
                 .ok_or_else(|| unsupported(&format!("no font family {name:?} is installed here, or this build has no system fonts: give a font file instead")))?;
             if set.seed(data, index) {
                 Ok(())
@@ -487,15 +504,26 @@ pub fn text_box_font_available(font: &FontSpec) -> bool {
     use super::scripts::Face;
     match font {
         FontSpec::Standard(_) => true,
-        FontSpec::System(name) => reader_core::fonts::family(name, false, false).is_some_and(|(data, index)| Face::new(data, index, true).is_some()),
+        FontSpec::System(name) => super::fonts::system_face(name).is_some_and(|(data, index)| Face::new(data, index, true).is_some()),
         FontSpec::Embedded { bytes, index, .. } => Face::new(bytes.clone(), *index, true).is_some(),
     }
 }
 
 pub fn text_box_font_label(font: Option<&FontSpec>) -> String {
+    use StandardFont as F;
     match font {
-        None => "Helvetica".into(),
-        Some(FontSpec::Standard(StandardFont::TimesRoman)) => "Times".into(),
+        None | Some(FontSpec::Standard(F::Helvetica)) => "Helvetica".into(),
+        Some(FontSpec::Standard(F::HelveticaBold)) => "Helvetica Bold".into(),
+        Some(FontSpec::Standard(F::HelveticaOblique)) => "Helvetica Italic".into(),
+        Some(FontSpec::Standard(F::HelveticaBoldOblique)) => "Helvetica Bold Italic".into(),
+        Some(FontSpec::Standard(F::TimesRoman)) => "Times".into(),
+        Some(FontSpec::Standard(F::TimesBold)) => "Times Bold".into(),
+        Some(FontSpec::Standard(F::TimesItalic)) => "Times Italic".into(),
+        Some(FontSpec::Standard(F::TimesBoldItalic)) => "Times Bold Italic".into(),
+        Some(FontSpec::Standard(F::Courier)) => "Courier".into(),
+        Some(FontSpec::Standard(F::CourierBold)) => "Courier Bold".into(),
+        Some(FontSpec::Standard(F::CourierOblique)) => "Courier Italic".into(),
+        Some(FontSpec::Standard(F::CourierBoldOblique)) => "Courier Bold Italic".into(),
         Some(f) => f.describe(),
     }
 }
@@ -526,56 +554,417 @@ pub fn common_text_box_fonts() -> Vec<Option<FontSpec>> {
     out
 }
 
+fn strip_subset_tag(name: &str) -> &str {
+    match name.split_once('+') {
+        Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|c| c.is_ascii_uppercase()) => rest,
+        _ => name,
+    }
+}
+
+fn font_descriptor(d: &EditDoc, font: &Dict) -> Option<Dict> {
+    d.dget(font, b"FontDescriptor")
+        .or_else(|| {
+            let descendants = d.dget(font, b"DescendantFonts")?;
+            let first = d.resolve(descendants.as_array()?.first()?);
+            d.dget(first.as_dict()?, b"FontDescriptor")
+        })
+        .and_then(|o| o.as_dict().cloned())
+}
+
 fn descriptor_family(d: &EditDoc, font: &Dict) -> Option<String> {
-    let descriptor = d.dget(font, b"FontDescriptor")?;
-    match d.dget(descriptor.as_dict()?, b"FontFamily")? {
+    let descriptor = font_descriptor(d, font)?;
+    match d.dget(&descriptor, b"FontFamily")? {
         Obj::Str(s) => Some(decode_text(&s)).filter(|n| !n.trim().is_empty()),
         Obj::Name(n) => Some(String::from_utf8_lossy(&n).into_owned()),
         _ => None,
     }
 }
 
-fn document_family(d: &EditDoc, font: &Dict) -> Option<FontSpec> {
-    let base = d.dget(font, b"BaseFont");
-    let name = base.as_ref().and_then(Obj::as_name).unwrap_or_default();
-    let name = if name.get(6) == Some(&b'+') && name[..6].iter().all(u8::is_ascii_uppercase) { &name[7..] } else { name };
-    let clean = String::from_utf8_lossy(name);
-    let family = super::chain::family_of(&clean);
-    let descriptor = descriptor_family(d, font).or_else(|| {
-        let descendants = d.dget(font, b"DescendantFonts")?;
-        let first = d.resolve(descendants.as_array()?.first()?);
-        descriptor_family(d, first.as_dict()?)
+/// Identity and style read from an embedded TrueType/OpenType `FontFile2` or `FontFile3` stream.
+/// Producers such as Microsoft Print To PDF give CID fonts synthetic names (`/CIDFont+F1`), omit
+/// `/FontFamily` and `/FontWeight`, and set misleading `/Flags`; the embedded font's own `name`,
+/// `OS/2`, `head` and `post` tables carry the real family, weight, slant and class.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EmbeddedFontMeta {
+    pub names: Vec<String>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub mono: Option<bool>,
+    pub serif: Option<bool>,
+}
+
+/// Bounded per-page cache of decoded SFNT `FontFile2`/`FontFile3` metadata so reused Form XObjects
+/// decode each indirect font stream once and an adversarial page with hundreds of distinct embedded
+/// fonts cannot stall hover or font-menu population.
+#[derive(Default)]
+pub(crate) struct EmbeddedFontCache {
+    by_ref: HashMap<Ref, Option<Rc<EmbeddedFontMeta>>>,
+    decodes: usize,
+    decoded_bytes: usize,
+}
+
+impl EmbeddedFontCache {
+    const MAX_DECODES: usize = 64;
+    const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+    fn cache_none(by_ref: &mut HashMap<Ref, Option<Rc<EmbeddedFontMeta>>>, file: &Obj) {
+        if let Some(r) = file.as_ref() {
+            by_ref.insert(r, None);
+        }
+    }
+
+    pub(crate) fn meta_for_obj(&mut self, d: &EditDoc, file: &Obj) -> Option<Rc<EmbeddedFontMeta>> {
+        if let Some(r) = file.as_ref()
+            && let Some(cached) = self.by_ref.get(&r)
+        {
+            return cached.clone();
+        }
+        let resolved = d.resolve(file);
+        let Obj::Stream(stream) = resolved else {
+            Self::cache_none(&mut self.by_ref, file);
+            return None;
+        };
+        let subtype = d.dget(&stream.dict, b"Subtype");
+        if let Some(name) = subtype.as_ref().and_then(Obj::as_name)
+            && name != b"OpenType"
+        {
+            Self::cache_none(&mut self.by_ref, file);
+            return None;
+        }
+        if self.decodes >= Self::MAX_DECODES {
+            return None;
+        }
+        let remaining = Self::MAX_TOTAL_BYTES.saturating_sub(self.decoded_bytes);
+        let cap = remaining.min(Self::MAX_FONT_BYTES);
+        if cap == 0 {
+            return None;
+        }
+        self.decodes += 1;
+        let meta = match d.stream_decoded_bounded(&stream, cap) {
+            Some(bytes) => {
+                self.decoded_bytes = self.decoded_bytes.saturating_add(bytes.len());
+                embedded_font_meta_from_bytes(&bytes).map(Rc::new)
+            }
+            None => {
+                self.decoded_bytes = self.decoded_bytes.saturating_add(cap);
+                None
+            }
+        };
+        if let Some(r) = file.as_ref() {
+            self.by_ref.insert(r, meta.clone());
+        }
+        meta
+    }
+
+    pub(crate) fn meta_for_font(&mut self, d: &EditDoc, font: &Dict) -> Option<Rc<EmbeddedFontMeta>> {
+        let descriptor = font_descriptor(d, font)?;
+        let file = descriptor.get(b"FontFile2").or_else(|| descriptor.get(b"FontFile3"))?;
+        self.meta_for_obj(d, file)
+    }
+}
+
+/// Match whole ASCII words (delimited by non-alphanumeric separators) to avoid substring false
+/// positives such as `"code"` inside `"Unicode"` or `"demi"` inside `"Academic"`.
+pub(crate) fn has_word(text: &str, words: &[&str]) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| words.iter().any(|w| tok.eq_ignore_ascii_case(w)))
+}
+
+/// Read `name`, `OS/2`, `head` and `post` metadata from an embedded SFNT font program.
+fn embedded_font_meta_from_bytes(bytes: &[u8]) -> Option<EmbeddedFontMeta> {
+    use skrifa::MetadataProvider;
+    use skrifa::raw::TableProvider;
+    use skrifa::raw::tables::{head::MacStyle, os2::SelectionFlags};
+    use skrifa::string::StringId;
+
+    const MAX_NAME_CHARS: usize = 256;
+    let sfnt = skrifa::FontRef::new(bytes).ok()?;
+
+    let mut names = Vec::new();
+    let mut push_name = |raw: &str| {
+        let clean = strip_subset_tag(raw.trim()).trim();
+        if clean.is_empty() {
+            return;
+        }
+        if !names.iter().any(|n: &String| n.eq_ignore_ascii_case(clean)) {
+            names.push(clean.to_string());
+        }
+        let fam = super::chain::family_of(clean);
+        let fam = fam.trim();
+        if !fam.is_empty() && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(fam)) {
+            names.push(fam.to_string());
+        }
+    };
+    let mut style_strings = Vec::new();
+    for id in [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME, StringId::WWS_FAMILY_NAME, StringId::FULL_NAME, StringId::POSTSCRIPT_NAME] {
+        if let Some(s) = sfnt.localized_strings(id).english_or_first() {
+            let text: String = s.chars().take(MAX_NAME_CHARS).collect();
+            push_name(&text);
+            // For PostScript names (`Arial-BoldMT`), only the suffix after `-` describes style;
+            // checking the family prefix would match words like `Blackadder` or `Academic`.
+            if id == StringId::POSTSCRIPT_NAME
+                && let Some((_, suffix)) = strip_subset_tag(text.trim()).split_once('-')
+                && !suffix.trim().is_empty()
+            {
+                style_strings.push(suffix.to_string());
+            }
+        }
+    }
+    for id in [StringId::TYPOGRAPHIC_SUBFAMILY_NAME, StringId::SUBFAMILY_NAME] {
+        if let Some(s) = sfnt.localized_strings(id).english_or_first() {
+            let text: String = s.chars().take(MAX_NAME_CHARS).collect();
+            if !text.trim().is_empty() {
+                style_strings.push(text);
+            }
+        }
+    }
+
+    let os2 = sfnt.os2().ok();
+    let head = sfnt.head().ok();
+    let post = sfnt.post().ok();
+
+    let table_bold = match (&os2, &head) {
+        (Some(o), h) => Some(o.us_weight_class() >= 600 || o.fs_selection().contains(SelectionFlags::BOLD) || h.as_ref().is_some_and(|h| h.mac_style().contains(MacStyle::BOLD))),
+        (None, Some(h)) => Some(h.mac_style().contains(MacStyle::BOLD)),
+        (None, None) => None,
+    };
+    let subfamily_bold = style_strings.iter().any(|s| {
+        let lower = s.to_ascii_lowercase();
+        has_word(s, &["bold", "black", "heavy", "semibold", "demibold", "demi", "extrabold", "ultrabold"])
+            || ["bold", "semibold", "demibold", "extrabold", "ultrabold"].iter().any(|w| lower.contains(w))
     });
-    let candidates = descriptor.as_deref().into_iter().chain([family.as_str()]);
-    // A standard font keeps its PDF metrics even on a system with a family of that name.
-    // For aliases such as Arial the actual installed family takes precedence.
-    for candidate in std::iter::once(clean.as_ref()).chain(candidates.clone()) {
+    let bold = if subfamily_bold { Some(true) } else { table_bold };
+
+    let post_italic = post.as_ref().is_some_and(|p| p.italic_angle().to_f64().abs() > 0.5);
+    let table_italic = match (&os2, &head) {
+        (Some(o), h) => Some(o.fs_selection().contains(SelectionFlags::ITALIC) || o.fs_selection().contains(SelectionFlags::OBLIQUE) || h.as_ref().is_some_and(|h| h.mac_style().contains(MacStyle::ITALIC)) || post_italic),
+        (None, Some(h)) => Some(h.mac_style().contains(MacStyle::ITALIC) || post_italic),
+        (None, None) => post.as_ref().map(|_| post_italic),
+    };
+    let subfamily_italic = style_strings.iter().any(|s| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("italic") || lower.contains("oblique")
+    });
+    let italic = if subfamily_italic { Some(true) } else { table_italic };
+
+    let has_any = |items: &[String], words: &[&str]| {
+        items.iter().any(|s| {
+            let lower = s.to_ascii_lowercase();
+            words.iter().any(|w| lower.contains(w))
+        })
+    };
+
+    let panose = os2.as_ref().map(|o| o.panose_10()).filter(|p| p.len() == 10);
+    let mono = if post.as_ref().is_some_and(|p| p.is_fixed_pitch() != 0)
+        || panose.is_some_and(|p| p[0] == 2 && p[3] == 9)
+        || has_any(&names, &["courier", "mono", "consolas", "menlo", "inconsolata", "fira code", "source code", "jetbrains"])
+    {
+        Some(true)
+    } else if post.is_some() && panose.is_some_and(|p| p[0] == 2 && !matches!(p[3], 0 | 9)) {
+        Some(false)
+    } else {
+        None
+    };
+
+    // Trust OS/2 class and PANOSE first; fall back to unambiguous family keywords when OS/2 is
+    // absent or unclassified (0).
+    let os2_serif = os2.as_ref().and_then(|o| match (o.s_family_class() >> 8) as u8 {
+        1..=5 | 7 => Some(true),
+        8 => Some(false),
+        _ => panose.and_then(|p| {
+            if p[0] != 2 {
+                return None;
+            }
+            match p[1] {
+                2..=10 => Some(true),
+                11..=15 => Some(false),
+                _ => None,
+            }
+        }),
+    });
+    let serif = os2_serif.or_else(|| {
+        let sans_name = has_any(&names, &["sans", "helvetica", "arial", "calibri", "verdana", "tahoma", "segoe", "trebuchet", "roboto", "grotesk", "gothic"])
+            || names.iter().any(|n| n.eq_ignore_ascii_case("inter"));
+        let serif_name = has_any(&names, &["times", "roman", "serif", "georgia", "garamond", "minion", "cambria", "palatino", "caslon", "baskerville", "libertine", "caladea"]);
+        if sans_name {
+            Some(false)
+        } else if serif_name {
+            Some(true)
+        } else {
+            None
+        }
+    });
+
+    if names.is_empty() && bold.is_none() && italic.is_none() && mono.is_none() && serif.is_none() {
+        return None;
+    }
+    Some(EmbeddedFontMeta { names, bold, italic, mono, serif })
+}
+
+fn standard_variant(base: StandardFont, bold: bool, italic: bool) -> StandardFont {
+    use StandardFont as F;
+    match base {
+        F::Helvetica | F::HelveticaBold | F::HelveticaOblique | F::HelveticaBoldOblique => match (bold, italic) {
+            (false, false) => F::Helvetica,
+            (true, false) => F::HelveticaBold,
+            (false, true) => F::HelveticaOblique,
+            (true, true) => F::HelveticaBoldOblique,
+        },
+        F::TimesRoman | F::TimesBold | F::TimesItalic | F::TimesBoldItalic => match (bold, italic) {
+            (false, false) => F::TimesRoman,
+            (true, false) => F::TimesBold,
+            (false, true) => F::TimesItalic,
+            (true, true) => F::TimesBoldItalic,
+        },
+        F::Courier | F::CourierBold | F::CourierOblique | F::CourierBoldOblique => match (bold, italic) {
+            (false, false) => F::Courier,
+            (true, false) => F::CourierBold,
+            (false, true) => F::CourierOblique,
+            (true, true) => F::CourierBoldOblique,
+        },
+        other => other,
+    }
+}
+
+fn installed_styled_family(name: &str, bold: bool, italic: bool) -> Option<FontSpec> {
+    let trimmed = name.trim();
+    let canonical = reader_core::fonts::canonical_family(trimmed).or_else(|| {
+        for suffix in [" Bold Italic", " Bold Oblique", " Italic Bold", " Oblique Bold", " Bold", " Italic", " Oblique", " Regular"] {
+            if let Some(prefix) = super::fonts::strip_suffix_ascii_ci(trimmed, suffix) {
+                let base = prefix.trim_end_matches([' ', '-', ',']);
+                if let Some(c) = reader_core::fonts::canonical_family(base) {
+                    return Some(c);
+                }
+            }
+        }
+        None
+    })?;
+    let font = FontSpec::System(super::fonts::styled_system_family(&canonical, bold, italic));
+    text_box_font_available(&font).then_some(font)
+}
+
+fn match_styled_candidates(candidates: &[&str], style: super::chain::Style, fallback: &impl Fn() -> FontSpec) -> Option<FontSpec> {
+    for &candidate in candidates {
         let key: String = candidate.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
         match key.as_str() {
-            "symbol" | "zapfdingbats" | "zapfdingbat" => return None,
+            "symbol" | "zapfdingbats" | "zapfdingbat" => return Some(fallback()),
             "helvetica"
             | "helveticaregular"
             | "helveticabold"
             | "helveticaoblique"
             | "helveticaitalic"
             | "helveticaboldoblique"
-            | "helveticabolditalic" => return Some(FontSpec::Standard(StandardFont::Helvetica)),
-            "times" | "timesroman" | "timesbold" | "timesitalic" | "timesbolditalic" => return Some(FontSpec::Standard(StandardFont::TimesRoman)),
-            "courier" | "courierbold" | "courieroblique" | "courierboldoblique" => return Some(FontSpec::Standard(StandardFont::Courier)),
+            | "helveticabolditalic" => return Some(FontSpec::Standard(standard_variant(StandardFont::Helvetica, style.bold, style.italic))),
+            "times" | "timesroman" | "timesbold" | "timesitalic" | "timesbolditalic" => {
+                return Some(FontSpec::Standard(standard_variant(StandardFont::TimesRoman, style.bold, style.italic)));
+            }
+            "courier" | "courierbold" | "courieroblique" | "courierboldoblique" => {
+                return Some(FontSpec::Standard(standard_variant(StandardFont::Courier, style.bold, style.italic)));
+            }
             _ => {}
         }
     }
-    if let Some(font) = candidates.clone().find_map(installed_family) {
-        return Some(font);
+    if let Some(found) = candidates.iter().find_map(|&cand| installed_styled_family(cand, style.bold, style.italic)) {
+        return Some(found);
+    }
+    if let Some(std_font) = candidates.iter().find_map(|&cand| StandardFont::from_name(cand))
+        && !std_font.own_encoding()
+    {
+        return Some(FontSpec::Standard(standard_variant(std_font, style.bold, style.italic)));
+    }
+    None
+}
+
+/// Resolve a sampled page font (keeping its bold and italic weight/slant) to a usable `FontSpec`:
+/// standard PDF families keep their exact standard variant, installed system fonts resolve with
+/// weight/slant when embeddable, opaque PDF names (such as `CIDFont+F2`) fall back to the embedded
+/// SFNT `name` table, and unknown/missing fonts fall back to the matching prose standard family
+/// (mono / serif / sans) in the same weight and slant.
+pub(crate) fn resolve_styled_font(d: &EditDoc, font: Option<&Dict>, name: &str, style: super::chain::Style, embedded: Option<&EmbeddedFontMeta>) -> FontSpec {
+    let clean = strip_subset_tag(name);
+    let family = super::chain::family_of(clean);
+    let descriptor = font.and_then(|f| descriptor_family(d, f));
+    let mut pdf_candidates: Vec<&str> = Vec::new();
+    for cand in descriptor.as_deref().into_iter().chain([family.as_str(), clean]) {
+        if !cand.is_empty() && !pdf_candidates.iter().any(|c| c.eq_ignore_ascii_case(cand)) {
+            pdf_candidates.push(cand);
+        }
+    }
+    let fallback_std = || {
+        let base = if style.mono {
+            StandardFont::Courier
+        } else if style.serif {
+            StandardFont::TimesRoman
+        } else {
+            StandardFont::Helvetica
+        };
+        FontSpec::Standard(standard_variant(base, style.bold, style.italic))
+    };
+    if let Some(found) = match_styled_candidates(&pdf_candidates, style, &fallback_std) {
+        return found;
+    }
+    if let Some(meta) = embedded {
+        let embedded_candidates: Vec<&str> = meta.names.iter().map(String::as_str).collect();
+        if let Some(found) = match_styled_candidates(&embedded_candidates, style, &fallback_std) {
+            return found;
+        }
+    }
+    fallback_std()
+}
+
+fn match_document_family(candidates: &[&str]) -> Option<Option<FontSpec>> {
+    // A standard font keeps its PDF metrics even on a system with a family of that name.
+    // For aliases such as Arial the actual installed family takes precedence.
+    for &candidate in candidates {
+        let key: String = candidate.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
+        match key.as_str() {
+            "symbol" | "zapfdingbats" | "zapfdingbat" => return Some(None),
+            "helvetica"
+            | "helveticaregular"
+            | "helveticabold"
+            | "helveticaoblique"
+            | "helveticaitalic"
+            | "helveticaboldoblique"
+            | "helveticabolditalic" => return Some(Some(FontSpec::Standard(StandardFont::Helvetica))),
+            "times" | "timesroman" | "timesbold" | "timesitalic" | "timesbolditalic" => return Some(Some(FontSpec::Standard(StandardFont::TimesRoman))),
+            "courier" | "courierbold" | "courieroblique" | "courierboldoblique" => return Some(Some(FontSpec::Standard(StandardFont::Courier))),
+            _ => {}
+        }
+    }
+    if let Some(font) = candidates.iter().find_map(|&c| installed_family(c)) {
+        return Some(Some(font));
     }
     use StandardFont as F;
-    let standard = candidates.chain([clean.as_ref()]).find_map(F::from_name)?;
-    Some(FontSpec::Standard(match standard {
+    let standard = candidates.iter().find_map(|&c| F::from_name(c))?;
+    Some(Some(FontSpec::Standard(match standard {
         F::Helvetica | F::HelveticaBold | F::HelveticaOblique | F::HelveticaBoldOblique => F::Helvetica,
         F::TimesRoman | F::TimesBold | F::TimesItalic | F::TimesBoldItalic => F::TimesRoman,
         F::Courier | F::CourierBold | F::CourierOblique | F::CourierBoldOblique => F::Courier,
-        F::Symbol | F::ZapfDingbats => return None,
-    }))
+        F::Symbol | F::ZapfDingbats => return Some(None),
+    })))
+}
+
+fn document_family(d: &EditDoc, font: &Dict, embedded_cache: &mut EmbeddedFontCache) -> Option<FontSpec> {
+    let base = d.dget(font, b"BaseFont");
+    let raw = base.as_ref().and_then(Obj::as_name).unwrap_or_default();
+    let base_str = String::from_utf8_lossy(raw);
+    let clean = strip_subset_tag(&base_str);
+    let family = super::chain::family_of(clean);
+    let descriptor = descriptor_family(d, font);
+    let mut pdf_candidates: Vec<&str> = Vec::new();
+    for cand in descriptor.as_deref().into_iter().chain([family.as_str(), clean]) {
+        if !cand.is_empty() && !pdf_candidates.iter().any(|c| c.eq_ignore_ascii_case(cand)) {
+            pdf_candidates.push(cand);
+        }
+    }
+    if let Some(resolved) = match_document_family(&pdf_candidates) {
+        return resolved;
+    }
+    let meta = embedded_cache.meta_for_font(d, font)?;
+    let embedded_candidates: Vec<&str> = meta.names.iter().map(String::as_str).collect();
+    match_document_family(&embedded_candidates).flatten()
 }
 
 /// Families usable for a text box, in resource order on the page and in its nested forms.
@@ -586,12 +975,17 @@ pub fn page_font_families(d: &EditDoc, page: usize) -> Vec<Option<FontSpec>> {
     let Ok(page) = d.page(page) else { return out };
     let Some(res) = d.inherited(page, b"Resources") else { return out };
     let mut seen: HashSet<Ref> = res.as_ref().into_iter().collect();
+    let mut seen_fonts: HashSet<Ref> = HashSet::new();
+    let mut embedded_cache = EmbeddedFontCache::default();
     let Obj::Dict(resources) = d.resolve(&res) else { return out };
     let mut todo = vec![resources];
     while let Some(resources) = todo.pop() {
         if let Some(Obj::Dict(fonts)) = d.dget(&resources, b"Font") {
             for (_, value) in fonts.iter() {
-                if let Some(font) = d.resolve(value).as_dict().and_then(|f| document_family(d, f)) {
+                if value.as_ref().is_some_and(|r| !seen_fonts.insert(r)) {
+                    continue;
+                }
+                if let Some(font) = d.resolve(value).as_dict().and_then(|f| document_family(d, f, &mut embedded_cache)) {
                     add_family(&mut out, font);
                 }
             }
@@ -879,8 +1273,188 @@ fn head_len(w: f64) -> f64 {
     (w * 4.0).max(8.0)
 }
 
+/// The largest font size a measurement label uses (label_font_size clamps at 24 pt), assumed
+/// when sizing an annotation's bounds without its page.
+const MEASURE_BOUNDS_FONT: f64 = 24.0;
+
+fn measure_text_width(text: &str, size: f64, font: StandardFont) -> f64 {
+    text.chars()
+        .map(|c| {
+            let code = standard_code(font, c).unwrap_or(b'?');
+            standard_width(font, code) * size / 1000.0
+        })
+        .sum()
+}
+
+fn measure_pill_size(lines: &[String], size: f64, font: StandardFont) -> (f64, f64) {
+    let widest = lines
+        .iter()
+        .map(|line| {
+            let estimated = line.chars().count() as f64 * size * 0.62;
+            estimated.max(measure_text_width(line, size, font))
+        })
+        .fold(0.0, f64::max);
+    let count = lines.len().max(1) as f64;
+    (widest + 12.0, count * size * 1.25 + 8.0)
+}
+
+fn measure_box_center(pts: impl Iterator<Item = [f64; 2]>) -> Option<[f64; 2]> {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    let mut any = false;
+    for p in pts {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            continue;
+        }
+        any = true;
+        lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+        hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+    }
+    if !any || !lo[0].is_finite() || !lo[1].is_finite() || !hi[0].is_finite() || !hi[1].is_finite() {
+        return None;
+    }
+    Some([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0])
+}
+
+fn measure_shape_center(shape: &Shape) -> Option<[f64; 2]> {
+    let center = match shape {
+        Shape::Highlight(rs) | Shape::Underline(rs) | Shape::StrikeOut(rs) | Shape::Squiggly(rs) => {
+            measure_box_center(rs.iter().flat_map(|r| [[r[0], r[1]], [r[2], r[3]]]))
+        }
+        Shape::Note(at) => Some([at[0] + NOTE / 2.0, at[1] + NOTE / 2.0]),
+        Shape::Ink(strokes) => measure_box_center(strokes.iter().flatten().copied()),
+        Shape::PressureInk(strokes) => measure_box_center(strokes.iter().flatten().map(|p| [p[0], p[1]])),
+        Shape::Square(r) | Shape::Circle(r) | Shape::Caret(r) => Some([(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0]),
+        Shape::FreeText { rect, .. } => Some([(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0]),
+        Shape::Arrow(a, b) | Shape::Line { from: a, to: b, .. } => Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]),
+        Shape::Polygon(pts) => {
+            if pts.len() >= 3 {
+                Some(reader_core::measure::polygon_centroid(pts))
+            } else {
+                measure_box_center(pts.iter().copied())
+            }
+        }
+        Shape::PolyLine(pts) => measure_box_center(pts.iter().copied()),
+    };
+    center.filter(|c| c[0].is_finite() && c[1].is_finite())
+}
+
+/// The point halfway along a polyline (or closed polygon) by arc length.
+fn measure_arc_midpoint(pts: &[[f64; 2]], closed: bool) -> Option<[f64; 2]> {
+    if pts.is_empty() || pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for w in pts.windows(2) {
+        segs.push((w[0], w[1], reader_core::measure::segment_length(w[0], w[1])));
+    }
+    if closed && pts.len() >= 2 {
+        let (a, b) = (pts[pts.len() - 1], pts[0]);
+        segs.push((a, b, reader_core::measure::segment_length(a, b)));
+    }
+    let total: f64 = segs.iter().map(|(_, _, len)| *len).sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Some(pts[0]);
+    }
+    let half = total / 2.0;
+    let mut walked = 0.0;
+    for (a, b, len) in segs {
+        if walked + len >= half {
+            let t = if len > 0.0 { ((half - walked) / len).clamp(0.0, 1.0) } else { 0.0 };
+            return Some([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+        }
+        walked += len;
+    }
+    pts.last().copied()
+}
+
+/// The page-space centre of a measurement's label pill (or count badge).
+fn measure_label_center(shape: &Shape, kind: reader_core::measure::MeasureKind, size: f64, lines: usize) -> Option<[f64; 2]> {
+    use reader_core::measure::MeasureKind;
+    let above = lines.max(1) as f64 * size * 1.25 / 2.0 + 6.0;
+    let center = match kind {
+        MeasureKind::Length => {
+            let mid = match shape.ends() {
+                Some([a, b]) => [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0],
+                None => measure_shape_center(shape)?,
+            };
+            [mid[0], mid[1] - above]
+        }
+        MeasureKind::Perimeter => match shape {
+            Shape::PolyLine(pts) => {
+                let mid = measure_arc_midpoint(pts, false)?;
+                [mid[0], mid[1] - above]
+            }
+            Shape::Polygon(pts) => {
+                let mid = measure_arc_midpoint(pts, true)?;
+                [mid[0], mid[1] - above]
+            }
+            _ => measure_shape_center(shape)?,
+        },
+        MeasureKind::Area => match shape {
+            Shape::Polygon(pts) if pts.len() >= 3 => {
+                if pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+                    return None;
+                }
+                let c = reader_core::measure::polygon_centroid(pts);
+                let min_y = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+                let max_y = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+                if max_y - min_y > 60.0 { [c[0], c[1] + (max_y - c[1]) * 0.28] } else { c }
+            }
+            _ => measure_shape_center(shape)?,
+        },
+        MeasureKind::Count => measure_shape_center(shape)?,
+    };
+    (center[0].is_finite() && center[1].is_finite()).then_some(center)
+}
+
+fn extend_measure_bounds(
+    add: &mut impl FnMut([f64; 2]),
+    m: &Markup,
+    md: &reader_core::measure::MeasureData,
+    page_scale: Option<&reader_core::measure::Scale>,
+) {
+    use reader_core::measure::MeasureKind;
+    let size = MEASURE_BOUNDS_FONT;
+    let lines = super::measure::pdf_label_lines(&m.shape, md, page_scale);
+    match md.kind {
+        MeasureKind::Count => {
+            if let Some(c) = measure_label_center(&m.shape, md.kind, size, 1) {
+                let r = size * 0.72 + 2.0;
+                add([c[0] - r, c[1] - r]);
+                add([c[0] + r, c[1] + r]);
+            }
+        }
+        _ => {
+            if let Some(c) = measure_label_center(&m.shape, md.kind, size, lines.len()) {
+                let (w, h) = measure_pill_size(&lines, size, StandardFont::Helvetica);
+                add([c[0] - w / 2.0, c[1] - h / 2.0]);
+                add([c[0] + w / 2.0, c[1] + h / 2.0]);
+            }
+        }
+    }
+    if md.kind == MeasureKind::Length
+        && let Some([a, b]) = m.shape.ends()
+    {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = dx.hypot(dy);
+        if len > 1e-6 {
+            let (px, py) = (-dy / len, dx / len);
+            let half = size * 0.65 / 2.0;
+            for p in [a, b] {
+                add([p[0] - px * half, p[1] - py * half]);
+                add([p[0] + px * half, p[1] + py * half]);
+            }
+        }
+    }
+}
+
 /// The page-space area a markup draws in.
 pub fn bounds(m: &Markup) -> [f64; 4] {
+    bounds_with_scale(m, None)
+}
+
+fn bounds_with_scale(m: &Markup, page_scale: Option<&reader_core::measure::Scale>) -> [f64; 4] {
     let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     let mut add = |p: [f64; 2]| {
         b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
@@ -959,6 +1533,9 @@ pub fn bounds(m: &Markup) -> [f64; 4] {
             0.0
         }
     };
+    if let Some(md) = &m.measure {
+        extend_measure_bounds(&mut add, m, md, page_scale);
+    }
     [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
 }
 
@@ -984,7 +1561,14 @@ fn corners(r: &[f64; 4]) -> [[f64; 2]; 4] {
 
 /// What draws the markup, in user space (`u` maps page space to it), with `/G0` its opacity (and
 /// its text box's font `base_font`, whose text reads upright as the page is shown).
-fn appearance(m: &Markup, u: &dyn Fn([f64; 2]) -> [f64; 2], set: &mut Setter, base_font: &str) -> Result<String> {
+fn appearance(
+    m: &Markup,
+    u: &dyn Fn([f64; 2]) -> [f64; 2],
+    set: &mut Setter,
+    base_font: &str,
+    page_size: (f64, f64),
+    page_scale: Option<&reader_core::measure::Scale>,
+) -> Result<String> {
     let mut s = String::from("/G0 gs\n");
     let [r, g, b] = m.color;
     let p = |s: &mut String, q: [f64; 2], op: &str| {
@@ -999,196 +1583,373 @@ fn appearance(m: &Markup, u: &dyn Fn([f64; 2]) -> [f64; 2], set: &mut Setter, ba
             s.push_str("h\n");
         }
     };
-    match &m.shape {
-        Shape::Highlight(rs) => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} rg");
-            for rect in rs {
-                let [tl, tr, bl, br] = corners(rect);
-                path(&mut s, &[tl, tr, br, bl], true);
-            }
-            s.push_str("f\n");
-        }
-        Shape::Underline(rs) | Shape::StrikeOut(rs) => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG");
-            for rect in rs {
-                let h = rect[3] - rect[1];
-                let y = if matches!(m.shape, Shape::Underline(_)) { rect[3] - h * 0.08 } else { (rect[1] + rect[3]) / 2.0 };
-                let _ = writeln!(s, "{:.2} w", (h / 14.0).max(0.75));
-                path(&mut s, &[[rect[0], y], [rect[2], y]], false);
-                s.push_str("S\n");
-            }
-        }
-        Shape::Squiggly(rs) => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG");
-            for rect in rs {
-                let h = rect[3] - rect[1];
-                let _ = writeln!(s, "{:.2} w", (h / 14.0).max(0.75));
-                let amp = (h * 0.08).clamp(0.6, 1.5);
-                let y = rect[3] - h * 0.12;
-                let mut pts = Vec::new();
-                let mut x = rect[0];
-                let mut up = true;
-                while x < rect[2] {
-                    pts.push([x, y + if up { amp } else { -amp }]);
-                    x += 2.0;
-                    up = !up;
+    let count_badge_only = m.measure.as_ref().is_some_and(|md| md.kind == reader_core::measure::MeasureKind::Count);
+    if !count_badge_only {
+        match &m.shape {
+            Shape::Highlight(rs) => {
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} rg");
+                for rect in rs {
+                    let [tl, tr, bl, br] = corners(rect);
+                    path(&mut s, &[tl, tr, br, bl], true);
                 }
-                pts.push([rect[2], y]);
-                path(&mut s, &pts, false);
-                s.push_str("S\n");
-            }
-        }
-        Shape::Note(at) => {
-            // A page with a folded corner and three lines of text.
-            let [x, y] = *at;
-            let n = NOTE;
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} rg 0.2 0.2 0.2 RG 0.6 w 1 j");
-            path(&mut s, &[[x + 2.0, y + 1.0], [x + n - 6.0, y + 1.0], [x + n - 2.0, y + 5.0], [x + n - 2.0, y + n - 1.0], [x + 2.0, y + n - 1.0]], true);
-            s.push_str("B\n");
-            for k in 0..3 {
-                let ly = y + 7.0 + 3.5 * k as f64;
-                path(&mut s, &[[x + 5.0, ly], [x + n - 5.0, ly]], false);
-            }
-            s.push_str("S\n");
-        }
-        Shape::Ink(strokes) => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 1 J 1 j", m.width);
-            for st in strokes.iter().filter(|st| !st.is_empty()) {
-                // A single point is a dot: a zero-length round-capped segment.
-                let pts: Vec<[f64; 2]> = if st.len() == 1 { vec![st[0], st[0]] } else { st.clone() };
-                path(&mut s, &pts, false);
-            }
-            s.push_str("S\n");
-        }
-        Shape::Square(rect) => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 0 j{}", m.width, dash(m));
-            if let Some([fr, fg, fb]) = m.fill_color {
-                let _ = writeln!(s, "{fr:.3} {fg:.3} {fb:.3} rg");
-            }
-            let [tl, tr, bl, br] = corners(rect);
-            path(&mut s, &[tl, tr, br, bl], true);
-            s.push_str(if m.fill_color.is_some() { "B\n" } else { "S\n" });
-        }
-        Shape::Circle(rect) => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 0 j{}", m.width, dash(m));
-            if let Some([fr, fg, fb]) = m.fill_color {
-                let _ = writeln!(s, "{fr:.3} {fg:.3} {fb:.3} rg");
-            }
-            ellipse(&mut s, u, rect);
-            s.push_str(if m.fill_color.is_some() { "B\n" } else { "S\n" });
-        }
-        Shape::Polygon(pts) => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 0 j{}", m.width, dash(m));
-            if let Some([fr, fg, fb]) = m.fill_color {
-                let _ = writeln!(s, "{fr:.3} {fg:.3} {fb:.3} rg");
-            }
-            path(&mut s, pts, true);
-            s.push_str(if m.fill_color.is_some() { "B\n" } else { "S\n" });
-        }
-        Shape::PolyLine(pts) => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 0 j{}", m.width, dash(m));
-            path(&mut s, pts, false);
-            s.push_str("S\n");
-        }
-        Shape::Caret(rect) => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 1 J", m.width);
-            let (x0, y0, x1, y1) = (rect[0], rect[1], rect[2], rect[3]);
-            let mid = (x0 + x1) / 2.0;
-            path(&mut s, &[[x0, y1], [mid, y0], [x1, y1]], false);
-            s.push_str("S\n");
-        }
-        Shape::Arrow(a, h) => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 1 J 1 j{}", m.width, dash(m));
-            path(&mut s, &[*a, *h], false);
-            let (dx, dy) = (a[0] - h[0], a[1] - h[1]);
-            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
-            let (ux, uy) = (dx / len, dy / len);
-            let l = head_len(m.width);
-            let (c, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
-            let w1 = [h[0] + l * (ux * c - uy * sn), h[1] + l * (ux * sn + uy * c)];
-            let w2 = [h[0] + l * (ux * c + uy * sn), h[1] + l * (-ux * sn + uy * c)];
-            path(&mut s, &[w1, *h, w2], false);
-            s.push_str("S\n");
-        }
-        Shape::Line { from, to, start_end, end_end } => {
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 1 J 1 j{}", m.width, dash(m));
-            path(&mut s, &[*from, *to], false);
-            s.push_str("S\n");
-            let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
-            let len = (dx * dx + dy * dy).sqrt();
-            if len > 1e-6 {
-                let dir = [dx / len, dy / len];
-                let l = head_len(m.width);
-                // Solid endings paint with the line's interior colour when it has one (/IC),
-                // else with its line colour (ISO 32000-1 12.5.6.7).
-                let [er, eg, eb] = m.fill_color.unwrap_or(m.color);
-                let _ = writeln!(s, "{er:.3} {eg:.3} {eb:.3} rg");
-                ending(&mut s, u, *from, [-dir[0], -dir[1]], *start_end, l);
-                ending(&mut s, u, *to, dir, *end_end, l);
-            }
-        }
-        Shape::PressureInk(strokes) => {
-            // Each segment its own width, round-capped so they join smoothly.
-            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG 1 J 1 j");
-            for st in strokes.iter().filter(|st| !st.is_empty()) {
-                if st.len() == 1 {
-                    let q = st[0];
-                    let _ = writeln!(s, "{:.2} w", m.width * pressed(q[2]));
-                    path(&mut s, &[[q[0], q[1]], [q[0], q[1]]], false);
-                    s.push_str("S\n");
-                }
-                for seg in st.windows(2) {
-                    let (a, c) = (seg[0], seg[1]);
-                    let _ = writeln!(s, "{:.2} w", m.width * (pressed(a[2]) + pressed(c[2])) / 2.0);
-                    path(&mut s, &[[a[0], a[1]], [c[0], c[1]]], false);
-                    s.push_str("S\n");
-                }
-            }
-        }
-        Shape::FreeText { rect, size, align, border_color, fill_color, fit, .. } => {
-            let text = m.contents.as_deref().unwrap_or("");
-            let size = &if *fit { fit_size(set, text, *rect, *size)? } else { *size };
-            // Its background and frame first, then the words over them.
-            if let Some([fr, fg, fb]) = fill_color {
-                let _ = writeln!(s, "{fr:.3} {fg:.3} {fb:.3} rg");
-                let [tl, tr, bl, br] = corners(rect);
-                path(&mut s, &[tl, tr, br, bl], true);
                 s.push_str("f\n");
             }
-            if let Some([er, eg, eb]) = border_color {
-                let _ = writeln!(s, "{er:.3} {eg:.3} {eb:.3} RG 1 w");
-                let [tl, tr, bl, br] = corners(rect);
-                path(&mut s, &[tl, tr, br, bl], true);
+            Shape::Underline(rs) | Shape::StrikeOut(rs) => {
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG");
+                for rect in rs {
+                    let h = rect[3] - rect[1];
+                    let y = if matches!(m.shape, Shape::Underline(_)) { rect[3] - h * 0.08 } else { (rect[1] + rect[3]) / 2.0 };
+                    let _ = writeln!(s, "{:.2} w", (h / 14.0).max(0.75));
+                    path(&mut s, &[[rect[0], y], [rect[2], y]], false);
+                    s.push_str("S\n");
+                }
+            }
+            Shape::Squiggly(rs) => {
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG");
+                for rect in rs {
+                    let h = rect[3] - rect[1];
+                    let _ = writeln!(s, "{:.2} w", (h / 14.0).max(0.75));
+                    let amp = (h * 0.08).clamp(0.6, 1.5);
+                    let y = rect[3] - h * 0.12;
+                    let mut pts = Vec::new();
+                    let mut x = rect[0];
+                    let mut up = true;
+                    while x < rect[2] {
+                        pts.push([x, y + if up { amp } else { -amp }]);
+                        x += 2.0;
+                        up = !up;
+                    }
+                    pts.push([rect[2], y]);
+                    path(&mut s, &pts, false);
+                    s.push_str("S\n");
+                }
+            }
+            Shape::Note(at) => {
+                // A page with a folded corner and three lines of text.
+                let [x, y] = *at;
+                let n = NOTE;
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} rg 0.2 0.2 0.2 RG 0.6 w 1 j");
+                path(&mut s, &[[x + 2.0, y + 1.0], [x + n - 6.0, y + 1.0], [x + n - 2.0, y + 5.0], [x + n - 2.0, y + n - 1.0], [x + 2.0, y + n - 1.0]], true);
+                s.push_str("B\n");
+                for k in 0..3 {
+                    let ly = y + 7.0 + 3.5 * k as f64;
+                    path(&mut s, &[[x + 5.0, ly], [x + n - 5.0, ly]], false);
+                }
                 s.push_str("S\n");
             }
-            let avail = rect[2] - rect[0] - 2.0 * TEXT_PAD;
-            let lines = wrap(set, text, *size, avail)?;
-            // The text's directions in user space, from the page-space top-left.
-            let base = [rect[0] + TEXT_PAD, rect[1] + TEXT_PAD + size * 0.8];
-            let o = u(base);
-            let x1 = u([base[0] + 1.0, base[1]]);
-            let y1 = u([base[0], base[1] - 1.0]);
-            let (a, bb) = (x1[0] - o[0], x1[1] - o[1]);
-            let (c, d) = (y1[0] - o[0], y1[1] - o[1]);
-            let _ = writeln!(s, "BT {r:.3} {g:.3} {b:.3} rg /{base_font} {size:.2} Tf {a:.4} {bb:.4} {c:.4} {d:.4} {:.2} {:.2} Tm", o[0], o[1]);
-            for (i, l) in lines.iter().enumerate() {
-                let l = set.line(l).map_err(no_font)?;
-                // Aligned within the box's width: left, centred or right (/Q 0, 1, 2).
-                let w = l.width * size / 1000.0;
-                let dx = match align.unwrap_or(0) {
-                    1 => ((avail - w) / 2.0).max(0.0),
-                    2 => (avail - w).max(0.0),
-                    _ => 0.0,
-                };
-                let y = base[1] + i as f64 * size * 1.2;
-                let o = u([base[0] + dx, y]);
-                let _ = writeln!(s, "{a:.4} {bb:.4} {c:.4} {d:.4} {:.2} {:.2} Tm", o[0], o[1]);
-                let _ = writeln!(s, "{}", set.show(&l, base_font, *size));
+            Shape::Ink(strokes) => {
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 1 J 1 j", m.width);
+                for st in strokes.iter().filter(|st| !st.is_empty()) {
+                    // A single point is a dot: a zero-length round-capped segment.
+                    let pts: Vec<[f64; 2]> = if st.len() == 1 { vec![st[0], st[0]] } else { st.clone() };
+                    path(&mut s, &pts, false);
+                }
+                s.push_str("S\n");
             }
-            s.push_str("ET\n");
+            Shape::Square(rect) => {
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 0 j{}", m.width, dash(m));
+                if let Some([fr, fg, fb]) = m.fill_color {
+                    let _ = writeln!(s, "{fr:.3} {fg:.3} {fb:.3} rg");
+                }
+                let [tl, tr, bl, br] = corners(rect);
+                path(&mut s, &[tl, tr, br, bl], true);
+                s.push_str(if m.fill_color.is_some() { "B\n" } else { "S\n" });
+            }
+            Shape::Circle(rect) => {
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 0 j{}", m.width, dash(m));
+                if let Some([fr, fg, fb]) = m.fill_color {
+                    let _ = writeln!(s, "{fr:.3} {fg:.3} {fb:.3} rg");
+                }
+                ellipse(&mut s, u, rect);
+                s.push_str(if m.fill_color.is_some() { "B\n" } else { "S\n" });
+            }
+            Shape::Polygon(pts) => {
+                let translucent_area = measure_area_fill(m);
+                if translucent_area {
+                    let _ = writeln!(s, "/G1 gs\n{r:.3} {g:.3} {b:.3} rg");
+                    path(&mut s, pts, true);
+                    s.push_str("f\n/G0 gs\n");
+                }
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 0 j{}", m.width, dash(m));
+                if let Some([fr, fg, fb]) = m.fill_color {
+                    let _ = writeln!(s, "{fr:.3} {fg:.3} {fb:.3} rg");
+                }
+                path(&mut s, pts, true);
+                if translucent_area {
+                    s.push_str("S\n");
+                } else {
+                    s.push_str(if m.fill_color.is_some() { "B\n" } else { "S\n" });
+                }
+            }
+            Shape::PolyLine(pts) => {
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 0 j{}", m.width, dash(m));
+                path(&mut s, pts, false);
+                s.push_str("S\n");
+            }
+            Shape::Caret(rect) => {
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 1 J", m.width);
+                let (x0, y0, x1, y1) = (rect[0], rect[1], rect[2], rect[3]);
+                let mid = (x0 + x1) / 2.0;
+                path(&mut s, &[[x0, y1], [mid, y0], [x1, y1]], false);
+                s.push_str("S\n");
+            }
+            Shape::Arrow(a, h) => {
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 1 J 1 j{}", m.width, dash(m));
+                path(&mut s, &[*a, *h], false);
+                let (dx, dy) = (a[0] - h[0], a[1] - h[1]);
+                let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+                let (ux, uy) = (dx / len, dy / len);
+                let l = head_len(m.width);
+                let (c, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+                let w1 = [h[0] + l * (ux * c - uy * sn), h[1] + l * (ux * sn + uy * c)];
+                let w2 = [h[0] + l * (ux * c + uy * sn), h[1] + l * (-ux * sn + uy * c)];
+                path(&mut s, &[w1, *h, w2], false);
+                s.push_str("S\n");
+            }
+            Shape::Line { from, to, start_end, end_end } => {
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 1 J 1 j{}", m.width, dash(m));
+                path(&mut s, &[*from, *to], false);
+                s.push_str("S\n");
+                let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+                let len = (dx * dx + dy * dy).sqrt();
+                if len > 1e-6 {
+                    let dir = [dx / len, dy / len];
+                    let l = head_len(m.width);
+                    // Solid endings paint with the line's interior colour when it has one (/IC),
+                    // else with its line colour (ISO 32000-1 12.5.6.7).
+                    let [er, eg, eb] = m.fill_color.unwrap_or(m.color);
+                    let _ = writeln!(s, "{er:.3} {eg:.3} {eb:.3} rg");
+                    ending(&mut s, u, *from, [-dir[0], -dir[1]], *start_end, l);
+                    ending(&mut s, u, *to, dir, *end_end, l);
+                }
+            }
+            Shape::PressureInk(strokes) => {
+                // Each segment its own width, round-capped so they join smoothly.
+                let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG 1 J 1 j");
+                for st in strokes.iter().filter(|st| !st.is_empty()) {
+                    if st.len() == 1 {
+                        let q = st[0];
+                        let _ = writeln!(s, "{:.2} w", m.width * pressed(q[2]));
+                        path(&mut s, &[[q[0], q[1]], [q[0], q[1]]], false);
+                        s.push_str("S\n");
+                    }
+                    for seg in st.windows(2) {
+                        let (a, c) = (seg[0], seg[1]);
+                        let _ = writeln!(s, "{:.2} w", m.width * (pressed(a[2]) + pressed(c[2])) / 2.0);
+                        path(&mut s, &[[a[0], a[1]], [c[0], c[1]]], false);
+                        s.push_str("S\n");
+                    }
+                }
+            }
+            Shape::FreeText { rect, size, align, border_color, fill_color, fit, .. } => {
+                let text = m.contents.as_deref().unwrap_or("");
+                let size = &if *fit { fit_size(set, text, *rect, *size)? } else { *size };
+                // Its background and frame first, then the words over them.
+                if let Some([fr, fg, fb]) = fill_color {
+                    let _ = writeln!(s, "{fr:.3} {fg:.3} {fb:.3} rg");
+                    let [tl, tr, bl, br] = corners(rect);
+                    path(&mut s, &[tl, tr, br, bl], true);
+                    s.push_str("f\n");
+                }
+                if let Some([er, eg, eb]) = border_color {
+                    let _ = writeln!(s, "{er:.3} {eg:.3} {eb:.3} RG 1 w");
+                    let [tl, tr, bl, br] = corners(rect);
+                    path(&mut s, &[tl, tr, br, bl], true);
+                    s.push_str("S\n");
+                }
+                let avail = rect[2] - rect[0] - 2.0 * TEXT_PAD;
+                let lines = wrap(set, text, *size, avail)?;
+                // The text's directions in user space, from the page-space top-left.
+                let base = [rect[0] + TEXT_PAD, rect[1] + TEXT_PAD + size * 0.8];
+                let o = u(base);
+                let x1 = u([base[0] + 1.0, base[1]]);
+                let y1 = u([base[0], base[1] - 1.0]);
+                let (a, bb) = (x1[0] - o[0], x1[1] - o[1]);
+                let (c, d) = (y1[0] - o[0], y1[1] - o[1]);
+                let _ = writeln!(s, "BT {r:.3} {g:.3} {b:.3} rg /{base_font} {size:.2} Tf {a:.4} {bb:.4} {c:.4} {d:.4} {:.2} {:.2} Tm", o[0], o[1]);
+                for (i, l) in lines.iter().enumerate() {
+                    let l = set.line(l).map_err(no_font)?;
+                    // Aligned within the box's width: left, centred or right (/Q 0, 1, 2).
+                    let w = l.width * size / 1000.0;
+                    let dx = match align.unwrap_or(0) {
+                        1 => ((avail - w) / 2.0).max(0.0),
+                        2 => (avail - w).max(0.0),
+                        _ => 0.0,
+                    };
+                    let y = base[1] + i as f64 * size * 1.2;
+                    let o = u([base[0] + dx, y]);
+                    let _ = writeln!(s, "{a:.4} {bb:.4} {c:.4} {d:.4} {:.2} {:.2} Tm", o[0], o[1]);
+                    let _ = writeln!(s, "{}", set.show(&l, base_font, *size));
+                }
+                s.push_str("ET\n");
+            }
         }
     }
+    if let Some(md) = &m.measure {
+        draw_measure(&mut s, m, md, u, page_size, page_scale);
+    }
     Ok(s)
+}
+
+/// Whether an area measurement paints a subtle translucent interior of its own.
+fn measure_area_fill(m: &Markup) -> bool {
+    m.measure.as_ref().is_some_and(|md| md.kind == reader_core::measure::MeasureKind::Area) && m.fill_color.is_none()
+}
+
+/// A string as a WinAnsi hex string (`<...>`) for a standard font with WinAnsiEncoding.
+fn encode_winansi_hex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2 + 2);
+    out.push('<');
+    for c in s.chars() {
+        let code: u8 = standard_code(StandardFont::Helvetica, c).unwrap_or(b'?');
+        let _ = write!(out, "{code:02X}");
+    }
+    out.push('>');
+    out
+}
+
+/// Text set upright in displayed page space, from page-space baseline point (x, y).
+fn measure_text_at(s: &mut String, u: &dyn Fn([f64; 2]) -> [f64; 2], text: &str, x: f64, y: f64, size: f64, _font: StandardFont) {
+    if !x.is_finite() || !y.is_finite() || !size.is_finite() {
+        return;
+    }
+    let o = u([x, y]);
+    let x1 = u([x + 1.0, y]);
+    let y1 = u([x, y - 1.0]);
+    let (a, b) = (x1[0] - o[0], x1[1] - o[1]);
+    let (c, d) = (y1[0] - o[0], y1[1] - o[1]);
+    if ![o[0], o[1], a, b, c, d].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let hex = encode_winansi_hex(text);
+    let _ = writeln!(s, "BT /F0 {size:.2} Tf {a:.4} {b:.4} {c:.4} {d:.4} {:.2} {:.2} Tm {hex} Tj ET", o[0], o[1]);
+}
+
+fn measure_line(s: &mut String, u: &dyn Fn([f64; 2]) -> [f64; 2], a: [f64; 2], b: [f64; 2]) {
+    if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
+        return;
+    }
+    let p = u(a);
+    let q = u(b);
+    if ![p[0], p[1], q[0], q[1]].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let _ = writeln!(s, "{:.2} {:.2} m {:.2} {:.2} l", p[0], p[1], q[0], q[1]);
+}
+
+fn measure_rounded_rect(s: &mut String, u: &dyn Fn([f64; 2]) -> [f64; 2], x0: f64, y0: f64, x1: f64, y1: f64, radius: f64) {
+    if ![x0, y0, x1, y1, radius].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let r = radius.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+    let k = 0.552_284_75 * r;
+    let p = |q: [f64; 2]| u(q);
+    let start = p([x0 + r, y0]);
+    let _ = writeln!(s, "{:.2} {:.2} m", start[0], start[1]);
+    let line = |s: &mut String, q: [f64; 2]| {
+        let q = p(q);
+        let _ = writeln!(s, "{:.2} {:.2} l", q[0], q[1]);
+    };
+    let curve = |s: &mut String, c1: [f64; 2], c2: [f64; 2], end: [f64; 2]| {
+        let (c1, c2, end) = (p(c1), p(c2), p(end));
+        let _ = writeln!(s, "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c", c1[0], c1[1], c2[0], c2[1], end[0], end[1]);
+    };
+    line(s, [x1 - r, y0]);
+    curve(s, [x1 - r + k, y0], [x1, y0 + r - k], [x1, y0 + r]);
+    line(s, [x1, y1 - r]);
+    curve(s, [x1, y1 - r + k], [x1 - r + k, y1], [x1 - r, y1]);
+    line(s, [x0 + r, y1]);
+    curve(s, [x0 + r - k, y1], [x0, y1 - r + k], [x0, y1 - r]);
+    line(s, [x0, y0 + r]);
+    curve(s, [x0, y0 + r - k], [x0 + r - k, y0], [x0 + r, y0]);
+    s.push_str("h\n");
+}
+
+fn draw_measure_pill(s: &mut String, m: &Markup, lines: &[String], size: f64, u: &dyn Fn([f64; 2]) -> [f64; 2], center: [f64; 2]) {
+    if !center[0].is_finite() || !center[1].is_finite() || !size.is_finite() {
+        return;
+    }
+    let [r, g, b] = m.color.map(|v| v.clamp(0.0, 1.0));
+    let (w, h) = measure_pill_size(lines, size, StandardFont::Helvetica);
+    let (x0, y0, x1, y1) = (center[0] - w / 2.0, center[1] - h / 2.0, center[0] + w / 2.0, center[1] + h / 2.0);
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let _ = writeln!(s, "1 1 1 rg\n{r:.3} {g:.3} {b:.3} RG 1 w 1 J 1 j");
+    measure_rounded_rect(s, u, x0, y0, x1, y1, size * 0.45);
+    s.push_str("B\n");
+    s.push_str("0.10 0.11 0.13 rg\n");
+    let line_h = size * 1.25;
+    for (i, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let tw = measure_text_width(line, size, StandardFont::Helvetica);
+        let bx = center[0] - tw / 2.0;
+        let by = y0 + 4.0 + i as f64 * line_h + size * 0.8;
+        measure_text_at(s, u, line, bx, by, size, StandardFont::Helvetica);
+    }
+}
+
+fn draw_count_badge(s: &mut String, m: &Markup, md: &reader_core::measure::MeasureData, lines: &[String], size: f64, u: &dyn Fn([f64; 2]) -> [f64; 2], center: [f64; 2]) {
+    if !center[0].is_finite() || !center[1].is_finite() || !size.is_finite() {
+        return;
+    }
+    let [r, g, b] = m.color.map(|v| v.clamp(0.0, 1.0));
+    let radius = size * 0.72;
+    let rect = [center[0] - radius, center[1] - radius, center[0] + radius, center[1] + radius];
+    let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} rg 1 1 1 RG 1.5 w");
+    ellipse(s, u, &rect);
+    s.push_str("B\n");
+    let text = match md.count_index {
+        Some(i) => i.to_string(),
+        None => lines.first().cloned().unwrap_or_else(|| "1".to_string()),
+    };
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if lum > 0.55 {
+        s.push_str("0.10 0.11 0.13 rg\n");
+    } else {
+        s.push_str("1 1 1 rg\n");
+    }
+    let tw = measure_text_width(&text, size, StandardFont::HelveticaBold);
+    measure_text_at(s, u, &text, center[0] - tw / 2.0, center[1] + size * 0.36, size, StandardFont::HelveticaBold);
+}
+
+fn draw_measure(
+    s: &mut String,
+    m: &Markup,
+    md: &reader_core::measure::MeasureData,
+    u: &dyn Fn([f64; 2]) -> [f64; 2],
+    page_size: (f64, f64),
+    page_scale: Option<&reader_core::measure::Scale>,
+) {
+    use reader_core::measure::MeasureKind;
+    let size = reader_core::measure::label_font_size(page_size.0, page_size.1);
+    let [r, g, b] = m.color.map(|v| v.clamp(0.0, 1.0));
+    let lines = super::measure::pdf_label_lines(&m.shape, md, page_scale);
+    s.push_str("q\n");
+    if md.kind == MeasureKind::Length
+        && let Some([p0, p1]) = m.shape.ends()
+    {
+        let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+        let len = dx.hypot(dy);
+        if len > 1e-6 {
+            let (px, py) = (-dy / len, dx / len);
+            let half = size * 0.65 / 2.0;
+            let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} RG {:.2} w 0 J", m.width.max(1.0));
+            measure_line(s, u, [p0[0] - px * half, p0[1] - py * half], [p0[0] + px * half, p0[1] + py * half]);
+            measure_line(s, u, [p1[0] - px * half, p1[1] - py * half], [p1[0] + px * half, p1[1] + py * half]);
+            s.push_str("S\n");
+        }
+    }
+    if let Some(center) = measure_label_center(&m.shape, md.kind, size, lines.len()).filter(|c| c[0].is_finite() && c[1].is_finite()) {
+        if md.kind == MeasureKind::Count {
+            draw_count_badge(s, m, md, &lines, size, u, center);
+        } else {
+            draw_measure_pill(s, m, &lines, size, u, center);
+        }
+    }
+    s.push_str("Q\n");
 }
 
 /// A text box's default appearance: its font, `size` and colour.
@@ -1292,6 +2053,12 @@ fn numbers(d: &EditDoc, o: &Obj) -> Vec<f64> {
     d.resolve(o).as_array().map(|a| a.iter().filter_map(|x| d.resolve(x).as_f64()).collect()).unwrap_or_default()
 }
 
+/// The markup an annotation dictionary describes on `page`, when it is one the editor makes.
+pub(crate) fn markup_of_annot(d: &EditDoc, page: Ref, a: &Dict) -> Option<Markup> {
+    let g = PageGeom::of(d, page);
+    markup_of(d, &g, a)
+}
+
 /// The markup an annotation is, for the kinds the editor makes.
 fn markup_of(d: &EditDoc, g: &PageGeom, a: &Dict) -> Option<Markup> {
     let t = g.to_page();
@@ -1299,32 +2066,53 @@ fn markup_of(d: &EditDoc, g: &PageGeom, a: &Dict) -> Option<Markup> {
         let q = t * Point::new(x, y);
         [q.x, q.y]
     };
-    let quads = || -> Vec<[f64; 4]> {
+    let quads = || -> Option<Vec<[f64; 4]>> {
         numbers(d, a.get(b"QuadPoints").unwrap_or(&Obj::Null))
             .as_chunks::<8>()
             .0
             .iter()
             .map(|c| {
                 let ps = [pg(c[0], c[1]), pg(c[2], c[3]), pg(c[4], c[5]), pg(c[6], c[7])];
+                if ps.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+                    return None;
+                }
                 let xs = ps.map(|p| p[0]);
                 let ys = ps.map(|p| p[1]);
-                [xs.into_iter().fold(f64::INFINITY, f64::min), ys.into_iter().fold(f64::INFINITY, f64::min), xs.into_iter().fold(f64::NEG_INFINITY, f64::max), ys.into_iter().fold(f64::NEG_INFINITY, f64::max)]
+                Some([xs.into_iter().fold(f64::INFINITY, f64::min), ys.into_iter().fold(f64::INFINITY, f64::min), xs.into_iter().fold(f64::NEG_INFINITY, f64::max), ys.into_iter().fold(f64::NEG_INFINITY, f64::max)])
             })
             .collect()
     };
     let width = d.dget(a, b"BS").and_then(|bs| bs.as_dict().and_then(|b| d.dget(b, b"W")).and_then(|w| w.as_f64())).unwrap_or(1.0);
-    let rect = rect_of(d, a.get(b"Rect")?).map(|r| g_rect(g, r))?;
+    let rect = rect_of(d, a.get(b"Rect")?).filter(|r| r.iter().all(|v| v.is_finite())).map(|r| g_rect(g, r)).filter(|r| r.iter().all(|v| v.is_finite()))?;
+    let it = d.dget(a, b"IT").and_then(|o| o.as_name().map(|n| n.to_vec()));
+    let line_dimension = it.as_deref().is_some_and(|n| {
+        n == b"LineDimension" || n == b"PolyLineDimension" || n == b"PolygonDimension" || n == b"CountDimension"
+    }) || d.dget(a, b"ReaderMeasure").is_some();
     let shape = match a.name(b"Subtype")? {
-        b"Highlight" => Shape::Highlight(quads()),
-        b"Underline" => Shape::Underline(quads()),
-        b"StrikeOut" => Shape::StrikeOut(quads()),
-        b"Squiggly" => Shape::Squiggly(quads()),
+        b"Highlight" => Shape::Highlight(quads()?),
+        b"Underline" => Shape::Underline(quads()?),
+        b"StrikeOut" => Shape::StrikeOut(quads()?),
+        b"Squiggly" => Shape::Squiggly(quads()?),
         b"Text" => Shape::Note([rect[0], rect[1]]),
         b"Ink" => {
-            let strokes: Vec<Vec<[f64; 2]>> = d.dget(a, b"InkList")?.as_array()?.iter().map(|st| numbers(d, st).as_chunks::<2>().0.iter().map(|c| pg(c[0], c[1])).collect()).collect();
+            let strokes: Vec<Vec<[f64; 2]>> = d.dget(a, b"InkList")?
+                .as_array()?
+                .iter()
+                .map(|st| {
+                    numbers(d, st)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| (c[0].is_finite() && c[1].is_finite()).then(|| pg(c[0], c[1])))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .collect::<Option<Vec<_>>>()?;
             // Pressures written beside the strokes (`PRESSURE`), when they still match them.
             let pressures: Vec<Vec<f64>> = d.dget(a, PRESSURE).and_then(|p| p.as_array().cloned()).map(|p| p.iter().map(|st| numbers(d, st)).collect()).unwrap_or_default();
-            if pressures.len() == strokes.len() && strokes.iter().zip(&pressures).all(|(s, p)| s.len() == p.len()) {
+            if pressures.len() == strokes.len()
+                && strokes.iter().zip(&pressures).all(|(s, p)| s.len() == p.len())
+                && pressures.iter().flatten().all(|w| w.is_finite())
+            {
                 Shape::PressureInk(strokes.iter().zip(&pressures).map(|(s, p)| s.iter().zip(p).map(|(q, w)| [q[0], q[1], *w]).collect()).collect())
             } else {
                 Shape::Ink(strokes)
@@ -1344,7 +2132,7 @@ fn markup_of(d: &EditDoc, g: &PageGeom, a: &Dict) -> Option<Markup> {
             }
             let words: Vec<&str> = da.split_whitespace().collect();
             let fit = d.dget(a, FIT_SIZE).and_then(|s| s.as_f64()).filter(|s| s.is_finite() && *s > 0.0);
-            let size = fit.or_else(|| words.windows(2).find(|w| w[1] == "Tf").and_then(|w| w[0].parse::<f64>().ok()).filter(|s| *s > 0.0)).unwrap_or(12.0);
+            let size = fit.or_else(|| words.windows(2).find(|w| w[1] == "Tf").and_then(|w| w[0].parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0)).unwrap_or(12.0);
             let align = d.dget(a, b"Q").and_then(|q| q.as_f64()).map(|q| q.clamp(0.0, 2.0) as u8);
             // A family that isn't installed here (another computer's, or the browser build) can't
             // be set again: the box goes on in its `/DA` font, as it would in any other reader.
@@ -1365,7 +2153,19 @@ fn markup_of(d: &EditDoc, g: &PageGeom, a: &Dict) -> Option<Markup> {
         }
         b"Caret" => Shape::Caret(rect),
         b"Polygon" | b"PolyLine" => {
-            let pts: Vec<[f64; 2]> = d.dget(a, b"Vertices")?.as_array()?.iter().map(|o| d.resolve(o)).collect::<Vec<Obj>>().as_chunks::<2>().0.iter().filter_map(|c| c[0].as_f64().zip(c[1].as_f64())).map(|(x, y)| pg(x, y)).collect();
+            let pts: Vec<[f64; 2]> = d.dget(a, b"Vertices")?
+                .as_array()?
+                .iter()
+                .map(|o| d.resolve(o))
+                .collect::<Vec<Obj>>()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| match (c[0].as_f64(), c[1].as_f64()) {
+                    (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some(pg(x, y)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
             if a.name(b"Subtype") == Some(b"Polygon") { Shape::Polygon(pts) } else { Shape::PolyLine(pts) }
         }
         b"Line" => {
@@ -1373,10 +2173,10 @@ fn markup_of(d: &EditDoc, g: &PageGeom, a: &Dict) -> Option<Markup> {
             let end = |i: usize| ends.get(i).and_then(|e| d.resolve(e).as_name().map(|n| String::from_utf8_lossy(n).into_owned())).as_deref().and_then(LineEnding::parse).unwrap_or(LineEnding::None);
             let (s, e) = (end(0), end(1));
             let l = numbers(d, a.get(b"L")?);
-            if l.len() < 4 {
+            if l.len() < 4 || l[..4].iter().any(|v| !v.is_finite()) {
                 return None;
             }
-            if s == LineEnding::None && e == LineEnding::OpenArrow {
+            if s == LineEnding::None && e == LineEnding::OpenArrow && !line_dimension {
                 Shape::Arrow(pg(l[0], l[1]), pg(l[2], l[3]))
             } else {
                 Shape::Line { from: pg(l[0], l[1]), to: pg(l[2], l[3]), start_end: s, end_end: e }
@@ -1384,6 +2184,9 @@ fn markup_of(d: &EditDoc, g: &PageGeom, a: &Dict) -> Option<Markup> {
         }
         _ => return None,
     };
+    if !shape_is_finite(&shape) {
+        return None;
+    }
     let text_mark = matches!(shape, Shape::Highlight(_) | Shape::Underline(_) | Shape::StrikeOut(_) | Shape::Squiggly(_));
     let opacity = d.dget(a, b"CA").and_then(|o| o.as_f64()).unwrap_or(1.0);
     let contents = match d.dget(a, b"Contents") {
@@ -1402,6 +2205,7 @@ fn markup_of(d: &EditDoc, g: &PageGeom, a: &Dict) -> Option<Markup> {
         Some(Obj::Str(s)) => Some(decode_text(&s)).filter(|s| !s.is_empty()),
         _ => None,
     };
+    let measure = measure_of(d, a, &shape, it.as_deref());
     Some(Markup {
         shape,
         color: color.unwrap_or(default),
@@ -1412,12 +2216,102 @@ fn markup_of(d: &EditDoc, g: &PageGeom, a: &Dict) -> Option<Markup> {
         dash,
         author: string(b"T"),
         subject: string(b"Subj"),
-        in_reply_to: d.dget(a, b"IRT").and_then(|o| o.as_ref()),
+        in_reply_to: a.get(b"IRT").and_then(|o| o.as_ref()),
         flags: d.dget(a, b"F").and_then(|o| o.as_f64()).map(|f| f as u32),
         ocg: d.dget(a, b"OC").and_then(|o| o.as_ref()),
         open: d.dget(a, b"Open").is_some_and(|o| matches!(d.resolve(&o), Obj::Bool(true))),
         insert_at: None,
+        measure,
+        status: super::measure::status_of(d, a),
     })
+}
+
+/// Whether every coordinate a shape holds is finite.
+fn shape_is_finite(shape: &Shape) -> bool {
+    let pt = |p: &[f64; 2]| p[0].is_finite() && p[1].is_finite();
+    let rect = |r: &[f64; 4]| r.iter().all(|v| v.is_finite());
+    match shape {
+        Shape::Highlight(rs) | Shape::Underline(rs) | Shape::StrikeOut(rs) | Shape::Squiggly(rs) => rs.iter().all(rect),
+        Shape::Note(at) => pt(at),
+        Shape::Ink(st) => st.iter().flatten().all(pt),
+        Shape::Square(r) | Shape::Circle(r) | Shape::Caret(r) => rect(r),
+        Shape::Arrow(a, b) => pt(a) && pt(b),
+        Shape::Line { from, to, .. } => pt(from) && pt(to),
+        Shape::Polygon(pts) | Shape::PolyLine(pts) => pts.iter().all(pt),
+        Shape::PressureInk(st) => st.iter().flatten().all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite()),
+        Shape::FreeText { rect: r, size, .. } => rect(r) && size.is_finite(),
+    }
+}
+
+/// The text of a name or string value, for the measurement keys that accept either.
+fn measure_text(d: &EditDoc, o: &Obj) -> Option<String> {
+    match d.resolve(o) {
+        Obj::Name(n) => Some(String::from_utf8_lossy(&n).into_owned()),
+        Obj::Str(s) => Some(decode_text(&s)),
+        _ => None,
+    }
+}
+
+fn measure_kind_for_shape(shape: &Shape) -> Option<reader_core::measure::MeasureKind> {
+    use reader_core::measure::MeasureKind;
+    match shape {
+        Shape::Line { .. } | Shape::Arrow(..) => Some(MeasureKind::Length),
+        Shape::PolyLine(_) => Some(MeasureKind::Perimeter),
+        Shape::Polygon(_) => Some(MeasureKind::Area),
+        Shape::Square(_) | Shape::Circle(_) | Shape::Note(_) | Shape::Caret(_) => Some(MeasureKind::Count),
+        _ => None,
+    }
+}
+
+/// The measurement an annotation carries: our ReaderMeasure dict, else an ISO Measure
+/// dictionary on a dimension annotation.
+fn measure_of(d: &EditDoc, a: &Dict, shape: &Shape, it: Option<&[u8]>) -> Option<reader_core::measure::MeasureData> {
+    use reader_core::measure::MeasureKind;
+    let rm = d.dget(a, b"ReaderMeasure").and_then(|o| o.as_dict().cloned());
+    let mdict = d.dget(a, b"Measure").and_then(|o| o.as_dict().cloned());
+    let it_kind = match it {
+        Some(n) if n == b"LineDimension" => Some(MeasureKind::Length),
+        Some(n) if n == b"PolyLineDimension" => Some(MeasureKind::Perimeter),
+        Some(n) if n == b"PolygonDimension" => Some(MeasureKind::Area),
+        Some(n) if n == b"CountDimension" => Some(MeasureKind::Count),
+        _ => None,
+    };
+    if rm.is_none() && !(mdict.is_some() && it_kind.is_some()) {
+        return None;
+    }
+    let scale = mdict.as_ref().and_then(|m| super::measure::parse_measure_dict(d, m));
+    let field = |key: &[u8]| rm.as_ref().and_then(|r| d.dget(r, key));
+    let kind = field(b"Kind")
+        .and_then(|o| measure_text(d, &o))
+        .and_then(|s| MeasureKind::parse(&s))
+        .or(it_kind)
+        .or_else(|| measure_kind_for_shape(shape))?;
+    let unit = field(b"Unit")
+        .and_then(|o| measure_text(d, &o))
+        .and_then(|s| reader_core::measure::Unit::parse(&s))
+        .or_else(|| scale.as_ref().map(|s| s.unit))
+        .unwrap_or_default();
+    let depth = {
+        let raw = field(b"Depth").and_then(|o| d.resolve(&o).as_f64()).filter(|v| v.is_finite());
+        let exact = field(b"DepthExact").and_then(|o| match d.resolve(&o) {
+            Obj::Str(s) => decode_text(&s).parse::<f64>().ok(),
+            _ => None,
+        }).filter(|v| v.is_finite());
+        match (raw, exact) {
+            (Some(r), Some(e)) if (e - r).abs() <= 1e-5 * r.abs().max(1.0) => Some(e),
+            (Some(r), _) => Some(r),
+            (None, e) => e,
+        }
+    };
+    let label = field(b"Label").and_then(|o| match d.resolve(&o) {
+        Obj::Str(s) => Some(decode_text(&s)),
+        _ => None,
+    });
+    let count_index = field(b"CountIndex")
+        .and_then(|o| d.resolve(&o).as_f64())
+        .filter(|v| v.is_finite() && (0.0..=u32::MAX as f64).contains(v))
+        .map(|v| v as u32);
+    Some(reader_core::measure::MeasureData { kind, scale, unit, depth, label, count_index })
 }
 
 /// The key ink's pressures are kept under, beside its `/InkList` (stroke by stroke, 0..1 a point).
@@ -1530,29 +2424,37 @@ pub fn place(d: &EditDoc, page: usize, annot: Ref) -> Option<usize> {
 pub fn pick(d: &EditDoc, page: usize, pt: [f64; 2]) -> Option<Ref> {
     let inside = |r: &[f64; 4], pad: f64| pt[0] >= r[0] - pad && pt[0] <= r[2] + pad && pt[1] >= r[1] - pad && pt[1] <= r[3] + pad;
     list(d, page).ok()?.into_iter().rev().filter(|a| d.get_dict(a.annot).is_none_or(|x| x.get(b"IRT").is_none())).find(|a| match &a.markup {
-        Some(Markup { shape: Shape::Highlight(rs) | Shape::Underline(rs) | Shape::StrikeOut(rs), .. }) => rs.iter().any(|r| inside(r, 1.0)),
+        Some(Markup { shape: Shape::Highlight(rs) | Shape::Underline(rs) | Shape::StrikeOut(rs) | Shape::Squiggly(rs), .. }) => rs.iter().any(|r| inside(r, 1.0)),
         _ => inside(&a.rect, 2.0),
     }).map(|a| a.annot)
 }
 
 /// The annotation dictionary for `m` on page `page` (starting from `base`, so an edit keeps the
 /// author, name, popup and the rest), and its appearance stream.
-fn build(d: &mut EditDoc, page: Ref, m: &Markup, mut base: Dict, date: &str) -> Result<(Dict, Obj)> {
+fn build(d: &mut EditDoc, page: Ref, page_idx: usize, m: &Markup, mut base: Dict, date: &str) -> Result<(Dict, Obj)> {
     if empty(&m.shape) {
         return Err(invalid("nothing to mark"));
     }
     let date = pdf_date(date);
+    let page_scale = if m.measure.is_some() { super::measure::page_scale(d, page_idx) } else { None };
+    let page_scale = page_scale.as_ref();
     let g = PageGeom::of(d, page);
     let inv = g.to_page().inverse();
     let u = |p: [f64; 2]| {
         let q = inv * Point::new(p[0], p[1]);
         [q.x, q.y]
     };
-    let rect = g.user_rect(bounds(m));
+    let rect = g.user_rect(bounds_with_scale(m, page_scale));
     // A note keeps the icon it was given (another app's Comment, Key, Help …).
     let icon = base.get(b"Name").cloned().filter(|_| matches!(m.shape, Shape::Note(_)));
-    for k in [b"QuadPoints".as_slice(), b"InkList", b"L", b"LE", b"Vertices", b"AP", b"Name", b"Open", b"BS", b"RD", b"IC", b"AS", b"Border", b"DA", b"Q", BORDER_COLOR, PRESSURE, FIT_SIZE, FONT_FAMILY] {
+    // Without a measurement of ours, an existing intent (/IT) stays: another app's free text or
+    // stamp may use it.
+    let kept_it = if m.measure.is_none() { base.get(b"IT").cloned() } else { None };
+    for k in [b"QuadPoints".as_slice(), b"InkList", b"L", b"LE", b"Vertices", b"AP", b"Name", b"Open", b"BS", b"RD", b"IC", b"AS", b"Border", b"DA", b"Q", b"IT", b"Measure", b"ReaderMeasure", b"Cap", BORDER_COLOR, PRESSURE, FIT_SIZE, FONT_FAMILY] {
         base.remove(k);
+    }
+    if let Some(it) = kept_it {
+        base.set("IT", it);
     }
     base.set("Type", Obj::name(b"Annot"));
     base.set("Subtype", Obj::name(subtype(&m.shape)));
@@ -1588,6 +2490,38 @@ fn build(d: &mut EditDoc, page: Ref, m: &Markup, mut base: Dict, date: &str) -> 
     }
     if let Some(r) = m.ocg {
         base.set("OC", Obj::Ref(r));
+    }
+    super::measure::write_status(&mut base, m.status);
+    if let Some(md) = &m.measure {
+        let it: &[u8] = match md.kind {
+            reader_core::measure::MeasureKind::Length => b"LineDimension",
+            reader_core::measure::MeasureKind::Perimeter => b"PolyLineDimension",
+            reader_core::measure::MeasureKind::Area => b"PolygonDimension",
+            reader_core::measure::MeasureKind::Count => b"CountDimension",
+        };
+        base.set("IT", Obj::name(it));
+        if md.kind == reader_core::measure::MeasureKind::Length {
+            base.set("Cap", Obj::Bool(true));
+        }
+        if let Some(sc) = md.scale.as_ref().filter(|s| s.is_valid()) {
+            base.set("Measure", Obj::Dict(super::measure::measure_dict(sc, md.depth, md.unit)));
+        }
+        let mut rm = Dict::new();
+        rm.set("Kind", Obj::name(md.kind.as_str().as_bytes()));
+        rm.set("Unit", Obj::name(md.unit.as_str().as_bytes()));
+        if let Some(depth) = md.depth.filter(|v| v.is_finite()) {
+            // Keep full precision across unit conversions (e.g. pt/mm <-> m) instead of `real()`'s
+            // 3-decimal rounding; DepthExact preserves the shortest IEEE-754 value past 6 decimals.
+            rm.set("Depth", Obj::Real(depth));
+            rm.set("DepthExact", Obj::Str(depth.to_string().into_bytes()));
+        }
+        if let Some(label) = &md.label {
+            rm.set("Label", Obj::Str(encode_text(label)));
+        }
+        if let Some(i) = md.count_index {
+            rm.set("CountIndex", Obj::Int(i64::from(i)));
+        }
+        base.set("ReaderMeasure", Obj::Dict(rm));
     }
     let mut bs = Dict::new();
     bs.set("W", real(m.width));
@@ -1688,7 +2622,7 @@ fn build(d: &mut EditDoc, page: Ref, m: &Markup, mut base: Dict, date: &str) -> 
         if let Shape::FreeText { rect, size, font, fit: true, .. } = &m.shape {
             base.set("DA", free_text_da(font, fit_size(set, text, *rect, *size)?, m.color));
         }
-        let content = appearance(m, &u, set, standard_resource(base_std))?.into_bytes();
+        let content = appearance(m, &u, set, standard_resource(base_std), g.size(), page_scale)?.into_bytes();
         Ok((base_std, content, set.fonts(d)))
     })?;
     let mut gs = Dict::new();
@@ -1699,8 +2633,15 @@ fn build(d: &mut EditDoc, page: Ref, m: &Markup, mut base: Dict, date: &str) -> 
     }
     let mut ext = Dict::new();
     ext.set("G0", Obj::Dict(gs));
+    if measure_area_fill(m) {
+        let mut g1 = Dict::new();
+        g1.set("ca", real(0.18));
+        ext.set("G1", Obj::Dict(g1));
+    }
     let mut res = Dict::new();
     res.set("ExtGState", Obj::Dict(ext));
+    let mut fonts = Dict::new();
+    let mut has_fonts = false;
     if matches!(m.shape, Shape::FreeText { .. }) {
         let mut base = Dict::new();
         base.set("Type", Obj::name(b"Font"));
@@ -1709,11 +2650,27 @@ fn build(d: &mut EditDoc, page: Ref, m: &Markup, mut base: Dict, date: &str) -> 
         if !base_std.own_encoding() {
             base.set("Encoding", Obj::name(b"WinAnsiEncoding"));
         }
-        let mut fonts = Dict::new();
         fonts.set(standard_resource(base_std), Obj::Dict(base));
         for (name, r) in fallbacks {
             fonts.set(name, Obj::Ref(r));
         }
+        has_fonts = true;
+    }
+    if m.measure.is_some() {
+        let face = if m.measure.as_ref().is_some_and(|md| md.kind == reader_core::measure::MeasureKind::Count) {
+            StandardFont::HelveticaBold
+        } else {
+            StandardFont::Helvetica
+        };
+        let mut base = Dict::new();
+        base.set("Type", Obj::name(b"Font"));
+        base.set("Subtype", Obj::name(b"Type1"));
+        base.set("BaseFont", Obj::name(face.pdf_name()));
+        base.set("Encoding", Obj::name(b"WinAnsiEncoding"));
+        fonts.set("F0", Obj::Dict(base));
+        has_fonts = true;
+    }
+    if has_fonts {
         res.set("Font", Obj::Dict(fonts));
     }
     let mut f = Dict::new();
@@ -1754,7 +2711,7 @@ pub fn add(d: &mut EditDoc, page: usize, m: &Markup, id: &str, date: &str) -> Re
     if !date.is_empty() {
         base.set("CreationDate", Obj::Str(date.as_bytes().to_vec()));
     }
-    let (mut a, ap) = build(d, pr, m, base, &date)?;
+    let (mut a, ap) = build(d, pr, page, m, base, &date)?;
     if m.flags.is_none() {
         a.set("F", Obj::Int(4));
     }
@@ -1796,7 +2753,7 @@ pub fn edit(d: &mut EditDoc, page: usize, annot: Ref, m: &Markup, date: &str) ->
     // isn't drawn, and a move maps the drawing onto the new rectangle (ISO 32000-2 12.5.5).
     let foreign = matches!(m.shape, Shape::Note(_)) && old.name(b"Name").is_some_and(|n| n != b"Note") && color_of(d, &old).is_some_and(|c| (0..3).all(|i| (c[i] - m.color[i]).abs() < 0.002));
     let kept = old.get(b"AP").cloned().filter(|_| foreign);
-    let (a, ap) = build(d, pr, m, old, date)?;
+    let (a, ap) = build(d, pr, page, m, old, date)?;
     let mut a = match kept {
         Some(ap) => {
             let mut a = a;

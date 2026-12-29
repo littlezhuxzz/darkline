@@ -85,6 +85,7 @@ start-more-recent = { $count ->
    *[other] { $count } ملف آخر في «فتح ملف حديث»
 }
 start-recent-detail = { $folder } · { $pages } ص
+start-recent-pages-short = { $pages } ص
 start-recent-pages = { $count ->
     [zero] لا صفحات
     [one] صفحة واحدة
@@ -229,6 +230,7 @@ encrypt = تشفير…
 properties = الخصائص…
 save-as-pdf = حفظ بصيغة PDF…
 print = طباعة…
+print-all-tabs = طباعة كل علامات التبويب…
 export = تصدير
 export-text = نص…
 export-markdown = Markdown…
@@ -351,6 +353,13 @@ markup-redact = حجب
 markup-edit-text = تحرير النص
 markup-text-size = الحجم
 markup-text-font = الخط
+markup-format-painter = نسخ التنسيق
+markup-sample-style = التقاط من الصفحة
+markup-sample-prompt = انقر على نص لالتقاط نمطه
+markup-painter-pick-prompt = انقر على نص لنسخ نمطه
+markup-painter-apply-prompt = انقر على نص للتطبيق
+markup-painter-pick-another = اختيار نمط
+markup-style-summary = { $font } · { $size } pt
 markup-text-box = مربع نص
 markup-move-left = انقل لليسار
 markup-move-right = انقل لليمين
@@ -697,6 +706,33 @@ text-fit = ملاءمة ({ $size } نقطة)
 text-fit-none = لا يتسع حتى لو صُغِّر عُشرًا
 text-overlap = السماح بالتداخل
 text-close-up = إغلاق الفراغ
+# تحرير الصفحة: اسم الأداة واسمها الطويل، وتلميحاتها، وإجراءات الجدول، والأخطاء. $alt اسم مفتاح،
+# و$why سبب المحرر.
+edit-page = تحرير
+edit-page-long = تحرير النصوص والصور والجداول
+edit-hint = انقر للتحديد · انقر مرتين للكتابة · انقر مع { $alt } لسطر واحد
+edit-hint-mac = انقر للتحديد · انقر مرتين للكتابة · انقر مع ⌥ لسطر واحد
+edit-scan-hint = هذه الصفحة ممسوحة ضوئيًا: كلماتها جزء من الصورة
+edit-image = تحرير الصورة
+edit-table = تحرير الجدول
+edit-select-image = تحديد الصورة
+table-add-row-above = إضافة صف أعلاه
+table-add-row-below = إضافة صف أسفله
+table-delete-row = حذف الصف
+table-add-column-left = إضافة عمود إلى اليسار
+table-add-column-right = إضافة عمود إلى اليمين
+table-delete-column = حذف العمود
+table-delete = حذف الجدول
+table-clear-cell = مسح الخلية
+table-next-cell = الخلية التالية
+table-previous-cell = الخلية السابقة
+edit-couldnt-move-text = تعذر نقل النص: { $why }
+edit-couldnt-move-image = تعذر نقل الصورة: { $why }
+edit-couldnt-resize-image = تعذر تغيير حجم الصورة: { $why }
+edit-couldnt-delete = تعذر حذفه: { $why }
+edit-couldnt-change-table = تعذر تغيير الجدول: { $why }
+edit-fonts-missing = تعذر تحميل الخطوط لهذه الأحرف
+
 signed-notice = عُثر على توقيعات رقمية لم يتم التحقق منها. يؤدي تعديل محتوى الصفحات إلى إبطالها.
 signed-save-about = سيؤدي حفظ هذه التغييرات إلى إبطال التوقيعات الرقمية. احفظ نسخة للاحتفاظ بالأصل الموقّع.
 signed-copy-name = { $name } (نسخة).pdf
@@ -746,6 +782,7 @@ ocr-web-downloading-size = جارٍ تنزيل التعرف على النص { $l
 ocr-web-recognising = جارٍ التعرف على الصفحة { $done } من { $total }
 ocr-web-preparing = جارٍ تجهيز ملف PDF قابل للبحث · { $done } من { $total }
 ocr-web-saving = جارٍ حفظ ملف PDF القابل للبحث
+ocr-web-saving-progress = جارٍ حفظ ملف PDF القابل للبحث · { $done } من { $total }
 ocr-web-download-failed = تعذر تنزيل التعرف على النص
 ocr-web-offline = تحقق من اتصالك بالإنترنت وأعد المحاولة.
 ocr-web-damaged = وصل ملف تالفًا.
@@ -755,6 +792,7 @@ ocr-web-find = التعرف على النص
 ocr-recognize-all = التعرف على النص في كل الصفحات
 ocr-recognize-page = التعرف على النص في هذه الصفحة
 ocr-save-searchable = حفظ ملف PDF قابل للبحث…
+ocr-saved-searchable = حُفظ ملف PDF قابل للبحث “{ $name }”
 ocr-models-row-title = نماذج التعرف
 ocr-models-download = تنزيل
 ocr-models-try-again = إعادة المحاولة
@@ -791,6 +829,14 @@ print-markups = التعليقات والعلامات
 print-as-image = طباعة كصورة
 print-on = مفعّل
 print-off = غير مفعّل
+print-all-tabs-title = طباعة كل علامات التبويب
+print-all-tabs-about = دمج علامات تبويب PDF المفتوحة ({ $count }) في مهمة طباعة واحدة. يدير الوضع التلقائي كل صفحة لتناسب الورق.
+print-all-tabs-preparing = جارٍ تحضير علامة التبويب { $done } من { $total }…
+print-all-tabs-partial = { $included } من { $total } من علامات التبويب جاهزة للطباعة؛ تم تخطي { $failed }
+print-all-tabs-partial-about = افتح التفاصيل لمعرفة علامات التبويب التي تعذّرت طباعتها
+print-all-tabs-failed = تعذّرت طباعة أي علامة تبويب مفتوحة
+print-all-tabs-job-title = كل علامات التبويب المفتوحة ({ $count })
+print-all-tabs-not-open = علامة التبويب هذه غير مفتوحة بعد أو تعذّرت قراءتها
 general = عام
 language = اللغة
 language-about = قوائم التطبيق وأزراره ورسائله
@@ -1161,6 +1207,33 @@ mobile-appearance = المظهر
 mobile-appearance-system = النظام
 mobile-appearance-light = فاتح
 mobile-appearance-dark = داكن
+page-appearance = مظهر الصفحات
+page-appearance-about = يغيّر مظهر الصفحات على الشاشة، لا في الملف. تحتفظ الطباعة والتصدير بالألوان الأصلية.
+page-appearance-follow-app = حسب التطبيق
+page-appearance-original = الأصلي
+page-appearance-sepia = سيبيا
+page-appearance-sage = مريمية
+page-appearance-dark = داكن
+page-appearance-custom = مخصص
+page-appearance-use-default = استخدم الافتراضي
+page-appearance-change-colours = تغيير ألوان الصفحات…
+page-appearance-named = مظهر الصفحات: { $name }
+app-appearance-named = مظهر التطبيق: { $name }
+page-theme-sample = أب
+keep-image-colours = الحفاظ على ألوان الصور في الصفحات الداكنة
+keep-image-colours-about = تبقى الصور الفوتوغرافية والأشكال الملونة كما هي. أما الممسوحات بالأبيض والأسود فتصبح داكنة.
+page-colours = ألوان مخصصة
+page-colours-paper = الورق
+page-colours-text = النص
+page-colours-invalid = أدخل لونًا بصيغة HEX، مثل ‎#F6EEDB
+page-colours-low-contrast = تباين منخفض (⁦{ $ratio }:1⁩). قد يصعب قراءة النص.
+page-colours-improve = تحسين التباين
+page-colours-cream = كريمي
+page-colours-soft-green = أخضر ناعم
+page-colours-pale-blue = أزرق باهت
+page-colours-warm-dark = داكن دافئ
+page-colours-dark-slate = أردوازي داكن
+page-colours-black = أسود
 mobile-theme-colour = لون السمة
 mobile-theme-colour-black-and-white = أبيض وأسود
 mobile-theme-colour-verdigris = زنجار
@@ -1177,8 +1250,7 @@ mobile-default-reader-is = يفتح { $app } ملفات PDF.
 mobile-default-reader-other = يفتح تطبيق آخر ملفات PDF. يمكن فتح إعداداته ومسح إعداداته التلقائية.
 mobile-default-reader-ask = يسأل Android في كل مرة عن التطبيق الذي يفتح ملفات PDF.
 mobile-reading = القراءة
-mobile-dim-pages-dark = تعتيم الصفحات في الوضع الداكن
-mobile-dim-pages-about = يخفّض سطوع الورق الأبيض.
+mobile-dim-pages-about = يخفّض سطوع الصفحات الفاتحة.
 mobile-fit = الملاءمة
 mobile-fit-width-choice = العرض
 mobile-fit-page-choice = الصفحة
@@ -1346,10 +1418,7 @@ mobile-password-empty = أدخل كلمة السر
 mobile-password-wrong = لم تفتحه كلمة السر هذه. حاول مرة أخرى.
 mobile-open = فتح
 mobile-language = اللغة
-mobile-dark-pages = صفحات داكنة
-mobile-dark-pages-about = استخدم نصًا فاتحًا على ورق داكن دون تغيير الملف.
 use-dark-pages = استخدم صفحات داكنة
-dark-pages-default = صفحات داكنة افتراضيًا
 mobile-dim-pages = تعتيم الصفحات
 mobile-matches = النتائج
 mobile-show-matches = عرض كل النتائج
@@ -1694,6 +1763,8 @@ default-app-failed = تعذر جعل { $name } قارئ PDF: { $reason }
 default-app-toast = فتح ملفات PDF باستخدام { $name }
 default-app-toast-about = تُفتح ملفات PDF الآن في تطبيق آخر.
 ocr-models = التعرف على النص
+ocr-auto = التعرف التلقائي على النص
+ocr-auto-about = يتعرف على النص في الصفحات الممسوحة ضوئيًا أثناء القراءة. عند إيقافه، استخدم قائمة «ملف» للتعرف على الصفحات عند الحاجة.
 ocr-models-about = يحسّن قراءة الصفحات الممسوحة ضوئيًا. 31 ميغابايت، يُنزَّل عند الحاجة إليه أول مرة.
 all-commands = جميع الأوامر…
 mark-up = تعليم
@@ -2380,8 +2451,12 @@ settings-3d-open = فتح نماذج 3D تلقائيًا
 settings-3d-open-about = تُفتح تلقائيًا النماذج التي يحدّدها المستند للفتح مع صفحتها، بعد لحظة من فتحه. عند إيقاف هذا الخيار، لا تُفتح إلا بالنقر.
 settings-reopen = إعادة فتح المستندات عند التشغيل
 settings-reopen-about = تُعاد فتح المستندات التي بقيت مفتوحة في المرة السابقة. عند إيقاف هذا الخيار، لا تظهر إلا الملفات التي تفتحها، ويبقى استرجاع التغييرات غير المحفوظة متاحًا.
+settings-close-on-last-tab = إنهاء التطبيق عند إغلاق آخر علامة تبويب
+settings-close-on-last-tab-about = يُغلق التطبيق عند إغلاق آخر علامة تبويب مفتوحة بدلًا من عرض شاشة البداية. يُسأل عن التغييرات غير المحفوظة أولًا.
 settings-recent-files = تذكّر الملفات الحديثة
 settings-recent-files-about = عرض آخر الملفات المغلقة عندما لا يكون أي مستند مفتوحًا وفي «فتح ملف حديث». عند إيقاف هذا الخيار، لا يُحتفظ بأي ملف وتُمسح القائمة.
+settings-smooth-scroll = التمرير السلس
+settings-smooth-scroll-about = تحريك خطوات عجلة الفأرة بسلاسة إلى موضعها. عند إيقاف هذا الخيار، تنتقل كل خطوة فورًا.
 
 mobile-scripts-setting = تشغيل النصوص البرمجية في المستندات
 mobile-scripts-setting-about = يمكن للنماذج التحقق مما يُكتب وحساب المجاميع وطرح الأسئلة. تعمل النصوص البرمجية معزولة: لا يمكنها الوصول إلى ملفاتك، ويُطلب إذنك قبل أي طباعة أو فتح رابط.
@@ -2943,6 +3018,11 @@ kw-pdfa = أرشيف, أرشيفي, PDF/A-2b, طويل الأمد
 kw-watermarks = حذف علامة مائية, ختم, نص خلفي
 kw-header-footer = رأس جارٍ, تذييل, تاريخ, رقم الصفحة
 kw-size = تحليل, لماذا كبير جدًا, المساحة المستخدمة
+kw-format-painter = نسخ النمط, مطابقة الخط, الحجم, اللون, فرشاة, قطارة
+kw-print-all-tabs = طباعة دفعية, طباعة كل علامة تبويب, طباعة المستندات المفتوحة
+kw-ocr-page = ocr, التعرف على النص, التعرف الضوئي على الحروف, التعرف على هذه الصفحة, تحويل المسح إلى نص
+kw-ocr-all = ocr, التعرف على النص, التعرف الضوئي على الحروف, التعرف على كل الصفحات, تحويل المسح إلى نص
+kw-ocr-save = ocr, ocr pdf, التعرف على النص, التعرف الضوئي على الحروف, طبقة نصية, جعله قابلاً للبحث
 
 # نافذة «ترتيب على أوراق» (N-up والكتيّب).
 impose-title = ترتيب على أوراق
@@ -3698,3 +3778,314 @@ synctex-choose-editor = اختيار المحرر
 synctex-confirm-title = هل تريد فتح { $name } في محرر TeX؟
 synctex-confirm-body = يقع { $name } خارج مجلد هذا المستند.
 synctex-confirm-open = فتح في المحرر
+
+start-from-images = من صور…
+all-tools = جميع الأدوات…
+menu-tools = الأدوات
+tools-organize = تنظيم الصفحات
+tools-protect = التحسين والحماية
+tools-convert = التحويل والتصدير
+tools-inspect = الفحص
+task-merge = أفلت ملفات PDF لدمجها
+task-images-to-pdf = أفلت صورًا لإنشاء ملف PDF
+task-split = أفلت ملف PDF لتقسيمه
+task-compress = أفلت ملف PDF لضغطه
+task-sign = أفلت ملف PDF لتوقيعه
+task-redact = أفلت ملف PDF لحجب محتوى منه
+task-check-redaction = أفلت ملف PDF للتحقق من حجب محتواه
+task-edit = أفلت ملف PDF لتحرير نصه
+task-word = أفلت ملف PDF لتصديره بصيغة Word
+task-excel = أفلت ملف PDF لتصديره بصيغة Excel
+task-export-images = أفلت ملف PDF لتصدير صفحاته كصور
+task-flatten = أفلت ملف PDF لتسطيحه
+task-metadata = أفلت ملف PDF لإزالة بياناته الوصفية
+task-encrypt = أفلت ملف PDF لتشفيره
+task-booklet = أفلت ملف PDF لإنشاء كتيّب
+task-watermark = أفلت ملف PDF لإضافة علامة مائية
+task-pdfa = أفلت ملف PDF لحفظه باسم PDF/A
+task-split-one-page = يحتوي «{ $name }» على صفحة واحدة فقط، فلا يوجد ما يمكن تقسيمه.
+task-flatten-nothing = لا يحتوي «{ $name }» على نماذج أو علامات لتسطيحها.
+# أدوات القياس على سطح المكتب ومقياس الرسم المُعاير.
+measure-tool = قياس
+measure-length = الطول
+measure-perimeter = المحيط
+measure-area = المساحة
+measure-count = العدّ
+measure-set-scale = تعيين المقياس…
+measure-scale-title = مقياس الرسم
+measure-scale-this-page = هذه الصفحة
+measure-scale-all-pages = كل الصفحات
+measure-scale-presets-arch = معماري
+measure-scale-presets-metric = متري
+measure-scale-clear = مسح المقياس
+measure-calibrate = المعايرة على الصفحة…
+measure-calibrate-first = انقر على النقطة الأولى
+measure-calibrate-second = انقر على النقطة الثانية
+measure-calibrate-distance = المسافة المعروفة
+measure-calibrate-unit = الوحدة
+measure-calibrate-apply = تطبيق المقياس
+measure-calibrate-invalid = أدخل عددًا أكبر من الصفر.
+measure-depth = العمق
+measure-depth-placeholder = اختياري (لحساب الحجم)
+measure-depth-invalid = أدخل صفرًا أو عددًا موجبًا.
+measure-subject = الموضوع
+measure-label = التسمية
+measure-unit-pt = pt
+measure-unit-in = in
+measure-unit-ft = ft
+measure-unit-ft-in = ft-in
+measure-unit-mm = mm
+measure-unit-cm = cm
+measure-unit-m = m
+measure-unit-yd = yd
+measure-updated = { $count ->
+    [zero] لم يُحدَّث أي قياس
+    [one] حُدِّث قياس واحد
+    [two] حُدِّث قياسان
+    [few] حُدِّثت { $count } قياسات
+    [many] حُدِّث { $count } قياسًا
+   *[other] حُدِّث { $count } قياس
+}
+measure-scale-applied = طُبِّق المقياس
+measure-scale-cleared = مُسح المقياس
+measure-finish-shape = إنهاء القياس
+measure-remove-point = إزالة النقطة الأخيرة
+measure-export-csv = تصدير CSV للحصر…
+measure-export-csv-menu = حصر CSV…
+measure-export-saved = حُفظ الحصر في { $name }
+measure-export-failed = تعذر تصدير الحصر.
+measure-more-tools = خيارات القياس
+measure-keywords = مقياس مسطرة طول محيط مساحة حجم عدّ حصر بُعد
+
+
+# لوحة قائمة العلامات السفلية على سطح المكتب.
+markups-title = العلامات
+markups-keywords = تعليقات توضيحية ملاحظات قائمة جدول مراجعة حالة حصر ملخص
+markups-count = { $count ->
+    [zero] لا علامات
+    [one] علامة واحدة
+    [two] علامتان
+    [few] { $count } علامات
+    [many] { $count } علامة
+   *[other] { $count } علامة
+}
+markups-count-filtered = { $shown } من { $total }
+markups-search-placeholder = تصفية العلامات…
+markups-filter-page = الصفحة
+markups-filter-page-all = كل الصفحات
+markups-filter-page-current = الصفحة الحالية
+markups-filter-type = النوع
+markups-filter-type-all = كل الأنواع
+markups-filter-type-measurements = القياسات
+markups-filter-type-drawings = الرسومات
+markups-filter-type-text = النص
+markups-filter-type-notes = الملاحظات
+markups-filter-status = الحالة
+markups-filter-status-all = كل الحالات
+markups-filter-clear = مسح عوامل التصفية
+markups-col-page = الصفحة
+markups-col-type = النوع
+markups-col-subject = الموضوع
+markups-col-label = التسمية
+markups-col-value = القيمة
+markups-col-author = المؤلف
+markups-col-status = الحالة
+markups-col-colour = اللون
+markups-col-modified = تاريخ التعديل
+markups-status-none = لا شيء
+markups-status-accepted = مقبولة
+markups-status-rejected = مرفوضة
+markups-status-completed = مكتملة
+markups-status-cancelled = ملغاة
+markups-export-csv = تصدير CSV…
+markups-export-summary = تصدير الملخص…
+markups-export-summary-menu = ملخص العلامات (PDF)…
+markups-summary-saved = حُفظ ملخص العلامات في { $name }
+markups-summary-failed = تعذر تصدير ملخص العلامات.
+markups-empty = لا علامات في هذا المستند.
+markups-empty-action = قياس
+markups-empty-filtered = لا توجد علامات تطابق عامل التصفية الحالي.
+markups-total-length = الطول { $value }
+markups-total-area = المساحة { $value }
+markups-total-volume = الحجم { $value }
+markups-total-count = { $count ->
+    [zero] لا عناصر
+    [one] عنصر واحد
+    [two] عنصران
+    [few] { $count } عناصر
+    [many] { $count } عنصرًا
+   *[other] { $count } عنصر
+}
+markups-total-unscaled = { $count ->
+    [zero] لا عناصر بلا مقياس
+    [one] عنصر واحد بلا مقياس
+    [two] عنصران بلا مقياس
+    [few] { $count } عناصر بلا مقياس
+    [many] { $count } عنصرًا بلا مقياس
+   *[other] { $count } عنصر بلا مقياس
+}
+markups-resize-help = اسحب لتغيير حجم لوحة العلامات
+markups-sort-asc = مرتبة تصاعديًا
+markups-sort-desc = مرتبة تنازليًا
+
+
+# لوحة الأدوات المحفوظة الجانبية على سطح المكتب.
+tool-palette-title = الأدوات المحفوظة
+tool-palette-tab = الأدوات
+tool-palette-keywords = لوحة محفوظة علامات إعدادات مسبقة أختام رموز قابلة لإعادة الاستخدام
+tool-palette-new-set = مجموعة جديدة…
+tool-palette-new-set-title = إنشاء مجموعة أدوات
+tool-palette-new-set-placeholder = اسم المجموعة
+tool-palette-new-set-create = إنشاء المجموعة
+tool-palette-new-set-default = أدوات مخصصة
+tool-palette-import = استيراد مجموعة أدوات…
+tool-palette-export = تصدير مجموعة أدوات…
+tool-palette-save-selection = حفظ التحديد كأداة
+tool-palette-saved-hint = حُفظ في { $set }
+tool-palette-empty-hint = حدد علامة لحفظها هنا.
+tool-palette-empty-set = لا أدوات في هذه المجموعة.
+tool-palette-mode-properties = ارسم جديدًا بهذا النمط
+tool-palette-mode-drawing = ضع نسخة مطابقة
+tool-palette-switch-properties = استخدام وضع النمط
+tool-palette-switch-drawing = استخدام وضع النسخة المطابقة
+tool-palette-rename = إعادة تسمية…
+tool-palette-rename-title = إعادة تسمية الأداة
+tool-palette-rename-save = حفظ الاسم
+tool-palette-duplicate = تكرار
+tool-palette-move-up = نقل للأعلى
+tool-palette-move-down = نقل للأسفل
+tool-palette-remove = إزالة الأداة
+tool-palette-delete-set = حذف المجموعة
+tool-palette-rename-set = إعادة تسمية المجموعة…
+tool-palette-export-set = تصدير المجموعة…
+tool-palette-import-failed = تعذر استيراد مجموعة الأدوات.
+tool-palette-import-done = استُورد { $name }
+tool-palette-export-done = صُدِّر { $name }
+tool-palette-export-failed = تعذر تصدير مجموعة الأدوات.
+tool-palette-starter-set = مراجعة وحصر
+tool-palette-starter-wall = طول الجدار
+tool-palette-starter-room = مساحة الغرفة
+tool-palette-starter-door = عدد الأبواب
+tool-palette-starter-issue = ملاحظة مشكلة
+tool-palette-starter-box = مستطيل المراجعة
+tool-palette-starter-callout = سهم الإشارة
+tool-palette-more = خيارات الأدوات المحفوظة
+tool-palette-set-count = { $count ->
+    [zero] لا أدوات
+    [one] أداة واحدة
+    [two] أداتان
+    [few] { $count } أدوات
+    [many] { $count } أداة
+   *[other] { $count } أداة
+}
+tool-palette-place-hint = انقر على صفحة لوضع { $name }
+
+
+# تراكب المراجعة البصرية على سطح المكتب واستبدال الصفحات بأوراق مدرجة.
+overlay-command = تراكب مع…
+overlay-keywords = مقارنة مراجعات مخطط فرق أحمر أزرق محاذاة
+overlay-old = القديم
+overlay-both = كليهما
+overlay-new = الجديد
+overlay-adjust = ضبط
+overlay-opacity-old = عتامة القديم
+overlay-opacity-new = عتامة الجديد
+overlay-offset-x = الإزاحة الأفقية (pt)
+overlay-offset-y = الإزاحة الرأسية (pt)
+overlay-align-two = محاذاة بنقطتين
+overlay-align-first = انقر على نقطة مرجعية في الرسم القديم
+overlay-align-second = انقر على النقطة المطابقة في الرسم الجديد
+overlay-reset = إعادة ضبط
+overlay-export = تصدير PDF…
+overlay-export-done = حُفظ التراكب في { $name }
+overlay-export-failed = تعذر تصدير التراكب.
+overlay-open-failed = تعذر فتح ملف المقارنة.
+overlay-pick-title = اختيار ملف للتراكب
+overlay-legend = أحمر: القديم ({ $old })، أزرق: الجديد ({ $new })، محايد: دون تغيير
+overlay-toggle = تراكب
+overlay-side-by-side = جنبًا إلى جنب
+
+replace-pages-command = استبدال الصفحات…
+replace-pages-keywords = استبدال ورقة منقّحة تحديث إبقاء العلامات
+replace-pages-title = استبدال الصفحات
+replace-pages-choose = اختيار ملف PDF منقّح…
+replace-pages-change = تغيير الملف…
+replace-pages-match-label = حسب تسمية الصفحة
+replace-pages-match-index = حسب رقم الصفحة
+replace-pages-col-current = الصفحة الحالية
+replace-pages-col-replace = استبدال بـ
+replace-pages-col-markups = العلامات
+replace-pages-keep-existing = الإبقاء على الحالية
+replace-pages-size-differs = الحجم يختلف
+replace-pages-markups-kept = { $count ->
+    [zero] لا شيء محفوظ
+    [one] حُفظت واحدة
+    [two] حُفظت اثنتان
+    [few] حُفظت { $count }
+    [many] حُفظ { $count }
+   *[other] حُفظ { $count }
+}
+replace-pages-markups-none = لا شيء
+replace-pages-summary = { $markups ->
+    [zero] تطابق { $matched } من { $total } صفحة، ولم تُحفظ أي علامة
+    [one] تطابق { $matched } من { $total } صفحة، وحُفظت علامة واحدة
+    [two] تطابق { $matched } من { $total } صفحة، وحُفظت علامتان
+    [few] تطابق { $matched } من { $total } صفحة، وحُفظت { $markups } علامات
+    [many] تطابق { $matched } من { $total } صفحة، وحُفظت { $markups } علامة
+   *[other] تطابق { $matched } من { $total } صفحة، وحُفظت { $markups } علامة
+}
+replace-pages-append-unmatched = { $count ->
+    [zero] أضف { $count } صفحة غير مطابقة في النهاية
+    [one] أضف صفحة واحدة غير مطابقة في النهاية
+    [two] أضف صفحتين غير مطابقتين في النهاية
+    [few] أضف { $count } صفحات غير مطابقة في النهاية
+    [many] أضف { $count } صفحة غير مطابقة في النهاية
+   *[other] أضف { $count } صفحة غير مطابقة في النهاية
+}
+replace-pages-apply = { $count ->
+    [zero] استبدال { $count } صفحة
+    [one] استبدال صفحة واحدة
+    [two] استبدال صفحتين
+    [few] استبدال { $count } صفحات
+    [many] استبدال { $count } صفحة
+   *[other] استبدال { $count } صفحة
+}
+replace-pages-no-match-hint = اختر صفحة لاستبدالها.
+replace-pages-done = { $count ->
+    [zero] لم تُستبدل أي صفحة
+    [one] استُبدلت صفحة واحدة
+    [two] استُبدلت صفحتان
+    [few] استُبدلت { $count } صفحات
+    [many] استُبدلت { $count } صفحة
+   *[other] استُبدلت { $count } صفحة
+}
+replace-pages-failed = تعذر استبدال الصفحات.
+replace-pages-empty-prompt = اختر ملف PDF منقّحًا لمطابقته بالمستند الحالي مع الإبقاء على علاماته.
+replace-pages-unmatched-count = { $count ->
+    [zero] لم تتم مطابقة أي صفحة منقّحة
+    [one] لم تتم مطابقة صفحة منقّحة واحدة
+    [two] لم تتم مطابقة صفحتين منقّحتين
+    [few] لم تتم مطابقة { $count } صفحات منقّحة
+    [many] لم تتم مطابقة { $count } صفحة منقّحة
+   *[other] لم تتم مطابقة { $count } صفحة منقّحة
+}
+replace-pages-page-n = صفحة { $n }
+
+tool-palette-rename-set-title = إعادة تسمية المجموعة
+tool-palette-save-failed = تعذّر حفظ الأدوات المحفوظة.
+overlay-render-failed = تعذّر عرض التراكب.
+replace-pages-open-failed = تعذّر فتح ملف PDF المنقّح.
+show-hidden-text = إظهار النص المخفي
+props-hidden-heading = النص المخفي في هذا المستند
+props-hidden-check = التحقق من النص المخفي
+props-hidden-about = يعرض النص المقصوص أو المغطى بتعبئة أو الموجود في طبقة متوقفة أو المرسوم بشكل غير مرئي.
+props-hidden-empty = لم يُعثر على نص مخفي
+props-hidden-failed = تعذّر التحقق من النص المخفي. حاول مرة أخرى.
+props-hidden-more = عرض { $shown } من أصل { $total } سطرًا
+props-hidden-col-page = الصفحة
+props-hidden-col-reason = السبب
+props-hidden-col-text = النص
+props-hidden-clipped = مقصوص
+props-hidden-painted-over = مغطى
+props-hidden-layer-off = طبقة متوقفة
+props-hidden-invisible = غير مرئي

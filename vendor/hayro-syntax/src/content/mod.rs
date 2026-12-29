@@ -450,6 +450,378 @@ fn numeric<'a, 'b>(reader: &mut Reader<'a>) -> Option<TypedInstruction<'b, 'a>> 
     Some(instruction)
 }
 
+/// PDF whitespace bytes as a direct lookup table.
+const PDF_SPACE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[0x00] = 1;
+    table[0x09] = 1;
+    table[0x0a] = 1;
+    table[0x0c] = 1;
+    table[0x0d] = 1;
+    table[0x20] = 1;
+    table
+};
+
+#[inline(always)]
+fn skip_pdf_space(data: &[u8], pos: &mut usize) {
+    let mut p = *pos;
+    let len = data.len();
+    while p < len {
+        let b = data[p];
+        if b > b' ' || PDF_SPACE[usize::from(b)] == 0 {
+            break;
+        }
+        p += 1;
+    }
+    *pos = p;
+}
+
+#[inline(always)]
+fn text_token(data: &[u8], pos: &mut usize, op: &[u8]) -> Option<()> {
+    skip_pdf_space(data, pos);
+    if !data.get(*pos..)?.starts_with(op) {
+        return None;
+    }
+    *pos += op.len();
+    (!is_regular_character(*data.get(*pos)?)).then_some(())
+}
+
+#[inline]
+fn simple_number_span(data: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
+    skip_pdf_space(data, pos);
+    let start = *pos;
+    let mut p = start;
+    if matches!(data.get(p), Some(b'+' | b'-')) {
+        p += 1;
+    }
+    let mut digits = 0usize;
+    while let Some(&b) = data.get(p) {
+        if b.wrapping_sub(b'0') < 10 {
+            digits += 1;
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    if data.get(p) == Some(&b'.') {
+        p += 1;
+        while let Some(&b) = data.get(p) {
+            if b.wrapping_sub(b'0') < 10 {
+                digits += 1;
+                p += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if digits == 0
+        || digits > 18
+        || data.get(p).is_some_and(|&b| is_regular_character(b))
+    {
+        return None;
+    }
+    *pos = p;
+    Some((start, p))
+}
+
+#[inline]
+fn parse_number_slice(slice: &[u8]) -> Option<Number> {
+    let mut r = Reader::new(slice);
+    let number = Number::read_simple(&mut r)?;
+    (r.offset() == slice.len()).then_some(number)
+}
+
+/// Parse one positioned text object from `data` using the same syntax as
+/// [`TypedIter::positioned_text`] for simple unescaped literal strings.
+///
+/// Returns the consumed byte count, font size, text matrix and literal string
+/// bytes. The input must end the object with a non-regular byte after `ET`.
+pub fn parse_positioned_text_slice<'a>(
+    data: &'a [u8],
+    font: &[u8],
+) -> Option<(usize, f32, [f64; 6], &'a [u8])> {
+    if font.contains(&b'#') || !font.iter().all(|&b| is_regular_character(b)) {
+        return None;
+    }
+    let mut p = 0usize;
+    text_token(data, &mut p, b"BT")?;
+    skip_pdf_space(data, &mut p);
+    if data.get(p) != Some(&b'/') {
+        return None;
+    }
+    p += 1;
+    if !data.get(p..)?.starts_with(font) {
+        return None;
+    }
+    p += font.len();
+    if is_regular_character(*data.get(p)?) {
+        return None;
+    }
+    let (size_start, size_end) = simple_number_span(data, &mut p)?;
+    let size = parse_number_slice(data.get(size_start..size_end)?)?.as_f32();
+    text_token(data, &mut p, b"Tf")?;
+    let (a_start, a_end) = simple_number_span(data, &mut p)?;
+    let (b_start, b_end) = simple_number_span(data, &mut p)?;
+    skip_pdf_space(data, &mut p);
+    let matrix = if data.get(p) == Some(&b'T') {
+        text_token(data, &mut p, b"Td")?;
+        [
+            1.,
+            0.,
+            0.,
+            1.,
+            parse_number_slice(data.get(a_start..a_end)?)?.as_f64(),
+            parse_number_slice(data.get(b_start..b_end)?)?.as_f64(),
+        ]
+    } else {
+        let (c_start, c_end) = simple_number_span(data, &mut p)?;
+        let (d_start, d_end) = simple_number_span(data, &mut p)?;
+        let (e_start, e_end) = simple_number_span(data, &mut p)?;
+        let (f_start, f_end) = simple_number_span(data, &mut p)?;
+        text_token(data, &mut p, b"Tm")?;
+        [
+            parse_number_slice(data.get(a_start..a_end)?)?.as_f64(),
+            parse_number_slice(data.get(b_start..b_end)?)?.as_f64(),
+            parse_number_slice(data.get(c_start..c_end)?)?.as_f64(),
+            parse_number_slice(data.get(d_start..d_end)?)?.as_f64(),
+            parse_number_slice(data.get(e_start..e_end)?)?.as_f64(),
+            parse_number_slice(data.get(f_start..f_end)?)?.as_f64(),
+        ]
+    };
+    skip_pdf_space(data, &mut p);
+    let array = data.get(p) == Some(&b'[');
+    if array {
+        p += 1;
+        skip_pdf_space(data, &mut p);
+    }
+    if data.get(p) != Some(&b'(') {
+        return None;
+    }
+    p += 1;
+    let literal_start = p;
+    let literal_end = loop {
+        match data.get(p) {
+            Some(b')') => break p,
+            Some(b'\\' | b'(' | b'\r' | b'\n') => return None,
+            Some(_) => p += 1,
+            None => return None,
+        }
+    };
+    p = literal_end + 1;
+    if array {
+        skip_pdf_space(data, &mut p);
+        if data.get(p) != Some(&b']') {
+            return None;
+        }
+        p += 1;
+        text_token(data, &mut p, b"TJ")?;
+    } else {
+        text_token(data, &mut p, b"Tj")?;
+    }
+    text_token(data, &mut p, b"ET")?;
+    Some((p, size, matrix, &data[literal_start..literal_end]))
+}
+
+struct BlankTextBlock<'a> {
+    next: usize,
+    size_bits: u32,
+    linear_bits: [u64; 4],
+    tx: (usize, usize),
+    ty: (usize, usize),
+    _marker: core::marker::PhantomData<&'a [u8]>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_blank_text_block<'a>(
+    data: &'a [u8],
+    start: usize,
+    font: &[u8],
+    runs: &[(u32, [u64; 4], [u64; 4])],
+    cur_idx: &mut usize,
+    cached_size_slice: &mut Option<&'a [u8]>,
+    cached_abcd_slice: &mut Option<&'a [u8]>,
+) -> Option<BlankTextBlock<'a>> {
+    // `[1.0, 0.0, 0.0, 1.0]` as f64 bit patterns.
+    const IDENTITY: [u64; 4] = [0x3ff0_0000_0000_0000, 0, 0, 0x3ff0_0000_0000_0000];
+
+    let mut p = start;
+    text_token(data, &mut p, b"BT")?;
+    skip_pdf_space(data, &mut p);
+    if data.get(p) != Some(&b'/') {
+        return None;
+    }
+    p += 1;
+    if !data.get(p..)?.starts_with(font) {
+        return None;
+    }
+    p += font.len();
+    if is_regular_character(*data.get(p)?) {
+        return None;
+    }
+    let (size_start, size_end) = simple_number_span(data, &mut p)?;
+    let size_slice = data.get(size_start..size_end)?;
+    text_token(data, &mut p, b"Tf")?;
+    let (n1s, n1e) = simple_number_span(data, &mut p)?;
+    let (n2s, n2e) = simple_number_span(data, &mut p)?;
+    skip_pdf_space(data, &mut p);
+    let abcd_slice;
+    let tx;
+    let ty;
+    let is_td;
+    let tm_spans;
+    if data.get(p) == Some(&b'T') {
+        text_token(data, &mut p, b"Td")?;
+        abcd_slice = None;
+        tx = (n1s, n1e);
+        ty = (n2s, n2e);
+        is_td = true;
+        tm_spans = None;
+    } else {
+        let (n3s, n3e) = simple_number_span(data, &mut p)?;
+        let (n4s, n4e) = simple_number_span(data, &mut p)?;
+        let (n5s, n5e) = simple_number_span(data, &mut p)?;
+        let (n6s, n6e) = simple_number_span(data, &mut p)?;
+        text_token(data, &mut p, b"Tm")?;
+        abcd_slice = Some(data.get(n1s..n4e)?);
+        tx = (n5s, n5e);
+        ty = (n6s, n6e);
+        is_td = false;
+        tm_spans = Some((n3s, n3e, n4s, n4e));
+    }
+    let (size_bits, linear_bits) =
+        if *cached_size_slice == Some(size_slice) && *cached_abcd_slice == abcd_slice {
+            let run = runs.get(*cur_idx)?;
+            (run.0, run.1)
+        } else {
+            let size_bits = parse_number_slice(size_slice)?.as_f32().to_bits();
+            let linear_bits = if is_td {
+                IDENTITY
+            } else {
+                let (n3s, n3e, n4s, n4e) = tm_spans?;
+                let a = parse_number_slice(data.get(n1s..n1e)?)?.as_f64();
+                let b = parse_number_slice(data.get(n2s..n2e)?)?.as_f64();
+                let c = parse_number_slice(data.get(n3s..n3e)?)?.as_f64();
+                let d = parse_number_slice(data.get(n4s..n4e)?)?.as_f64();
+                [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()]
+            };
+            let Some(idx) = runs
+                .iter()
+                .position(|(s, l, _)| *s == size_bits && *l == linear_bits)
+            else {
+                return None;
+            };
+            *cur_idx = idx;
+            *cached_size_slice = Some(size_slice);
+            *cached_abcd_slice = abcd_slice;
+            (size_bits, linear_bits)
+        };
+    skip_pdf_space(data, &mut p);
+    let array = data.get(p) == Some(&b'[');
+    if array {
+        p += 1;
+        skip_pdf_space(data, &mut p);
+    }
+    if data.get(p) != Some(&b'(') {
+        return None;
+    }
+    p += 1;
+    let text_start = p;
+    loop {
+        let b = *data.get(p)?;
+        if b == b')' {
+            break;
+        }
+        if matches!(b, b'\\' | b'(' | b'\r' | b'\n') {
+            return None;
+        }
+        p += 1;
+    }
+    let marks = runs[*cur_idx].2;
+    for &c in data.get(text_start..p)? {
+        if marks[usize::from(c >> 6)] & (1u64 << (c & 63)) == 0 {
+            return None;
+        }
+    }
+    p += 1;
+    if array {
+        skip_pdf_space(data, &mut p);
+        if data.get(p) != Some(&b']') {
+            return None;
+        }
+        p += 1;
+        text_token(data, &mut p, b"TJ")?;
+    } else {
+        text_token(data, &mut p, b"Tj")?;
+    }
+    text_token(data, &mut p, b"ET")?;
+    Some(BlankTextBlock {
+        next: p,
+        size_bits,
+        linear_bits,
+        tx,
+        ty,
+        _marker: core::marker::PhantomData,
+    })
+}
+
+/// Skip complete positioned text objects whose characters are all marked in
+/// one of `runs`. Returns the consumed byte count, the last committed
+/// object's font size and its text matrix, or `None` if no complete object
+/// matched.
+pub fn skip_blank_positioned_texts_slice(
+    data: &[u8],
+    font: &[u8],
+    runs: &[(u32, [u64; 4], [u64; 4])],
+) -> Option<(usize, f32, [f64; 6])> {
+    if font.contains(&b'#') || !font.iter().all(|&b| is_regular_character(b)) {
+        return None;
+    }
+    let mut cur_idx = 0usize;
+    let mut cached_size_slice: Option<&[u8]> = None;
+    let mut cached_abcd_slice: Option<&[u8]> = None;
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    let mut last_tx_slice = (0usize, 0usize);
+    let mut last_ty_slice = (0usize, 0usize);
+    let mut last_size_bits = 0u32;
+    let mut last_linear_bits = [0u64; 4];
+    let mut last_committed = 0usize;
+    loop {
+        let Some(block) = parse_blank_text_block(
+            data,
+            pos,
+            font,
+            runs,
+            &mut cur_idx,
+            &mut cached_size_slice,
+            &mut cached_abcd_slice,
+        ) else {
+            break;
+        };
+        pos = block.next;
+        last_committed = pos;
+        last_tx_slice = block.tx;
+        last_ty_slice = block.ty;
+        last_size_bits = block.size_bits;
+        last_linear_bits = block.linear_bits;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let tx = parse_number_slice(data.get(last_tx_slice.0..last_tx_slice.1)?)?.as_f64();
+    let ty = parse_number_slice(data.get(last_ty_slice.0..last_ty_slice.1)?)?.as_f64();
+    let matrix = [
+        f64::from_bits(last_linear_bits[0]),
+        f64::from_bits(last_linear_bits[1]),
+        f64::from_bits(last_linear_bits[2]),
+        f64::from_bits(last_linear_bits[3]),
+        tx,
+        ty,
+    ];
+    Some((last_committed, f32::from_bits(last_size_bits), matrix))
+}
+
 /// An iterator over PDF content streams that provide access to the instructions
 /// in a typed fashion.
 #[derive(Clone)]
@@ -458,6 +830,9 @@ pub struct TypedIter<'a> {
     #[cfg(feature = "std")]
     blank: Option<alloc::rc::Rc<BlankText>>,
 }
+
+/// Last segmented stroke's start and end points returned by `TypedIter::stroke_segments`.
+pub type StrokeSegment = ((f64, f64), (f64, f64));
 
 impl<'a> TypedIter<'a> {
     /// Create a new typed iterator.
@@ -502,7 +877,12 @@ impl<'a> TypedIter<'a> {
         let mut r = self.untyped.reader.clone();
         token(&mut r, b"BT")?;
         r.skip_white_spaces();
-        if r.read_without_context::<Name<'_>>()?.as_ref() != font {
+        if font.contains(&b'#')
+            || !font.iter().all(|&b| is_regular_character(b))
+            || r.forward_tag(b"/").is_none()
+            || r.forward_tag(font).is_none()
+            || is_regular_character(r.peek_byte()?)
+        {
             return None;
         }
         let size = number(&mut r)?.as_f32();
@@ -524,7 +904,25 @@ impl<'a> TypedIter<'a> {
         r.skip_white_spaces();
         let array = r.forward_tag(b"[").is_some();
         r.skip_white_spaces();
-        let text = r.read_without_context::<object::String<'_>>()?;
+        let text = if r.peek_byte() == Some(b'(') {
+            let start = r.offset() + 1;
+            let data = r.data;
+            let mut end = start;
+            while let Some(&b) = data.get(end) {
+                if b == b')' || matches!(b, b'\\' | b'(' | b'\r' | b'\n') {
+                    break;
+                }
+                end += 1;
+            }
+            if data.get(end) == Some(&b')') {
+                r.jump(end + 1);
+                object::String::from_borrowed(&data[start..end])
+            } else {
+                r.read_without_context::<object::String<'_>>()?
+            }
+        } else {
+            r.read_without_context::<object::String<'_>>()?
+        };
         if array {
             r.skip_white_spaces();
             r.forward_tag(b"]")?;
@@ -536,12 +934,65 @@ impl<'a> TypedIter<'a> {
         #[cfg(feature = "std")]
         let text = match &self.blank {
             Some(blank) if blank.run(font, size, &matrix, text.as_bytes()) => {
-                Reader::new(b"()").read_without_context::<object::String<'_>>()?
+                object::String::from_borrowed(b"")
             }
             _ => text,
         };
         self.untyped.reader.jump(r.offset());
         Some((size, matrix, text))
+    }
+
+    /// Skip a run of fused positioned text objects whose characters are all
+    /// marked as leaving no ink, returning the final object's size and matrix.
+    #[cfg(not(feature = "std"))]
+    pub fn skip_blank_positioned_texts(&mut self, _font: &[u8]) -> Option<(f32, [f64; 6])> {
+        None
+    }
+
+    /// Skip a run of fused positioned text objects whose characters are all
+    /// marked as leaving no ink, returning the final object's size and matrix.
+    #[cfg(feature = "std")]
+    pub fn skip_blank_positioned_texts(&mut self, font: &[u8]) -> Option<(f32, [f64; 6])> {
+        let runs = self.blank_all_marks(font)?;
+        let offset = self.untyped.reader.offset();
+        let tail = self.untyped.reader.data.get(offset..)?;
+        let (consumed, size, matrix) =
+            skip_blank_positioned_texts_slice(tail, font, &runs)?;
+        if let Some(blank) = &self.blank {
+            let _ = blank.run(font, size, &matrix, b"");
+        }
+        self.untyped.reader.jump(offset.checked_add(consumed)?);
+        Some((size, matrix))
+    }
+
+    /// All installed blank-text marks runs for `font`, fast-cached entry first.
+    #[cfg(not(feature = "std"))]
+    pub fn blank_all_marks(
+        &self,
+        _font: &[u8],
+    ) -> Option<alloc::vec::Vec<(u32, [u64; 4], [u64; 4])>> {
+        None
+    }
+
+    /// All installed blank-text marks runs for `font`, fast-cached entry first.
+    #[cfg(feature = "std")]
+    pub fn blank_all_marks(
+        &self,
+        font: &[u8],
+    ) -> Option<alloc::vec::Vec<(u32, [u64; 4], [u64; 4])>> {
+        self.blank.as_ref()?.all_marks(font)
+    }
+
+    /// The installed blank-text marks for `font`, if present and fast-cached.
+    #[cfg(not(feature = "std"))]
+    pub fn blank_fast_marks(&self, _font: &[u8]) -> Option<(u32, [u64; 4], [u64; 4])> {
+        None
+    }
+
+    /// The installed blank-text marks for `font`, if present and fast-cached.
+    #[cfg(feature = "std")]
+    pub fn blank_fast_marks(&self, font: &[u8]) -> Option<(u32, [u64; 4], [u64; 4])> {
+        self.blank.as_ref()?.fast_marks(font)
     }
 
     /// Split a possible run at tentative stroke boundaries. These are
@@ -567,39 +1018,127 @@ impl<'a> TypedIter<'a> {
         parts
     }
 
+    /// Invalidate the installed blank-text marks after a fused operator run changed paint state.
+    pub fn invalidate_blank(&self) {
+        #[cfg(feature = "std")]
+        if let Some(blank) = &self.blank {
+            blank.invalidate();
+        }
+    }
+
     /// Advance past a prefix validated by a parallel reader.
     pub fn advance(&mut self, bytes: usize) {
         let r = &mut self.untyped.reader;
         r.jump(r.offset().saturating_add(bytes).min(r.len()));
     }
 
+    /// The unread bytes from the current position to the end of this iterator's input.
+    #[inline]
+    pub fn remaining_data(&self) -> &'a [u8] {
+        let r = &self.untyped.reader;
+        r.data.get(r.offset()..).unwrap_or(&[])
+    }
+
     /// Read a run of independently stroked coincident line segments. Leave
     /// the first different or incomplete instruction for normal dispatch.
     #[inline]
     pub fn points(&mut self, mut emit: impl FnMut(f64, f64)) -> usize {
+        #[inline(always)]
+        fn delimiter(r: &Reader<'_>) -> bool {
+            r.peek_byte()
+                .is_some_and(|b| is_white_space_character(b) || b == b'%')
+        }
         fn pair(r: &mut Reader<'_>, op: u8) -> Option<(f64, f64)> {
-            r.skip_white_spaces();
+            r.skip_white_spaces_and_comments();
             let x = Number::read_simple(r)?.as_f64();
-            r.skip_white_spaces();
+            r.skip_white_spaces_and_comments();
             let y = Number::read_simple(r)?.as_f64();
-            r.skip_white_spaces();
-            (r.read_byte()? == op && is_white_space_character(r.peek_byte()?)).then_some((x, y))
+            r.skip_white_spaces_and_comments();
+            (r.read_byte()? == op && delimiter(r)).then_some((x, y))
+        }
+        fn op(r: &mut Reader<'_>, c: u8) -> bool {
+            r.skip_white_spaces_and_comments();
+            r.read_byte() == Some(c) && delimiter(r)
         }
         let mut count = 0;
         let mut r = self.untyped.reader.clone();
         while let Some(p) = pair(&mut r, b'm') {
-            if pair(&mut r, b'l') != Some(p) {
+            let mut q = r.clone();
+            let mut ok = pair(&mut q, b'l') == Some(p) && op(&mut q, b'S');
+            if !ok {
+                let mut qh = r.clone();
+                ok = op(&mut qh, b'h') && op(&mut qh, b'S');
+                if ok {
+                    q = qh;
+                }
+            }
+            if !ok {
                 break;
             }
-            r.skip_white_spaces();
-            if r.read_byte() != Some(b'S') || !r.peek_byte().is_some_and(is_white_space_character) {
-                break;
-            }
-            self.untyped.reader.jump(r.offset());
+            self.untyped.reader.jump(q.offset());
             count += 1;
             emit(p.0, p.1);
+            r = q;
         }
         count
+    }
+
+    /// Read a run of independently stroked, non-degenerate straight line
+    /// segments written as x0 y0 m x1 y1 l S. Calls emit for each complete
+    /// segment; returning false stops before consuming that segment. Stops
+    /// at a zero-length segment, a different operator or an incomplete tail.
+    /// Returns the number consumed and the last segment's endpoints, and
+    /// advances the iterator past the consumed instructions.
+    #[inline]
+    pub fn stroke_segments(
+        &mut self,
+        mut emit: impl FnMut(f64, f64, f64, f64) -> bool,
+    ) -> (usize, Option<StrokeSegment>) {
+        #[inline(always)]
+        fn delimiter(r: &Reader<'_>) -> bool {
+            r.peek_byte()
+                .is_some_and(|b| is_white_space_character(b) || b == b'%')
+        }
+        fn pair(r: &mut Reader<'_>, op: u8) -> Option<(f64, f64)> {
+            r.skip_white_spaces_and_comments();
+            let x = Number::read_simple(r)?.as_f64();
+            r.skip_white_spaces_and_comments();
+            let y = Number::read_simple(r)?.as_f64();
+            r.skip_white_spaces_and_comments();
+            (r.read_byte()? == op && delimiter(r)).then_some((x, y))
+        }
+        fn stroke_op(r: &mut Reader<'_>) -> bool {
+            r.skip_white_spaces_and_comments();
+            r.read_byte() == Some(b'S') && delimiter(r)
+        }
+        let mut r = self.untyped.reader.clone();
+        let mut count = 0usize;
+        let mut last = None;
+        loop {
+            let mut q = r.clone();
+            let Some((x0, y0)) = pair(&mut q, b'm') else {
+                break;
+            };
+            let Some((x1, y1)) = pair(&mut q, b'l') else {
+                break;
+            };
+            if !stroke_op(&mut q) {
+                break;
+            }
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            if !emit(x0, y0, x1, y1) {
+                break;
+            }
+            count += 1;
+            last = Some(((x0, y0), (x1, y1)));
+            r = q;
+        }
+        if count > 0 {
+            self.untyped.reader.jump(r.offset());
+        }
+        (count, last)
     }
 
     /// A block boundary may bisect any operand, escape or operator. Commit

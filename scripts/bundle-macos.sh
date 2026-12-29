@@ -51,6 +51,7 @@ cp "$BIN" "$APP/Contents/MacOS/$NAME"
 # and Xcode's actool compiles AppIcon.icon into Assets.car (CFBundleIconName = AppIcon) so
 # macOS 26+ renders automatic Light, Dark, Clear and Tinted Dock/Finder icons.
 cp apps/desktop/assets/icon/icon.icns "$APP/Contents/Resources/icon.icns"
+cp apps/desktop/assets/icon/pdf-doc.icns "$APP/Contents/Resources/pdf-doc.icns"
 ICON_TMP=""
 trap '[ -n "$ICON_TMP" ] && rm -rf "$ICON_TMP"' EXIT
 ICON_NAME_PLIST=""
@@ -111,6 +112,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <array>
     <dict>
       <key>CFBundleTypeName</key><string>PDF document</string>
+      <key>CFBundleTypeIconFile</key><string>pdf-doc.icns</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>LSHandlerRank</key><string>Alternate</string>
       <key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
@@ -129,7 +131,7 @@ fi
 if [ "$IDENTITY" = - ]; then
   codesign --force --sign - "$APP" >&2
 else
-  codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP" >&2
+  codesign --force --timestamp --options runtime --entitlements "$ROOT/.github/release/macos-entitlements.plist" --sign "$IDENTITY" "$APP" >&2
 fi
 codesign --verify --deep --strict "$APP" >&2
 echo "$APP"

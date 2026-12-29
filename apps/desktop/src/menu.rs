@@ -2,7 +2,7 @@
 //! the titlebar's start (`chrome::tab_bar`), as OpenCode does. Both are built from the commands'
 //! table (`commands::all`), those with a menu. ≡ is the app's: an update, opening and saving
 //! files and the app-wide items (macOS's app menu), and off macOS, where Rune has no menu bar,
-//! File, Edit, View, Bookmarks and Window, and Quit; the toolbar's ⋯ is the document's
+//! File, Edit, View, Bookmarks, Tools (`toolbox::GROUPS`) and Window, and Quit; the toolbar's ⋯ is the document's
 //! (`tools::more`). Menu-bar items are `keys_first`, so the keymap (`keymap::dispatch`) hears
 //! their keys first and an item runs only when it's picked. On macOS Rune adds the standard Edit
 //! and Window items; the pop-up carries its own Edit basics and Quit.
@@ -11,6 +11,7 @@ use crate::app::App;
 use crate::commands::{self, Command};
 use crate::keymap::Layer;
 use crate::own_menu::{Item, Row, Rows};
+use reader_core::PagePreset;
 use reader_i18n::{Msg, t};
 use rune::{MenuItem, Tx};
 use rune_kit::glyphs;
@@ -27,13 +28,14 @@ pub fn menu_name(id: &str) -> &'static str {
         "Edit" => t::menu_edit(),
         "View" => t::menu_view(),
         "Bookmarks" => t::menu_bookmarks(),
+        "Tools" => t::menu_tools(),
         "Window" => t::menu_window(),
         _ => "",
     }
 }
 
 /// The menus in the order the pop-up shows them (off macOS).
-const MENUS: [&str; 5] = ["File", "Edit", "View", "Bookmarks", "Window"];
+const MENUS: [&str; 6] = ["File", "Edit", "View", "Bookmarks", "Tools", "Window"];
 
 /// The ≡ menu's own commands by id, group by group, with their icons: opening and saving files
 /// above the menus, the app's own below them (macOS's app menu, and View ▸ All commands). The
@@ -74,6 +76,8 @@ fn shown(s: &App) -> u64 {
         c.is_enabled(s).hash(&mut h);
     }
     s.dark_pages().hash(&mut h);
+    s.page_theme_override().hash(&mut h);
+    crate::arrange::grid_shown(s).hash(&mut h);
     s.recent.hash(&mut h);
     // The tab commands' titles and whether they show follow these.
     s.tab_layout.vertical.hash(&mut h);
@@ -118,6 +122,22 @@ fn equivalent(m: MenuItem<App>, c: &Command) -> MenuItem<App> {
     }
 }
 
+/// Whether a menu item carries its checkmark (the page appearance choices are one radio group).
+fn checked_menu(m: MenuItem<App>, id: &str, s: Option<&App>) -> MenuItem<App> {
+    let preset = s.and_then(|s| s.page_theme_override());
+    match id {
+        "dark-pages" => m.checked(s.is_some_and(App::dark_pages)),
+        "page-grid" => m.checked(s.is_some_and(crate::arrange::grid_shown)),
+        "page-appearance-default" => m.checked(s.is_some() && preset.is_none()),
+        "page-appearance-original" => m.checked(preset == Some(PagePreset::Original)),
+        "page-appearance-sepia" => m.checked(preset == Some(PagePreset::Sepia)),
+        "page-appearance-sage" => m.checked(preset == Some(PagePreset::Sage)),
+        "page-appearance-dark" => m.checked(preset == Some(PagePreset::Dark)),
+        "page-appearance-custom" => m.checked(preset == Some(PagePreset::Custom)),
+        _ => m,
+    }
+}
+
 /// A recent file's name, and the folder it's in.
 fn name_and_folder(path: &Path) -> (String, String) {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -152,8 +172,7 @@ pub fn items(s: Option<&App>) -> Vec<MenuItem<App>> {
             (None, true) => MenuItem::separator(),
             (None, false) => MenuItem::separator().menu(c.menu()),
         };
-        let m = equivalent(m, c).enabled(on(c));
-        let m = if c.id() == "dark-pages" { m.checked(s.is_some_and(App::dark_pages)) } else { m };
+        let m = checked_menu(equivalent(m, c).enabled(on(c)), c.id(), s);
         match c.after() {
             Some(a) => m.after(a),
             None => m,
@@ -172,15 +191,28 @@ pub fn items(s: Option<&App>) -> Vec<MenuItem<App>> {
             });
         }
     };
-    for c in commands::all().iter().filter(|c| c.is_placed() && !c.is_popup_only()) {
+    let mut tools = Some(crate::toolbox::menu_bar(s));
+    for c in commands::all().iter().filter(|c| c.is_placed() && !c.is_popup_only() && c.menu() != "Tools") {
+        // Tools comes before Window, as its groups have it.
+        if c.menu() == "Window" {
+            close(&mut open, &mut out);
+            out.extend(tools.take().into_iter().flatten());
+        }
         match c.sub() {
             Some(sub) => {
                 if open.as_ref().is_none_or(|(s, ..)| *s != sub) {
                     close(&mut open, &mut out);
                     open = Some((sub, c.menu(), c.after(), Vec::new(), false));
                 }
+                // A separator inside the submenu.
+                if !c.is_command() {
+                    if let Some((.., items, _)) = open.as_mut() {
+                        items.push(MenuItem::separator());
+                    }
+                    continue;
+                }
                 // Inside a submenu an item has no menu of its own.
-                let m = equivalent(run(c), c).enabled(on(c));
+                let m = checked_menu(equivalent(run(c), c).enabled(on(c)), c.id(), s);
                 if let Some((.., items, any)) = open.as_mut() {
                     items.push(m);
                     *any |= on(c);
@@ -206,12 +238,21 @@ pub fn popup(s: &App) -> Vec<Row> {
         // AppKit's own item, which the table can't retitle: there the strip's Undo its changes does.
         let title = (c.id() == "undo").then(crate::agents::undo_title_now).flatten().unwrap_or_else(|| c.title_for(s).to_string());
         let item = Item::new(i.to_string(), title).shortcut_of(c.id());
-        if c.id() == "dark-pages" {
-            return item.checked(s.dark_pages());
-        }
-        match c.tool {
+        let item = match c.tool {
             Some((_, icon)) => item.icon(icon),
             None => item,
+        };
+        let preset = s.page_theme_override();
+        match c.id() {
+            "dark-pages" => item.checked(s.dark_pages()),
+            "page-grid" => item.checked(crate::arrange::grid_shown(s)),
+            "page-appearance-default" => item.checked(preset.is_none()),
+            "page-appearance-original" => item.checked(preset == Some(PagePreset::Original)),
+            "page-appearance-sepia" => item.checked(preset == Some(PagePreset::Sepia)),
+            "page-appearance-sage" => item.checked(preset == Some(PagePreset::Sage)),
+            "page-appearance-dark" => item.checked(preset == Some(PagePreset::Dark)),
+            "page-appearance-custom" => item.checked(preset == Some(PagePreset::Custom)),
+            _ => item,
         }
     };
     // An update first, with its action (updater/view.rs); Check for updates then stands down.
@@ -273,6 +314,10 @@ fn recent(s: &App, c: &Command) -> Item {
 fn menus(s: &App, rows: Rows, item_of: &dyn Fn(usize, &Command) -> Item) -> Rows {
     let all = commands::all();
     MENUS.iter().fold(rows, |menu, name| {
+        if *name == "Tools" {
+            let sub = crate::toolbox::menu(s, item_of);
+            return menu.item_if(!sub.is_empty(), Item::new(*name, menu_name(name)).submenu(sub));
+        }
         let mine: Vec<(usize, &Command)> = all.iter().enumerate().filter(|(_, c)| c.menu() == *name && !(c.is_app_menu() && !c.is_command()) && !on_top(c.id())).collect();
         let mut sub = Rows::new();
         let mut k = 0;
@@ -285,7 +330,12 @@ fn menus(s: &App, rows: Rows, item_of: &dyn Fn(usize, &Command) -> Item) -> Rows
                 (true, Some(title)) => {
                     let mut inner = Rows::new();
                     while k < mine.len() && mine[k].1.sub() == Some(title) {
-                        inner = inner.item_if(mine[k].1.is_enabled(s), item_of(mine[k].0, mine[k].1));
+                        let (i, c) = mine[k];
+                        if c.is_command() {
+                            inner = inner.item_if(c.is_enabled(s), item_of(i, c));
+                        } else {
+                            inner = inner.group();
+                        }
                         k += 1;
                     }
                     let inner = inner.done();

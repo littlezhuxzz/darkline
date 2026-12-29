@@ -26,8 +26,21 @@
 //! `desktop-ui-autosave-unasked` (Auto-save on by default), `desktop-ui-save-as-web-capture`
 //! (the browser's Save as first on Ctrl+Shift+S), `desktop-ui-large-icons-unsaved` (Large icons
 //! switched without the setting kept), `desktop-ui-history-drops-field-typing` (the toolbar's
-//! Undo or Redo drops what's typed in a field) and `desktop-ui-toolbar-uncentered` (the tool
-//! group left off-center between the toolbar's ends).
+//! Undo or Redo drops what's typed in a field), `desktop-ui-toolbar-uncentered` (the tool
+//! group left off-center between the toolbar's ends), `desktop-ui-wayland-alt-tab-menu`
+//! (Wayland/X11 focus-in modifier sync arms an Alt tap on Alt+Tab return) and
+//! `desktop-ui-start-right-click-menu` (right-clicking a Start tab opens a page menu),
+//! `desktop-ui-geometry-overflow` (unwrapped text overflowing a dialog), `desktop-ui-geometry-overlap`
+//! (overlapping sibling text inside a dialog), `desktop-ui-sidebar-plus-overlap` (sidebar insert-page
+//! `+` overlapping the scroll bar track), `desktop-ui-top-edge-tab-miss` (4 pt dead strip above
+//! horizontal tabs and `+`), `desktop-ui-fit-page-drift` (fixed 40 pt overlap step in Fit Page) and
+//! `desktop-ui-empty-tab-menu` (right-clicking a Start, loading or error tab opens a page menu).
+//! Appearance and page appearance: Settings ▸ Appearance and More ▸ Page appearance driven through
+//! the real UI (app appearance and OS dark flips, global page appearance, Keep image colours,
+//! custom swatches/hex rules/low contrast, per-tab overrides across tabs and split panes, Change
+//! page colours…), with `desktop-ui-follow-app-raw-os`, `desktop-ui-override-bleed`,
+//! `desktop-ui-change-colours-mutates-default`, `desktop-ui-invalid-hex-applied` and
+//! `desktop-ui-improve-contrast-noop` planted as real runtime-state faults.
 
 use crate::common;
 use reader_core::layers::FlatLayerKind;
@@ -52,6 +65,8 @@ const BUG_WEB_CAPTURE: &str = "desktop-ui-save-as-web-capture";
 const BUG_LARGE_UNSAVED: &str = "desktop-ui-large-icons-unsaved";
 const BUG_HISTORY_TYPING: &str = "desktop-ui-history-drops-field-typing";
 const BUG_TOOLBAR_UNCENTERED: &str = "desktop-ui-toolbar-uncentered";
+const BUG_WAYLAND_ALT_TAB: &str = "desktop-ui-wayland-alt-tab-menu";
+const BUG_START_RIGHT_CLICK: &str = "desktop-ui-start-right-click-menu";
 const HOST: &str = "desktop-ui";
 /// Steps after the first two opens. Small on purpose: 1000 runs stay inside a few minutes.
 const MAX_STEPS: usize = 20;
@@ -305,6 +320,15 @@ pub struct Snap {
     pub auto: Option<autosave::AutoSnap>,
     #[serde(default)]
     pub icons: IconsSnap,
+    /// Universal Rune layout-geometry violations observed after the step.
+    #[serde(default)]
+    pub geometry: Vec<String>,
+    /// Whether `Action::Jump` or `Action::Outline` moved the camera past `Spot::near`.
+    #[serde(default)]
+    pub spot_moved: bool,
+    /// Appearance, page appearance and persisted settings read from the live app.
+    #[serde(default)]
+    pub app: appearance::AppSnap,
 }
 
 /// The toolbar's icons: Large icons on, its setting, the bar's height (none: no toolbar shown),
@@ -425,6 +449,13 @@ pub struct TabSnap {
     /// Pages per row, and whether the reader locked the count (Auto otherwise).
     pub per_row: u8,
     pub per_row_locked: bool,
+    /// Per-tab page appearance override and resolved theme bits for both panes.
+    #[serde(default)]
+    pub page_override: Option<String>,
+    #[serde(default)]
+    pub theme_bits: u64,
+    #[serde(default)]
+    pub second_theme_bits: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -465,6 +496,7 @@ fn panel_name(p: Panel) -> String {
         Panel::Outline => "outline",
         Panel::Changes => "changes",
         Panel::Layers => "layers",
+        Panel::ToolPalette => "tool-palette",
         Panel::Plugins => "plugins",
     }
     .to_string()
@@ -544,6 +576,9 @@ fn tab_snap(s: &App, t: &reader_desktop::tab::Tab) -> TabSnap {
         outline: t.outline.len(),
         per_row: t.view.layout.arrange.per_row,
         per_row_locked: t.view.per_row_locked,
+        page_override: t.page_theme_override.map(|p| p.id().to_string()),
+        theme_bits: t.view.page_theme.to_bits(),
+        second_theme_bits: t.second.as_ref().map(|v| v.page_theme.to_bits()),
     }
 }
 
@@ -579,6 +614,9 @@ fn snap_with(rt: &Runtime<App>, planted_toolbar: bool) -> Snap {
         shortcuts: None,
         auto: None,
         icons: icons_snap(rt, planted_toolbar),
+        geometry: crate::ui_geometry::check_runtime(rt),
+        spot_moved: false,
+        app: appearance::app_snap(rt),
     }
 }
 
@@ -644,6 +682,18 @@ fn shortcut_problems(bug: Option<&str>) -> Vec<String> {
                     }
                 }
             }
+            // Presentation and Document scopes are mutually exclusive: next-page/previous-page
+            // must not clash with present-next/present-prev on arrow keys on any platform (#748).
+            if let (Some(np), Some(pp), Some(pn), Some(pv)) = (commands::by_id("next-page"), commands::by_id("previous-page"), commands::by_id("present-next"), commands::by_id("present-prev")) {
+                let right: Chord = "right".parse().expect("right chord");
+                let left: Chord = "left".parse().expect("left chord");
+                if keymap::clash(np, pn, &right, p) {
+                    out.push(format!("{at}: next-page clashes with present-next on right"));
+                }
+                if keymap::clash(pp, pv, &left, p) {
+                    out.push(format!("{at}: previous-page clashes with present-prev on left"));
+                }
+            }
         }
     }
     out
@@ -699,12 +749,16 @@ pub struct Desktop {
 
 impl Desktop {
     fn start(dir: PathBuf) -> Result<Desktop, Failure> {
+        Self::start_with_bug(dir, None)
+    }
+
+    fn start_with_bug(dir: PathBuf, bug: Option<String>) -> Result<Desktop, Failure> {
         let (tx, rx) = channel();
         let (ready, built) = channel();
         let owner_dir = dir.clone();
         let join = std::thread::Builder::new()
             .name("desktop-ui".into())
-            .spawn(move || owner(owner_dir, rx, ready))
+            .spawn(move || owner(owner_dir, bug, rx, ready))
             .map_err(|e| Failure::assert("desktop-ui/thread", e.to_string()))?;
         built.recv().map_err(|_| Failure::assert("desktop-ui/open", "the app's thread stopped while starting"))??;
         Ok(Desktop { tx, join: Some(join), dir })
@@ -761,7 +815,27 @@ fn placeholder_models(dir: &Path) -> PathBuf {
     models
 }
 
-fn owner(dir: PathBuf, rx: Receiver<Cmd>, ready: Sender<Result<(), Failure>>) {
+const APPEARANCE_KEYS: [&str; 6] = ["appearance", "page-theme", "dark-pages", "page-paper", "page-ink", "preserve-images"];
+
+fn reset_appearance() {
+    for key in APPEARANCE_KEYS {
+        reader_desktop::config::set(key, None::<bool>);
+    }
+    reader_desktop::appearance::reread();
+}
+
+/// Appearance and page appearance are process-wide (appearance::CHOSEN and config's cached
+/// document): clear them on startup and again however owner() ends, so later suites in this
+/// process start from System / Original.
+struct RestoreAppearance;
+
+impl Drop for RestoreAppearance {
+    fn drop(&mut self) {
+        reset_appearance();
+    }
+}
+
+fn owner(dir: PathBuf, bug: Option<String>, rx: Receiver<Cmd>, ready: Sender<Result<(), Failure>>) {
     TRIAL.with(|d| *d.borrow_mut() = dir.clone());
     // Rune's folders (config, data, cache, state, logs) under this trial's own root, and pages on
     // the CPU. Both are read by the app while it starts, on this thread.
@@ -771,21 +845,25 @@ fn owner(dir: PathBuf, rx: Receiver<Cmd>, ready: Sender<Result<(), Failure>>) {
         std::env::set_var("READER_GPU", "0");
         std::env::set_var("READER_OCR_MODELS", placeholder_models(&dir));
     }
+    let _restore = RestoreAppearance;
     reader_desktop::init_headless_process();
-    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let app = reader_desktop::build_headless_app(WINDOW);
-        let mut rt = app.headless_runtime(WINDOW, Env::new(false, 1.0));
-        rt.frame(FRAME);
-        rt
-    }));
     // Settings are the process's, read once: every trial starts from the defaults it checks
-    // (another suite may have switched these in this process).
-    for key in [reader_desktop::edit::autosave::SETTING, "recent-files", "reopen-documents", "toolbar.large-icons"] {
+    // (another suite may have switched these in this process), before building the app and its
+    // first frame.
+    for key in [reader_desktop::edit::autosave::SETTING, reader_desktop::ocr::AUTO_SETTING, "recent-files", "reopen-documents", "tool-palette", "toolbar.large-icons"] {
         reader_desktop::config::set(key, None::<bool>);
     }
     for key in ["synctex.editor", "synctex.editor-program", "synctex.editor-args"] {
         reader_desktop::config::set(key, None::<bool>);
     }
+    reset_appearance();
+    reader_desktop::keymap::reset_all();
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let app = invariants::build_app(bug.as_deref());
+        let mut rt = app.headless_runtime(WINDOW, Env::new(false, 1.0));
+        rt.frame(FRAME);
+        rt
+    }));
     let mut rt = match built {
         Ok(rt) => rt,
         Err(payload) => {
@@ -867,6 +945,8 @@ pub enum Action {
     /// On a Start tab: a fixture opened as Open… and a drop open it, or (`card`) the first recent
     /// file's card pressed.
     StartOpen { fixture: u8, card: bool },
+    /// A right-click on the Start screen: no page menu opens.
+    StartRightClick,
     /// The tab in view put in a group (a new one, if it has none), the group folded, then its
     /// chip's `+` pressed: a Start tab in it, the group unfolded.
     GroupNewTab,
@@ -880,6 +960,42 @@ pub enum Action {
     LargeIcons,
     /// The toolbar's Undo (or Redo) button.
     HistoryButton { redo: bool },
+    /// Click a horizontal tab at the very top edge `y = 0.5` (#894).
+    TopEdgeTab { index: u8 },
+    /// Click the horizontal tab strip's `+` button at the very top edge `y = 0.5` (#894).
+    TopEdgeNewTab,
+    /// Hover, drag, and right-click on a Start (0), loading (1), or error (2) tab (#813).
+    EmptyTabPointer { kind: u8 },
+    /// Open Properties (tabs 0..5, or 5 = Pages/HiddenText) across narrow/1.5x/hostile strings
+    /// and verify layout geometry and `props-hidden` visibility (#822, #870).
+    PropertiesProbe { tab: u8, narrow: bool, scaled: bool, hostile: u8 },
+    /// Open a sticky-note popover (with selection) and Notes sidebar with hostile/tall text (#912).
+    NotePopoverProbe { hostile: u8, narrow: bool, scaled: bool },
+    /// Hover the thumbnail sidebar's insert-page `+` and verify clearance from scroll bar (#818).
+    SidebarGapProbe { narrow: bool, always_bar: bool },
+    /// Repeated `Space` / `Shift+Space` in `Fit::Page` (Single Page / TwoUp, uniform / mixed) (#914).
+    FitPageStep { two_up: bool, cover: bool, mixed: bool, scale_frac: bool },
+    /// Settings ▸ Appearance: pick System (0), Light (1) or Dark (2) app appearance.
+    AppAppearance { choice: u8 },
+    /// A simulated OS dark-mode change (`system_dark`).
+    SystemDark { dark: bool },
+    /// Settings ▸ Appearance: pick the global Page appearance tile 0..5.
+    PageAppearance { choice: u8 },
+    /// Settings ▸ Appearance: toggle Keep image colours on dark pages.
+    KeepImages,
+    /// Settings ▸ Appearance's Custom editor: click starter swatch 0..5.
+    Swatch { index: u8 },
+    /// Settings ▸ Appearance's Custom editor: type into hex field 0 (paper) or 1 (text);
+    /// kind 0 six-digit live, 1 #RGB Return, 2 #RGB blur, 3..6 invalid then fixed.
+    Hex { field: u8, kind: u8 },
+    /// Set a low-contrast pair (variant 0/1), check the warning, press Improve contrast.
+    ImproveContrast { variant: u8 },
+    /// More ▸ Page appearance for the active tab: Use default (`None`) or preset 0..4.
+    PageOverride { preset: Option<u8> },
+    /// More ▸ Page appearance with the active tab split against itself (`tab.second`).
+    SplitOverride { preset: Option<u8> },
+    /// More ▸ Page appearance ▸ Change page colours…
+    ChangeColours,
 }
 
 fn settle(rt: &mut Rt) {
@@ -1045,8 +1161,13 @@ fn apply(rt: &mut Rt, action: &Action, bug: Option<&str>, dir: &Path) -> Result<
         }
         Action::Jump { page } => {
             let page = *page as usize;
+            let before = rt.state.tab().and_then(|t| t.spot());
             nav::jump(&mut rt.state, |s| s.go_to_page(page, None));
+            let after = rt.state.tab().and_then(|t| t.spot());
             settle(rt);
+            let mut out = snap_with(rt, bug == Some(BUG_TOOLBAR_UNCENTERED));
+            out.spot_moved = matches!((before, after), (Some(b), Some(a)) if !b.near(&a));
+            return Ok(out);
         }
         Action::ClickLink { kind } => {
             rt.state.fit(Fit::Width);
@@ -1088,8 +1209,13 @@ fn apply(rt: &mut Rt, action: &Action, bug: Option<&str>, dir: &Path) -> Result<
             settle(rt);
         }
         Action::Outline { row } => {
+            let before = rt.state.tab().and_then(|t| t.spot());
             reader_desktop::outline::activate(&mut rt.state, *row as usize);
+            let after = rt.state.tab().and_then(|t| t.spot());
             settle(rt);
+            let mut out = snap_with(rt, bug == Some(BUG_TOOLBAR_UNCENTERED));
+            out.spot_moved = matches!((before, after), (Some(b), Some(a)) if !b.near(&a));
+            return Ok(out);
         }
         Action::Notes => {
             edit::notes::toggle(&mut rt.state);
@@ -1270,15 +1396,50 @@ fn apply(rt: &mut Rt, action: &Action, bug: Option<&str>, dir: &Path) -> Result<
             rt.window_focus(false);
             settle(rt);
             away |= rt.state.own_menu.is_some();
-            // Back with Alt still down from the switcher, then its release.
+            // Wayland/X11 away (split batch): Alt down, compositor clears modifiers a frame before
+            // Focused(false) with no physical Alt release (#734).
+            rt.window_focus(true);
+            settle(rt);
+            rt.physical_with_fallback(PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, mods: none, pressed: true, repeat: false, text: None, consumed_mods: Default::default() }, None);
+            rt.physical_with_fallback(PhysicalInput::Modifiers(alt), None);
+            rt.frame(FRAME);
+            rt.physical_with_fallback(PhysicalInput::Modifiers(none), None);
+            rt.frame(FRAME);
+            rt.window_focus(false);
+            settle(rt);
+            away |= rt.state.own_menu.is_some();
+            // Back with Alt still down from the switcher (Windows order: Modifiers before Focus).
             rt.physical_with_fallback(PhysicalInput::Modifiers(alt), None);
             rt.window_focus(true);
             rt.frame(FRAME);
             rt.physical_with_fallback(PhysicalInput::Modifiers(none), None);
             rt.physical_with_fallback(alt_key(false), None);
             settle(rt);
-            let back = rt.state.own_menu.is_some();
-            // A tap of Alt alone, in Windows' order: the ≡ menu, which Escape closes.
+            let mut back = rt.state.own_menu.is_some();
+            // Back with Alt still down from the switcher (Wayland/X11 order: Focused(true) before
+            // Modifiers(alt), both same-batch and delayed-frame, with no physical Alt press, #734).
+            for delayed in [false, true] {
+                rt.window_focus(false);
+                settle(rt);
+                rt.window_focus(true);
+                if delayed {
+                    rt.frame(FRAME);
+                }
+                rt.physical_with_fallback(PhysicalInput::Modifiers(alt), None);
+                rt.frame(FRAME);
+                rt.physical_with_fallback(PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, mods: alt, pressed: false, repeat: false, text: None, consumed_mods: Default::default() }, None);
+                rt.physical_with_fallback(PhysicalInput::Modifiers(none), None);
+                if bug == Some(BUG_WAYLAND_ALT_TAB) {
+                    rt.update(|s, tx| reader_desktop::chrome::open_menu(s, tx, true));
+                }
+                settle(rt);
+                back |= rt.state.own_menu.is_some();
+                if back {
+                    break;
+                }
+            }
+            // A tap of Alt alone in Windows' order (closed by Escape) and Wayland/X11's order
+            // (closed by a second Alt tap).
             let mut tap = false;
             if !before && !away && !back {
                 for pressed in [true, false] {
@@ -1291,6 +1452,21 @@ fn apply(rt: &mut Rt, action: &Action, bug: Option<&str>, dir: &Path) -> Result<
                 if tap {
                     rt.key(KeyEvent { key: Key::Escape, mods: none });
                     settle(rt);
+                    if rt.state.own_menu.is_some() {
+                        tap = false;
+                    }
+                }
+                for expect_open in [true, false] {
+                    rt.physical_with_fallback(PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, mods: none, pressed: true, repeat: false, text: None, consumed_mods: Default::default() }, None);
+                    rt.physical_with_fallback(PhysicalInput::Modifiers(alt), None);
+                    rt.frame(FRAME);
+                    rt.physical_with_fallback(PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, mods: alt, pressed: false, repeat: false, text: None, consumed_mods: Default::default() }, None);
+                    rt.physical_with_fallback(PhysicalInput::Modifiers(none), None);
+                    rt.frame(FRAME);
+                    settle(rt);
+                    if expect_open {
+                        tap &= rt.state.own_menu.is_some();
+                    }
                 }
             }
             // The keys back where they were, as the menu's button took them.
@@ -1312,6 +1488,27 @@ fn apply(rt: &mut Rt, action: &Action, bug: Option<&str>, dir: &Path) -> Result<
             settle(rt);
         }
         Action::NewTab { key: false } => press(rt, "new-tab")?,
+        Action::StartRightClick => {
+            let (r, _) = rt.presented("viewport").ok_or("no viewport")?;
+            // Click the Start screen's empty margin, not a recent card (which opens its own
+            // "Remove from recents" menu).
+            let (x, y) = (r[0] + 12.0, r[1] + 12.0);
+            rt.button_down(x, y, reader_desktop::rune::PointerButton::Secondary);
+            rt.frame(FRAME);
+            rt.button_up(x, y, reader_desktop::rune::PointerButton::Secondary);
+            settle(rt);
+            if bug == Some(BUG_START_RIGHT_CLICK) {
+                // The planted fault: a page menu opens over the Start screen.
+                reader_desktop::own_menu::open(
+                    &mut rt.state,
+                    "Page",
+                    vec![reader_desktop::own_menu::Row::Item(reader_desktop::own_menu::Item::new("start-right-click", "test"))],
+                    reader_desktop::own_menu::At::Point(x, y),
+                    |_, _, _| {},
+                );
+                settle(rt);
+            }
+        }
         Action::StartOpen { fixture, card } => {
             if bug == Some(BUG_START_KEPT) {
                 // The planted fault: the file opens with another tab in view, the Start tab left.
@@ -1389,6 +1586,61 @@ fn apply(rt: &mut Rt, action: &Action, bug: Option<&str>, dir: &Path) -> Result<
             }
             settle(rt);
         }
+        Action::TopEdgeTab { index } => {
+            // Settle tab-strip slide animations (e.g. right after GroupNewTab unfolds) before
+            // reading the presented rect and clicking at the top edge.
+            rt.settle_all();
+            rt.frame(FRAME);
+            let id = rt.state.tabs.get(*index as usize).ok_or("no such tab")?.id;
+            let key = format!("t-{id}");
+            let (r, _) = rt.presented(&key).ok_or_else(|| format!("missing tab {key}"))?;
+            let cx = r[0] + r[2] * 0.5;
+            rt.pointer_move(cx, 0.5);
+            rt.pointer_down(cx, 0.5);
+            rt.pointer_up(cx, 0.5);
+            settle(rt);
+            if r[1] > 0.5 {
+                return Err(format!("horizontal tab {key} hit box starts at y={:.2} (expected <= 0.5)", r[1]));
+            }
+        }
+        Action::TopEdgeNewTab => {
+            rt.settle_all();
+            rt.frame(FRAME);
+            let (r, _) = rt.presented("new-tab").ok_or("missing new-tab button")?;
+            let cx = r[0] + r[2] * 0.5;
+            rt.pointer_move(cx, 0.5);
+            rt.pointer_down(cx, 0.5);
+            rt.pointer_up(cx, 0.5);
+            settle(rt);
+            if r[1] > 0.5 {
+                return Err(format!("horizontal new-tab hit box starts at y={:.2} (expected <= 0.5)", r[1]));
+            }
+        }
+        Action::EmptyTabPointer { kind } => {
+            invariants::empty_tab_pointer(rt, dir, *kind, bug == Some(invariants::BUG_EMPTY_TAB_MENU))?;
+        }
+        Action::PropertiesProbe { tab, narrow, scaled, hostile } => {
+            invariants::properties_probe(rt, dir, *tab, *narrow, *scaled, *hostile)?;
+        }
+        Action::NotePopoverProbe { hostile, narrow, scaled } => {
+            invariants::note_popover_probe(rt, dir, *hostile, *narrow, *scaled)?;
+        }
+        Action::SidebarGapProbe { narrow, always_bar } => {
+            invariants::sidebar_gap_probe(rt, dir, *narrow, *always_bar)?;
+        }
+        Action::FitPageStep { two_up, cover, mixed, scale_frac } => {
+            invariants::fit_page_step(rt, dir, *two_up, *cover, *mixed, *scale_frac, bug == Some(invariants::BUG_FIT_PAGE_DRIFT))?;
+        }
+        Action::AppAppearance { choice } => appearance::act_app_appearance(rt, *choice, bug)?,
+        Action::SystemDark { dark } => appearance::act_system_dark(rt, *dark, bug)?,
+        Action::PageAppearance { choice } => appearance::act_page_appearance(rt, *choice, bug)?,
+        Action::KeepImages => appearance::act_keep_images(rt, bug)?,
+        Action::Swatch { index } => appearance::act_swatch(rt, *index, bug)?,
+        Action::Hex { field, kind } => appearance::act_hex(rt, *field, *kind, bug)?,
+        Action::ImproveContrast { variant } => appearance::act_improve_contrast(rt, *variant, bug)?,
+        Action::PageOverride { preset } => appearance::act_page_override(rt, *preset, bug)?,
+        Action::SplitOverride { preset } => appearance::act_split_override(rt, *preset, bug)?,
+        Action::ChangeColours => appearance::act_change_colours(rt, bug)?,
     }
     let mut out = snap_with(rt, bug == Some(BUG_TOOLBAR_UNCENTERED));
     if matches!(action, Action::Ui) {
@@ -1445,6 +1697,20 @@ pub struct Model {
     /// Large icons on (the toolbar's right-click menu).
     #[serde(default)]
     pub large_icons: bool,
+    /// App appearance and simulated OS dark mode.
+    #[serde(default)]
+    pub app_appearance: appearance::AppM,
+    #[serde(default)]
+    pub system_dark: bool,
+    /// Global page appearance, custom colours and raster image handling.
+    #[serde(default)]
+    pub page_appearance: appearance::PageAppM,
+    #[serde(default)]
+    pub custom_paper: [u8; 3],
+    #[serde(default)]
+    pub custom_ink: [u8; 3],
+    #[serde(default)]
+    pub keep_images: bool,
     /// forms_js.pdf's bytes as the trial wrote them, hashed (first seen).
     pub forms_disk: Option<u64>,
 }
@@ -1456,6 +1722,9 @@ pub struct TabM {
     /// A Start tab: no file (`path` empty).
     pub start: bool,
     pub group: Option<u64>,
+    /// The per-tab Page appearance override (none: Use default).
+    #[serde(default)]
+    pub page_override: Option<appearance::PresetM>,
     pub pages: usize,
     pub back: Vec<usize>,
     pub forward: Vec<usize>,
@@ -1641,7 +1910,7 @@ fn predict(m: &mut Model, a: &Action) -> Result<(), Failure> {
                 }
             }
         }
-        Action::NewTab { .. } => new_start_tab(m, None),
+        Action::NewTab { .. } | Action::TopEdgeNewTab => new_start_tab(m, None),
         Action::GroupNewTab => {
             let a = m.active;
             let gid = match m.tabs.get(a).ok_or_else(|| Failure::assert("group", "no tab"))?.group {
@@ -1659,7 +1928,7 @@ fn predict(m: &mut Model, a: &Action) -> Result<(), Failure> {
         Action::LargeIcons => m.large_icons = !m.large_icons,
         // Auto-save is off by default: idle time writes nothing.
         Action::Idle | Action::Shortcuts => {}
-        Action::Activate { index } | Action::ClickTab { index } => m.active = *index as usize,
+        Action::Activate { index } | Action::ClickTab { index } | Action::TopEdgeTab { index } => m.active = *index as usize,
         Action::Close { index } => {
             let i = *index as usize;
             if i >= m.tabs.len() {
@@ -1930,7 +2199,27 @@ fn predict(m: &mut Model, a: &Action) -> Result<(), Failure> {
             None => m.lock_expect = Some(false),
         },
         Action::Fit { page } => m.fit_expect = Some(if *page { "page" } else { "width" }.into()),
-        Action::Wheel { .. } | Action::Scroll { .. } | Action::Ui | Action::BurgerMenu | Action::AltTab => {}
+        Action::AppAppearance { .. }
+        | Action::SystemDark { .. }
+        | Action::PageAppearance { .. }
+        | Action::KeepImages
+        | Action::Swatch { .. }
+        | Action::Hex { .. }
+        | Action::ImproveContrast { .. }
+        | Action::PageOverride { .. }
+        | Action::SplitOverride { .. }
+        | Action::ChangeColours => appearance::predict(m, a).map_err(|e| Failure::assert("appearance", e))?,
+        Action::Wheel { .. }
+        | Action::Scroll { .. }
+        | Action::Ui
+        | Action::BurgerMenu
+        | Action::AltTab
+        | Action::StartRightClick
+        | Action::EmptyTabPointer { .. }
+        | Action::PropertiesProbe { .. }
+        | Action::NotePopoverProbe { .. }
+        | Action::SidebarGapProbe { .. }
+        | Action::FitPageStep { .. } => {}
     }
     // A group none of the tabs is in goes (`App::prune_tab_groups`).
     let used: Vec<u64> = m.tabs.iter().filter_map(|t| t.group).collect();
@@ -2045,6 +2334,10 @@ fn fail(name: &str, msg: impl std::fmt::Display) -> Failure {
 }
 
 fn verify_state(m: &Model, s: &Snap) -> Result<(), Failure> {
+    if !s.geometry.is_empty() {
+        return Err(fail("ui/geometry", format!("{} layout violation(s): {}", s.geometry.len(), s.geometry.join(" | "))));
+    }
+    appearance::verify(m, s)?;
     let i = &s.icons;
     if i.large != m.large_icons || i.setting != m.large_icons.then_some(true) {
         return Err(fail("icons/setting", format!("Large icons {} with the setting {:?}, the model has {}", i.large, i.setting, m.large_icons)));
@@ -2236,6 +2529,14 @@ fn verify(m: &mut Model, a: &Action, s: &Snap) -> Result<(), Failure> {
             return Err(fail("ui/layers", format!("the first layer row is missing: find [{}]", unfold(&ui.find))));
         }
     }
+    if let Action::StartRightClick = a {
+        if s.popup {
+            return Err(fail("start-right-click/menu", "right-clicking a Start tab opened a menu"));
+        }
+        if !s.tabs.get(s.active).is_some_and(|t| t.start) {
+            return Err(fail("start-right-click/tab", "the Start tab was not left in view"));
+        }
+    }
     // Alt+Tab away or back never opens the ≡ menu; a tap of Alt alone does, off macOS (#561).
     if let (Action::AltTab, Some([false, away, back, tap])) = (a, s.alt_tab) {
         if away || back {
@@ -2245,7 +2546,7 @@ fn verify(m: &mut Model, a: &Action, s: &Snap) -> Result<(), Failure> {
             return Err(fail("alt-tap/menu", format!("a tap of Alt alone: menu {tap}")));
         }
         if s.popup {
-            return Err(fail("alt-tap/close", "Escape left the ≡ menu open"));
+            return Err(fail("alt-tap/close", "Escape or second Alt tap left the ≡ menu open"));
         }
     }
     if let (Action::Shortcuts, Some(p)) = (a, &s.shortcuts)
@@ -2335,7 +2636,18 @@ impl Test for DesktopUi {
 
     fn state(&self) -> Model {
         // The app opens on the Pages panel, sidebar closed, its first tab numbered 1.
-        Model { panel: "pages".into(), preferred: "pages".into(), next_id: 1, ..Model::default() }
+        Model {
+            panel: "pages".into(),
+            preferred: "pages".into(),
+            next_id: 1,
+            app_appearance: appearance::AppM::System,
+            system_dark: false,
+            page_appearance: appearance::PageAppM::Original,
+            custom_paper: reader_core::PageTheme::DEFAULT_CUSTOM_PAPER,
+            custom_ink: reader_core::PageTheme::DEFAULT_CUSTOM_INK,
+            keep_images: true,
+            ..Model::default()
+        }
     }
 
     fn choices(&self, w: &World<'_, Model>) -> Vec<Choice<Action>> {
@@ -2372,12 +2684,23 @@ impl Test for DesktopUi {
             if let Some(&f) = m.recent.first() {
                 c.push(Choice::exact(StartOpen { fixture: f, card: true }).weight(6));
             }
+            c.push(Choice::exact(StartRightClick).weight(5));
+            c.push(Choice::exact(EmptyTabPointer { kind: 0 }).weight(2));
+            c.push(Choice::exact(EmptyTabPointer { kind: 1 }).weight(2));
+            c.push(Choice::exact(EmptyTabPointer { kind: 2 }).weight(2));
+            c.push(Choice::exact(EmptyTabPointer { kind: 3 }).weight(2));
             c.push(Choice::exact(NewTab { key: true }).weight(1));
             c.push(Choice::exact(NewTab { key: false }).weight(1));
+            if !m.vertical && !m.last.popup {
+                c.push(Choice::exact(TopEdgeNewTab).weight(2));
+            }
             if m.tabs.len() > 1 {
                 let other = (m.active + 1) % m.tabs.len();
                 c.push(Choice::exact(Activate { index: other as u8 }).weight(3));
                 c.push(Choice::exact(ClickTab { index: other as u8 }).weight(2));
+                if !m.vertical && !m.last.popup {
+                    c.push(Choice::exact(TopEdgeTab { index: other as u8 }).weight(3));
+                }
             }
             c.push(Choice::exact(Close { index: m.active as u8 }).weight(3));
             c.push(Choice::exact(Vertical).weight(1));
@@ -2394,21 +2717,22 @@ impl Test for DesktopUi {
         if let Some(f) = m.form_focus {
             let field = m.last.tabs.get(m.active).and_then(|t| t.fields.get(f[1] as usize));
             let text = field.is_some_and(|f| f.kind == "text");
+            let changed = m.typing != m.values.get("qty").cloned().unwrap_or_default();
             if text {
                 for t in ["7", "42", "150", "0"] {
-                    c.push(Choice::exact(Type { text: t.into() }).weight(3));
+                    c.push(Choice::exact(Type { text: t.into() }).weight(if changed { 4 } else { 6 }));
                 }
-                c.push(Choice::exact(Commit).weight(8));
+                c.push(Choice::exact(Commit).weight(if changed { 10 } else { 6 }));
             } else {
-                c.push(Choice::exact(Check).weight(6));
+                c.push(Choice::exact(Check).weight(5));
             }
             c.push(Choice::exact(Escape).weight(5));
             // The toolbar's Undo and Redo, pressed with the keys still in the field.
             if text && !m.undo.is_empty() {
-                c.push(Choice::exact(HistoryButton { redo: false }).weight(4));
+                c.push(Choice::exact(HistoryButton { redo: false }).weight(if changed { 12 } else { 4 }));
             }
             if text && !m.redo.is_empty() {
-                c.push(Choice::exact(HistoryButton { redo: true }).weight(4));
+                c.push(Choice::exact(HistoryButton { redo: true }).weight(if changed { 12 } else { 4 }));
             }
             // Closing a tab while a field has the keys: its value is unchanged, so it closes clean.
             if m.typing == m.values.get("qty").cloned().unwrap_or_default() {
@@ -2428,12 +2752,11 @@ impl Test for DesktopUi {
             let other = (m.active + 1) % m.tabs.len();
             c.push(Choice::exact(Activate { index: other as u8 }).weight(5));
             c.push(Choice::exact(ClickTab { index: other as u8 }).weight(3));
-            // With unsaved form changes in a tab behind, come back to it.
-            if m.forms_dirty()
-                && let Some(i) = m.tabs.iter().position(|t| fixture_of(&t.path) == Some(FORMS))
+            // With form changes in a tab behind (dirty or not), come back to it.
+            if let Some(i) = m.tabs.iter().position(|t| fixture_of(&t.path) == Some(FORMS))
                 && i != m.active
             {
-                c.push(Choice::exact(Activate { index: i as u8 }).weight(8));
+                c.push(Choice::exact(Activate { index: i as u8 }).weight(if m.forms_dirty() { 8 } else { 4 }));
             }
         }
         let closing_now = active == Some(FORMS) && m.forms_dirty();
@@ -2449,6 +2772,9 @@ impl Test for DesktopUi {
         c.push(Choice::exact(Ui).weight(5));
         c.push(Choice::exact(BurgerMenu).weight(4));
         c.push(Choice::exact(AltTab).weight(3));
+        if !m.last.popup {
+            c.extend(appearance::choices(m, w.seed, m.steps));
+        }
         // Start tabs, the tab rail, idle time and the chords.
         c.push(Choice::exact(NewTab { key: true }).weight(3));
         c.push(Choice::exact(NewTab { key: false }).weight(3));
@@ -2456,6 +2782,35 @@ impl Test for DesktopUi {
         c.push(Choice::exact(Vertical).weight(2));
         c.push(Choice::exact(Idle).weight(if m.forms_dirty() { 4 } else { 1 }));
         c.push(Choice::exact(Shortcuts).weight(1));
+        // Hardened UI invariants: top-edge tab clicks, empty-tab pointer, Properties & note
+        // popover geometry (including 580x480, 1.5x text scale, hostile strings), sidebar `+`
+        // scrollbar clearance, and Fit::Page zero-drift Space/Shift+Space.
+        if !m.vertical && !m.last.popup {
+            c.push(Choice::exact(TopEdgeNewTab).weight(3));
+            if m.tabs.len() > 1 {
+                let other = (m.active + 1) % m.tabs.len();
+                c.push(Choice::exact(TopEdgeTab { index: other as u8 }).weight(4));
+            }
+        }
+        for kind in 0..4u8 {
+            c.push(Choice::exact(EmptyTabPointer { kind }).weight(2));
+        }
+        let mix = w.seed.wrapping_add((m.steps as u64).wrapping_mul(31));
+        let ptab = (mix % 6) as u8;
+        c.push(Choice::exact(PropertiesProbe { tab: ptab, narrow: false, scaled: false, hostile: 0 }).weight(2));
+        c.push(Choice::exact(PropertiesProbe { tab: ptab, narrow: true, scaled: false, hostile: ((mix % 4) + 1) as u8 }).weight(2));
+        c.push(Choice::exact(PropertiesProbe { tab: ptab, narrow: false, scaled: true, hostile: (((mix / 3) % 4) + 1) as u8 }).weight(2));
+        c.push(Choice::exact(PropertiesProbe { tab: ptab, narrow: true, scaled: true, hostile: (((mix / 5) % 4) + 1) as u8 }).weight(2));
+        c.push(Choice::exact(PropertiesProbe { tab: 5, narrow: false, scaled: false, hostile: 1 }).weight(2));
+        let h = (mix % 5) as u8;
+        c.push(Choice::exact(NotePopoverProbe { hostile: h, narrow: false, scaled: false }).weight(2));
+        c.push(Choice::exact(NotePopoverProbe { hostile: h, narrow: true, scaled: false }).weight(2));
+        c.push(Choice::exact(NotePopoverProbe { hostile: h, narrow: false, scaled: true }).weight(2));
+        c.push(Choice::exact(NotePopoverProbe { hostile: h, narrow: true, scaled: true }).weight(2));
+        c.push(Choice::exact(SidebarGapProbe { narrow: (mix & 1) == 0, always_bar: (mix & 2) == 0 }).weight(4));
+        c.push(Choice::exact(FitPageStep { two_up: false, cover: false, mixed: false, scale_frac: (mix & 1) != 0 }).weight(3));
+        c.push(Choice::exact(FitPageStep { two_up: true, cover: (mix & 2) != 0, mixed: false, scale_frac: (mix & 4) != 0 }).weight(3));
+        c.push(Choice::exact(FitPageStep { two_up: (mix & 1) != 0, cover: false, mixed: true, scale_frac: (mix & 4) != 0 }).weight(2));
         if active == Some(LAYERS) {
             c.push(Choice::exact(Panel { panel: 2 }).weight(5));
             if m.last.tabs.get(m.active).is_some_and(|t| t.per_row == 1) {
@@ -2520,23 +2875,23 @@ impl Test for DesktopUi {
         // The form.
         if active == Some(FORMS) {
             if m.last.tabs.get(m.active).is_some_and(|t| !t.fields.is_empty() && t.per_row < 4) {
-                c.push(Choice::exact(Field { name: "qty".into() }).weight(6));
-                c.push(Choice::exact(Check).weight(4));
+                c.push(Choice::exact(Field { name: "qty".into() }).weight(12));
+                c.push(Choice::exact(Check).weight(6));
                 if m.script_count < 3 {
-                    c.push(Choice::exact(Trigger).weight(4));
-                    c.push(Choice::exact(Ask).weight(3));
+                    c.push(Choice::exact(Trigger).weight(5));
+                    c.push(Choice::exact(Ask).weight(4));
                 }
             }
             if !m.undo.is_empty() {
                 c.push(Choice::exact(Undo).weight(10));
                 if m.script.is_none() && m.closing.is_none() {
-                    c.push(Choice::exact(HistoryButton { redo: false }).weight(6));
+                    c.push(Choice::exact(HistoryButton { redo: false }).weight(8));
                 }
             }
             if !m.redo.is_empty() {
                 c.push(Choice::exact(Redo).weight(10));
                 if m.script.is_none() && m.closing.is_none() {
-                    c.push(Choice::exact(HistoryButton { redo: true }).weight(6));
+                    c.push(Choice::exact(HistoryButton { redo: true }).weight(8));
                 }
             }
         }
@@ -2553,6 +2908,22 @@ impl Test for DesktopUi {
     fn reply(&self, w: &mut World<'_, Model>, sent: &Sent, reply: Value) -> Result<(), Failure> {
         let a: Action = sent.decode()?;
         let s: Snap = serde_json::from_value(reply).map_err(|e| fail("reply", e))?;
+        // `nav::jump` records a same-page jump when the camera moved past `Spot::near` (for
+        // example jumping back to a page's top after zooming in or scrolling).
+        let same_page_target = match &a {
+            Action::Jump { page } => Some(*page as usize),
+            Action::Outline { row } => OUTLINE_PAGES.get(*row as usize).copied(),
+            _ => None,
+        };
+        let prev_page = w.state.current_page();
+        if let Some(p) = same_page_target
+            && s.spot_moved
+            && p == prev_page
+            && let Some(t) = w.state.tabs.get_mut(w.state.active)
+        {
+            t.back.push(prev_page);
+            t.forward.clear();
+        }
         // A click's pin holds on the page it landed on.
         if let (Action::Outline { .. }, Some((_, _, at))) = (&a, w.state.pin.as_mut()) {
             *at = s.tabs.get(s.active).map(|t| t.current);
@@ -2598,7 +2969,7 @@ impl Host for DesktopHost {
     fn open(&self, ctx: &HostCtx) -> Result<Desktop, Failure> {
         let dir = common::trial_dir(ctx, "desktop-ui")?;
         write_fixtures(&dir)?;
-        Desktop::start(dir)
+        Desktop::start_with_bug(dir, ctx.bug.clone())
     }
 
     fn act(&self, app: &mut Desktop, action: Action, ctx: &HostCtx) -> Result<Snap, Failure> {
@@ -3333,21 +3704,33 @@ impl Test for SplitClip {
     }
 }
 
+mod appearance;
 mod autosave;
+mod direct_editing;
 mod image_paste;
+mod invariants;
 mod launch_prefs;
+mod linux_touchpad_scroll;
 mod markup_ux;
+mod markups_list;
 mod ocr_page;
+mod ocr_parity;
 mod outline_picks;
 mod page_frames;
+mod pages_ui;
 mod print_orientation;
 mod page_output;
 mod present_frame;
 mod scripted_tabs;
+mod shortcut_scopes;
 mod signatures;
 pub mod synctex;
+mod text_scale;
+mod tile_cache;
+mod tool_palette;
+mod tools_surface;
 mod wheel_glide;
 
 pub fn tests() -> Vec<Box<dyn ErasedTest>> {
-    vec![Box::new(DesktopUi), Box::new(ocr_page::OcrPage), Box::new(print_orientation::Printing), Box::new(page_output::Output), Box::new(page_frames::PageFrames), Box::new(present_frame::PresentFrame), Box::new(signatures::Signatures), Box::new(TabSwitch), Box::new(ReadingFonts), Box::new(TilePreservation), Box::new(SplitClip), Box::new(image_paste::ImagePaste), Box::new(launch_prefs::LaunchPrefs), Box::new(outline_picks::OutlinePicks), Box::new(wheel_glide::WheelGlide), Box::new(autosave::AutoSave), Box::new(markup_ux::MarkupUx), Box::new(scripted_tabs::ScriptedTabs), Box::new(synctex::SyncTex)]
+    vec![Box::new(DesktopUi), Box::new(direct_editing::DirectEditing), Box::new(ocr_page::OcrPage), Box::new(ocr_parity::OcrParity), Box::new(print_orientation::Printing), Box::new(page_output::Output), Box::new(page_frames::PageFrames), Box::new(present_frame::PresentFrame), Box::new(present_frame::PresentCycle), Box::new(signatures::Signatures), Box::new(TabSwitch), Box::new(ReadingFonts), Box::new(TilePreservation), Box::new(SplitClip), Box::new(tile_cache::TileCacheConvergence), Box::new(image_paste::ImagePaste), Box::new(launch_prefs::LaunchPrefs), Box::new(outline_picks::OutlinePicks), Box::new(pages_ui::PagesUi), Box::new(wheel_glide::WheelGlide), Box::new(linux_touchpad_scroll::LinuxTouchpadScroll), Box::new(autosave::AutoSave), Box::new(markup_ux::MarkupUx), Box::new(markups_list::MarkupsList), Box::new(scripted_tabs::ScriptedTabs), Box::new(shortcut_scopes::ShortcutScopes), Box::new(synctex::SyncTex), Box::new(text_scale::TextScale), Box::new(tool_palette::ToolPaletteUi), Box::new(tools_surface::ToolsSurface)]
 }

@@ -299,6 +299,12 @@ pub(crate) fn handle_gs_single<'a>(
     context: &mut Context<'a>,
     parent_resources: &Resources<'a>,
 ) -> Option<()> {
+    // Patched: a text-only device never paints, so of a `gs` dictionary only the font it
+    // sets can reach its output; resolving transfer functions, soft masks and blend modes
+    // for it is the work being skipped.
+    if context.text_only() && key.as_str() != "Font" {
+        return Some(());
+    }
     // TODO Can we use constants here somehow?
     match key.as_str() {
         "LW" => context.stroke_props_mut().line_width = dict.get::<f32>(key)?,
@@ -397,7 +403,9 @@ pub(crate) fn handle_gs_single<'a>(
 
 fn convert_blend_mode(name: &str) -> Option<BlendMode> {
     let bm = match name {
-        "Normal" => BlendMode::Normal,
+        // ISO 32000-1 §11.3.5 / Table 145: Compatible is a recognized alias for Normal,
+        // so it must terminate /BM fallback-array scanning rather than being skipped.
+        "Normal" | "Compatible" => BlendMode::Normal,
         "Multiply" => BlendMode::Multiply,
         "Screen" => BlendMode::Screen,
         "Overlay" => BlendMode::Overlay,

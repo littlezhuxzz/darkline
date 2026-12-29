@@ -46,3 +46,50 @@ fn abutting_fine_dashes_leave_no_seam() {
     // Half over half: a quarter left.
     assert!(page.data[((11 * page.width + 20) * 4) as usize].abs_diff(64) <= 1);
 }
+
+#[test]
+fn very_long_dashed_subpaths_reset_phase_and_cycle_odd_arrays() {
+    let content = "\
+        0 G 2 w 0 J
+        [2 1 1] 6 d -500008 6 m -8 6 l 0 6 m 40 6 l S
+        [4 4] 2 d -800009 13 m -8 13 l 0 13 m 40 13 l S";
+    let doc = Document::from_bytes(pdf(content), None).unwrap();
+    let page = doc.render(&RenderRequest::page(0, 1.0), &CancelToken::new()).unwrap();
+    let gray = |x: u32, y: u32| page.data[(((page.height - 1 - y) * page.width + x) * 4) as usize];
+    for (x, want) in [(0, 0), (1, 255), (2, 0), (3, 0), (4, 255), (5, 0), (6, 255), (7, 255)] {
+        assert_eq!(gray(x, 6), want, "odd dash cycle at x {x}");
+    }
+    for (x, want) in [(0, 0), (1, 0), (2, 255), (3, 255), (4, 255), (5, 255), (6, 0), (7, 0)] {
+        assert_eq!(gray(x, 13), want, "dash reset at x {x}");
+    }
+}
+
+#[test]
+fn fine_dashed_strokes_keep_unquantized_device_rgb_before_blending() {
+    // 0.0019 * 255 = 0.4845 rounds to 0 as u8; blended at 50% duty over white (255),
+    // exact is (0.5 * 0.4845 + 0.5 * 255) = 127.742 -> 128, and with 100.49/255 = 0.394078
+    // at 50% duty over 255: exact is 177.745 -> 178, while u8-rounded 100 gives 177.5.
+    // With 100.49/255 at 0.8 duty over white: exact = 0.8*100.49 + 0.2*255 = 131.392 -> 131;
+    // with 100.51/255 at 0.8 duty: exact = 131.408 -> 131, whereas u8-rounded 101 gives
+    // 0.8*101 + 51 = 131.8 -> 132.
+    let content = "0.394157 0.394157 0.394157 RG [0.0008 0.0002] 0 d 20 w 0 10 m 40 10 l S";
+    let doc = Document::from_bytes(pdf(content), None).unwrap();
+    let page = doc.render(&RenderRequest::page(0, 1.0), &CancelToken::new()).unwrap();
+    let r = page.data[((10 * page.width + 20) * 4) as usize];
+    assert_eq!(r, 131, "expected unquantized blend 131, got {r}");
+}
+
+#[test]
+fn fine_dashed_strokes_after_opaque_cover_fill_round_once() {
+    // An opaque solid fill covering the active clip restores the known uniform
+    // backdrop so subsequent subpixel-dashed strokes blend in float and round once.
+    // c = 1.4/255 = 0.00549, duty a = 0.3005 over white (255):
+    //   single-rounded: 1.4 * 0.3005 + 255 * 0.6995 = 178.793 -> 179.
+    //   double-rounded premul RGBA8: a_u8 = round(76.63) = 77, r_u8 = round(0.42) = 0,
+    //     0 + (255 - 77) = 178.
+    let content = "q 0 0 40 20 re W n 1 1 1 rg 0 0 40 20 re f 0.00549 0.00549 0.00549 RG [0.0003005 0.0006995] 0 d 20 w 0 10 m 40 10 l S Q";
+    let doc = Document::from_bytes(pdf(content), None).unwrap();
+    let page = doc.render(&RenderRequest::page(0, 1.0), &CancelToken::new()).unwrap();
+    let r = page.data[((10 * page.width + 20) * 4) as usize];
+    assert_eq!(r, 179, "expected single-rounded blend 179, got {r}");
+}

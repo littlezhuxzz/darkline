@@ -29,6 +29,8 @@ pub struct PageLink {
     pub target: LinkTarget,
     /// The targets its action's `/Next` chains to, in order (16 deep, each action once).
     pub next: Vec<LinkTarget>,
+    /// Where on its page a `Page` target points, beside its top.
+    pub place: crate::DestPlace,
 }
 
 /// An annotation a click could pick (not a link, form field or popup, nor a hidden one), or a
@@ -36,6 +38,7 @@ pub struct PageLink {
 /// which the editor finds it by (an edit shows the editor's list in its order, so the place
 /// holds where object numbers don't).
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PageAnnot {
     /// Its `/Subtype` (`Highlight`, `FreeText`, `Stamp` …).
     pub subtype: String,
@@ -59,6 +62,10 @@ pub struct PageAnnot {
     /// `/State`, a reviewer's verdict on what it replies to: `Accepted`, `Rejected`,
     /// `Cancelled`, `Completed`, `None` (the Review model) or `Marked`, `Unmarked`.
     pub state: Option<String>,
+    /// A measurement annotation (`/ReaderMeasure` or a dimension intent): drawn as a label,
+    /// not listed as a comment.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_measurement: bool,
 }
 
 impl PageAnnot {

@@ -1,6 +1,6 @@
 //! An open document: the engine plus lazily built, bounded text and analysis caches.
 
-use crate::backend::{Backend, DocInfo, PageContent};
+use crate::backend::{Backend, DocInfo, HiddenBy, PageContent};
 use crate::error::{Error, ErrorKind, Result};
 use crate::geom::{Rect, Size};
 use crate::hayro::HayroBackend;
@@ -8,7 +8,7 @@ use crate::layers::{LayerCatalog, LayerId, LayerSnapshot, LayerToggleResult, Ocg
 use crate::ocr::{OcrPage, OcrRegion, Recognizer};
 use crate::outline::OutlineItem;
 use crate::render::{Bitmap, CancelToken, RenderRequest};
-use crate::search::{Query, SearchHit, SearchOptions, TextMatch};
+use crate::search::{PageText, Query, Scratch, SearchHit, SearchOptions, TextMatch};
 use crate::selection::Selection;
 use crate::text::TextPage;
 use crate::text_index::{FindEvent, FindRequest, FindSummary, TextIndex};
@@ -347,6 +347,11 @@ impl Document {
         self.inner.backend.page_headings(page)
     }
 
+    /// Page `page`'s label from the catalog's `/PageLabels` tree, when the file defines one.
+    pub fn page_label(&self, page: usize) -> Option<String> {
+        self.inner.backend.page_label(page)
+    }
+
     pub fn links(&self, page: usize) -> Vec<crate::outline::PageLink> {
         self.inner.backend.links(page)
     }
@@ -440,6 +445,11 @@ impl Document {
     /// The page's `/Trans` and `/Dur` (neither inheritable). Empty past the last page.
     pub fn page_presentation(&self, page: usize) -> crate::transition::PagePresentation {
         if page < self.page_count() { self.inner.backend.page_presentation(page) } else { crate::transition::PagePresentation::default() }
+    }
+
+    /// The page's drawing scale from its `/VP` measurement viewports (ISO 32000-1), or `None`.
+    pub fn page_scale(&self, page: usize) -> Option<crate::measure::Scale> {
+        self.inner.backend.page_scale(page)
     }
 
     /// A named destination as a page (0-based) and the destination's top in page space.
@@ -632,6 +642,18 @@ impl Document {
         Ok((tp, analysis))
     }
 
+    /// One page's text without its analysis or OCR plan, for transient reads: the plan would
+    /// stay in `Inner::regions` for every page of a one-shot scan.
+    fn build_transient(&self, page: usize) -> Result<TextPage> {
+        let size = self.page_size(page)?;
+        let content = self.inner.backend.content(page)?;
+        let mut tp = TextPage::from_glyphs(page, size, &content.glyphs);
+        if let Some(ocr) = self.inner.ocr.lock().unwrap().get(&page).cloned() {
+            tp = tp.with_ocr(&ocr);
+        }
+        Ok(tp)
+    }
+
     /// The page read with styles, for conversion (`reader-export`): its text layer with each
     /// character's style (`TextPage::from_content`, plus OCR words once [`Document::set_ocr`]
     /// gave them), and what it draws, with fonts and ruling lines. Not cached; slower than
@@ -644,6 +666,15 @@ impl Document {
             tp = tp.with_ocr(&ocr);
         }
         Ok((tp, content))
+    }
+
+    /// The text the page holds and doesn't show, by reason, each laid out as a page of its own.
+    /// Text that is also shown at the same place isn't listed. Not cached. Text drawn in the
+    /// colour of what's under it, or under a picture, isn't found: that takes its pixels.
+    pub fn hidden_text(&self, page: usize) -> Result<Vec<(HiddenBy, TextPage)>> {
+        let size = self.page_size(page)?;
+        let hidden = self.inner.backend.hidden_glyphs(page)?;
+        Ok(hidden.into_iter().map(|(by, glyphs)| (by, TextPage::from_glyphs(page, size, &glyphs))).filter(|(_, tp)| !tp.lines.is_empty()).collect())
     }
 
     /// The page's text layer (PDF text, plus OCR words once [`Document::set_ocr`] gave them).
@@ -671,13 +702,13 @@ impl Document {
         Ok(tp)
     }
 
-    /// The page's text layer without adding it to the text cache (a cached copy is reused), for
-    /// work that walks many pages.
-    pub(crate) fn text_page_transient(&self, page: usize) -> Result<Arc<TextPage>> {
+    /// The page's text layer without adding it to the text cache or the analysis and OCR region
+    /// caches (a cached copy is reused), for work that walks many pages.
+    pub fn text_page_transient(&self, page: usize) -> Result<Arc<TextPage>> {
         let cached = self.inner.text.lock().unwrap().pages.get(&page).map(|(t, _)| t.clone());
         match cached {
             Some(t) => Ok(t),
-            None => Ok(Arc::new(self.build(page)?.0)),
+            None => Ok(Arc::new(self.build_transient(page)?)),
         }
     }
 
@@ -887,8 +918,30 @@ impl Document {
         self.page_size(page)?;
         let (pt, _) = self.inner.index.page_text(self, page)?;
         let mut out = Vec::new();
-        let n = query.find_in(&pt, &mut crate::search::Scratch::default(), &mut out, limit);
+        let n = query.find_in(&pt, &mut Scratch::default(), &mut out, limit);
         Ok((n, out))
+    }
+
+    /// Search the document and deliver each hit page's hits (rectangles included) on this
+    /// thread in search order, like [`Document::find`]. A page already in the index has its
+    /// hits resolved lazily, only if its hits are delivered.
+    pub fn search_hits(&self, req: &FindRequest, cancel: &CancelToken, mut on_hit: impl FnMut(usize, Vec<SearchHit>) -> bool) -> Result<()> {
+        self.inner.index.search_hits(self, req, cancel, &mut on_hit)
+    }
+
+    /// Search one page without keeping its text or search text in a cache: extracts the page
+    /// (or reuses its cached text layer), returns up to `max_matches` matches as hits with
+    /// rectangles, and the page's text layer for context. For one-shot scans over many pages.
+    pub fn search_page_transient(&self, page: usize, query: &Query, max_matches: usize) -> Result<(Arc<TextPage>, Vec<SearchHit>)> {
+        let tp = self.text_page_transient(page)?;
+        if max_matches == 0 {
+            return Ok((tp, Vec::new()));
+        }
+        let pt = PageText::build(&tp);
+        let mut matches = Vec::new();
+        query.find_in(&pt, &mut Scratch::default(), &mut matches, max_matches);
+        let hits = tp.hits_for(&matches);
+        Ok((tp, hits))
     }
 
     /// Caret ranges and highlight rectangles for matches on `page` (from `find`), from the
@@ -900,6 +953,12 @@ impl Document {
     /// The text index's byte budget for this document (default `text_index::DEFAULT_BUDGET`).
     pub fn set_text_index_budget(&self, bytes: usize) {
         self.inner.index.set_budget(bytes);
+    }
+
+    /// Hand memory freed by a pass over many pages back to the system (glibc keeps freed
+    /// buffers in per-thread arenas): call it every few hundred pages of a one-shot scan.
+    pub fn release_memory(&self) {
+        crate::text_index::release_memory();
     }
 
     /// Let go of the pages' text kept for selection and search (memory pressure, with
@@ -914,8 +973,9 @@ impl Document {
 
     /// Search `pages` in order, calling `on_hit` (on this thread, in page order) for each page
     /// with hits, rectangles included; stops early when `cancel` is set or `on_hit` returns
-    /// false. Runs on `find` (parallel, indexed); `find` with `resolve_matches` for the pages
-    /// on screen avoids computing rectangles for every hit.
+    /// false. Runs on `find` (parallel, indexed), computing each hit page's rectangles from the
+    /// same extraction that searched it; `find` with `resolve_matches` for the pages on screen
+    /// avoids computing rectangles for every hit.
     pub fn search(
         &self,
         query: &str,
@@ -926,18 +986,7 @@ impl Document {
     ) -> Result<()> {
         let Ok(query) = Query::new(query, opts) else { return Ok(()) };
         let req = FindRequest { pages: Some(pages.into_iter().collect()), max_matches: usize::MAX, ..FindRequest::new(query) };
-        let mut failed = None;
-        self.find(&req, cancel, |e| match e {
-            FindEvent::Page(pm) => match self.text_page_transient(pm.page) {
-                Ok(tp) => on_hit(pm.page, tp.hits_for(&pm.matches)),
-                Err(e) => {
-                    failed = Some(e);
-                    false
-                }
-            },
-            FindEvent::Progress(_) => true,
-        })?;
-        failed.map_or(Ok(()), Err)
+        self.search_hits(&req, cancel, &mut on_hit)
     }
 
     /// The text a selection covers, pages joined by a newline.

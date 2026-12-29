@@ -12,6 +12,7 @@
 pub mod action;
 pub mod backend;
 pub mod compare;
+pub mod dest_frame;
 pub mod display;
 pub mod document;
 pub mod error;
@@ -19,6 +20,7 @@ pub mod fonts;
 pub mod geom;
 pub mod gotor;
 pub mod layers;
+pub mod measure;
 pub mod media;
 pub mod memtag;
 mod hayro;
@@ -46,14 +48,14 @@ pub mod transition;
 pub mod url;
 
 pub use action::{ActionChain, ActionOwner, ActionTrigger, DocumentAction, HideTarget, JsProbe, NamedAction, OcgStateChange};
-pub use backend::{Backend, DocInfo, FontInfo, Overlay, PageContent, Rasterizer, RawGlyph, Repair, StructHeading};
+pub use backend::{Backend, DocInfo, FontInfo, HiddenBy, Overlay, PageContent, Rasterizer, RawGlyph, Repair, StructHeading};
 // The 3D scene types, for callers that drive a viewer themselves (`pdf3d::Viewer3D`).
 pub use reader_3d;
 pub use document::{Document, OcrParams, PageAnalysis, PageKind};
 pub use error::{Error, ErrorKind, Result};
 pub use hayro::raster::{display_list_usage, fill_paths, fill_paths_each, set_display_list_budget, trim_caches, trim_thread_caches};
 pub use hayro::strings::{decode_js_bytes, decode_text_raw};
-pub use hayro::render::set_glyph_budget;
+pub use hayro::render::{set_decoded_image_budget, set_glyph_budget};
 
 /// The browser build: installs the standard fonts and cmaps the page fetched beside
 /// app_bg.wasm (`assets/standard-fonts.bin`, `assets/cmaps.brotli`), so a PDF without its own
@@ -79,10 +81,11 @@ pub use gotor::{FileSpec, Outside, Refusal, RemoteDest, RemotePath, Resolution, 
 #[cfg(feature = "ocr")]
 pub use ocr::{OcrCache, OcrEngine};
 pub use ocr::{OcrLine, OcrPage, OcrRegion, OcrWord, Recognizer};
+pub use dest_frame::{DestFrame, DestPlace};
 pub use outline::{LinkTarget, OutlineItem, PageLink};
 pub use pages::parse_page_range;
 pub use presentation::{Presentation, PresentationConfig, PresentationEffect, PresentationEvent, PresentationPhase};
-pub use render::{Bitmap, CancelToken, PageTheme, RenderRequest};
+pub use render::{Bitmap, CancelToken, PageAppearance, PagePreset, PageTheme, RenderRequest, contrast_ratio, format_contrast_floor, format_hex_rgb, improve_ink_contrast, is_hex_draft_valid, parse_hex_rgb, parse_hex_rgb_exact, relative_luminance};
 pub use patterns::Pattern;
 pub use search::{Query, SearchHit, SearchOptions, TextMatch, pages_from, pages_outward};
 pub use selection::{Granularity, Selection, TextPos};

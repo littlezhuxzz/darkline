@@ -117,6 +117,32 @@ impl<'a> RasterImage<'a> {
         }
     }
 
+    /// Patched: decode only `window` (`[x0, y0, x1, y1]` in declared image pixels) when the
+    /// stream supports region decoding (`JPXDecode` or byte-aligned `FlateDecode`), invoking
+    /// `func(image, alpha, origin, full_size)`. When `full_size` is `Some((fw, fh))`, `origin`
+    /// is the top-left of `image` in the `fw x fh` decoded-resolution grid; otherwise the full
+    /// image was decoded and `origin` is `(0, 0)`.
+    pub fn with_rgba_window(
+        &self,
+        func: impl FnOnce(ImageData, Option<LumaData>, (u32, u32), Option<(u32, u32)>),
+        target_dimension: Option<(u32, u32)>,
+        window: [u32; 4],
+        allow_flate_stream: bool,
+        check_cancel: &dyn Fn(),
+    ) {
+        if let Some(decoded) =
+            self.0
+                .decoded_image_window(target_dimension, window, allow_flate_stream, check_cancel)
+        {
+            func(decoded.image, decoded.alpha, decoded.origin, decoded.full_size);
+        }
+    }
+
+    /// Patched: whether this image's dictionary requests `/Interpolate`.
+    pub fn interpolate(&self) -> bool {
+        self.0.interpolate
+    }
+
     /// Return the underlying stream object.
     ///
     /// This allows you to get access to the raw encoded image data, without doing any decoding.
@@ -128,7 +154,21 @@ impl<'a> RasterImage<'a> {
     /// size (`cache_key` and the size key it), so a device can keep it for another draw: no
     /// transfer function from the graphics state, and not an inline image.
     pub fn reusable(&self) -> bool {
-        self.0.transfer_function.is_none() && self.0.stream.dict().obj_id().is_some()
+        use hayro_syntax::object::Name;
+        use hayro_syntax::object::dict::keys::{COLORSPACE, CS};
+        if self.0.transfer_function.is_some() || self.0.stream.dict().obj_id().is_none() {
+            return false;
+        }
+        // Some producers put a page-resource colour-space name on an image XObject;
+        // if so, two pages sharing the stream can resolve that name differently.
+        let dict = self.0.stream.dict();
+        if let Some(name) = dict.get::<Name<'_>>(CS).or_else(|| dict.get::<Name<'_>>(COLORSPACE)) {
+            return matches!(
+                name.as_ref(),
+                b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"G" | b"RGB" | b"CMYK"
+            );
+        }
+        true
     }
 
     // These are hidden since clients are supposed to call get the

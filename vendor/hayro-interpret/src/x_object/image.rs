@@ -1,4 +1,6 @@
-use super::decode::{DecodedImage, DecodedMask, decode_image, decode_mask};
+use super::decode::{
+    DecodedImage, DecodedImageWindow, DecodedMask, decode_image, decode_image_window, decode_mask,
+};
 use super::xobject_oc;
 use crate::WarningSinkFn;
 use crate::cache::Cache;
@@ -57,6 +59,51 @@ impl<'a> ImageXObject<'a> {
             ImageKind::Image,
             transfer_function,
         )
+    }
+
+    /// Patched: an image for a text-only device (`Device::text_only`): its declared size and
+    /// mask kind, without resolving its colour space, which `new_inner` would parse (an ICC
+    /// profile included) though nothing decodes it. The result must only be drawn to such a
+    /// device, which reads no pixels.
+    pub(crate) fn new_dims_only(
+        stream: &Stream<'a>,
+        cache: &Cache,
+        warning_sink: &WarningSinkFn,
+    ) -> Option<Self> {
+        let dict = stream.dict();
+
+        let is_stencil_mask = dict
+            .get::<bool>(IM)
+            .or_else(|| dict.get::<bool>(IMAGE_MASK))
+            .unwrap_or(false);
+
+        let interpolate = dict
+            .get::<bool>(I)
+            .or_else(|| dict.get::<bool>(INTERPOLATE))
+            .unwrap_or(false);
+
+        let width = dict.get::<u32>(W).or_else(|| dict.get::<u32>(WIDTH))?;
+        let height = dict.get::<u32>(H).or_else(|| dict.get::<u32>(HEIGHT))?;
+
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        Some(Self {
+            width,
+            cache: cache.clone(),
+            height,
+            color_space: None,
+            warning_sink: warning_sink.clone(),
+            transfer_function: None,
+            interpolate,
+            stream: stream.clone(),
+            kind: if is_stencil_mask {
+                ImageKind::StencilMask
+            } else {
+                ImageKind::Image
+            },
+        })
     }
 
     pub(crate) fn new_mask(
@@ -161,6 +208,15 @@ impl<'a> ImageXObject<'a> {
         ]));
         let transform = context.ctm();
 
+        // Patched: skip off-screen images before opening their enclosing transparency group or
+        // evaluating a graphics-state soft mask. Pad by 1 px for outward device-pixel snapping.
+        let device_bbox = transform.transform_rect_bbox(Rect::new(0.0, 0.0, width, height));
+        if device_bbox.is_finite() && device.skip_offscreen(device_bbox.inflate(1.0, 1.0)) {
+            context.restore_state(device);
+            context.ocg_state.pop_scope(ocg_scope);
+            return;
+        }
+
         // An image in a knockout group is one element: its shape clears the group first. A raster
         // image's shape is its square (a soft mask is opacity, not shape); an explicit mask's or
         // a stencil's set pixels are theirs.
@@ -255,6 +311,20 @@ impl<'a> ImageXObject<'a> {
         }
 
         decode_image(self, target_dimension)
+    }
+
+    pub(crate) fn decoded_image_window(
+        &self,
+        target_dimension: Option<(u32, u32)>,
+        window: [u32; 4],
+        allow_flate_stream: bool,
+        check_cancel: &dyn Fn(),
+    ) -> Option<DecodedImageWindow> {
+        if self.kind.is_mask() {
+            return None;
+        }
+
+        decode_image_window(self, target_dimension, window, allow_flate_stream, check_cancel)
     }
 
     pub(crate) fn width(&self) -> u32 {

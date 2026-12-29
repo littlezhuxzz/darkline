@@ -8,7 +8,7 @@ use crate::dispatch::Dispatcher;
 use crate::dispatch::multi_threaded::cost::{COST_THRESHOLD, estimate_render_task_cost};
 use crate::dispatch::multi_threaded::worker::Worker;
 use crate::filter::context::FilterContext;
-use crate::fine::{Fine, FineKernel, FineRenderParams, FineResources, rasterize_region};
+use crate::fine::{Fine, FineKernel, FineRenderParams, FineResources, clear_empty_region, rasterize_region};
 use crate::kurbo::{Affine, BezPath, PathEl, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
 use crate::record::RecordedFill;
@@ -23,7 +23,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Barrier, Mutex};
+use std::sync::Mutex;
 use thread_local::ThreadLocal;
 use vello_common::clip::{ClipContext, ClipShape};
 use vello_common::encode::EncodedPaint;
@@ -101,8 +101,6 @@ pub(crate) struct MultiThreadedDispatcher {
     /// Since we are rendering the paths on different threads, we need to make sure that they
     /// come back in the right order. The `task_idx` is used to keep track of that order.
     task_idx: u32,
-    /// The number of threads active in the thread pool.
-    num_threads: u16,
     /// The strip generator for the main thread, used for clip path rasterization.
     strip_generator: StripGenerator,
     level: Level,
@@ -110,6 +108,9 @@ pub(crate) struct MultiThreadedDispatcher {
     // So that we can reuse memory allocations across different runs.
     allocations: Allocations,
     layer_depth: usize,
+    cached_clip: Option<Arc<OwnedClip>>,
+    scene_size: (u16, u16),
+    needs_worker_reset: bool,
 }
 
 impl MultiThreadedDispatcher {
@@ -155,8 +156,10 @@ impl MultiThreadedDispatcher {
             strip_storage: StripStorage::new(GenerationMode::Append),
             level,
             alpha_storage,
-            num_threads,
             layer_depth: 0,
+            cached_clip: None,
+            scene_size: (width, height),
+            needs_worker_reset: false,
         }
     }
 
@@ -197,12 +200,18 @@ impl MultiThreadedDispatcher {
         self.task_sender = Some(render_task_sender);
         self.recorded_command_receiver = Some(recorded_command_receiver);
 
+        let reset_size = self.needs_worker_reset.then_some(self.scene_size);
+        self.needs_worker_reset = false;
+
         // Spawn the loop for the worker threads.
         self.thread_pool.spawn_broadcast(move |_| {
             let render_task_receiver = render_task_receiver.clone();
             let mut recorded_command_sender = recorded_command_sender.clone();
             let worker = workers.get().unwrap();
             let mut worker = worker.borrow_mut();
+            if let Some((w, h)) = reset_size {
+                worker.reset(w, h);
+            }
             let thread_id = worker.thread_id();
 
             // Take out the allocation for alphas and store it in the worker.
@@ -265,12 +274,22 @@ impl MultiThreadedDispatcher {
         let allocation_group =
             std::mem::replace(&mut self.allocation_group, self.allocations.get());
         let task_sender = self.task_sender.as_mut().unwrap();
-        let clip_path = self.clip_context.get().map(|c| OwnedClip {
-            strips: c.path.strips.into(),
-            alphas: c.path.alphas.into(),
-            bbox: c.path.bbox,
-            shape: c.shape,
-        });
+        // Patched: share the active clip across batches with `Arc` instead of
+        // cloning its strip and alpha slices on every batch.
+        let clip_path = if let Some(cached) = &self.cached_clip {
+            Some(cached.clone())
+        } else if let Some(c) = self.clip_context.get() {
+            let arc = Arc::new(OwnedClip {
+                strips: c.path.strips.into(),
+                alphas: c.path.alphas.into(),
+                bbox: c.path.bbox,
+                shape: c.shape,
+            });
+            self.cached_clip = Some(arc.clone());
+            Some(arc)
+        } else {
+            None
+        };
         let task = RenderTask {
             idx: task_idx,
             clip_path,
@@ -302,7 +321,15 @@ impl MultiThreadedDispatcher {
 
     fn record_finished_commands(&mut self, abort_empty: bool) {
         loop {
-            match self.recorded_command_receiver.as_mut().unwrap().try_recv() {
+            // Patched: block on `recv()` during flush instead of busy-spinning on
+            // `try_recv()`, freeing the calling core for worker threads.
+            let rx = self.recorded_command_receiver.as_mut().unwrap();
+            let next = if abort_empty {
+                rx.try_recv()
+            } else {
+                rx.recv().map_err(|_| TryRecvError::Disconnected)
+            };
+            match next {
                 Ok(mut task) => {
                     let num_tasks = task.allocation_group.recorded_commands.len();
                     for cmd in task.allocation_group.recorded_commands.drain(0..num_tasks) {
@@ -337,6 +364,7 @@ impl MultiThreadedDispatcher {
                                 blend_mode,
                                 mask,
                                 opacity,
+                                non_isolated,
                             } => {
                                 let clip_path = clip_path.map(|strip_range| {
                                     let strip_range = self.append_strips(
@@ -356,6 +384,7 @@ impl MultiThreadedDispatcher {
                                         opacity,
                                         mask,
                                         clip_path,
+                                        non_isolated,
                                     },
                                     None,
                                 );
@@ -431,7 +460,13 @@ impl MultiThreadedDispatcher {
             );
             let fines = ThreadLocal::new();
             self.thread_pool.install(|| {
+                let target_precleared = settings.target_precleared;
                 regions.update_par(|region| {
+                    let row = &bucketer.rows()[region.row_idx];
+                    if row.depth_cmds.is_empty() && row.render_cmds.is_empty() {
+                        clear_empty_region(region, target_init, target_precleared);
+                        return;
+                    }
                     let mut fine = fines
                         .get_or(|| {
                             RefCell::new((
@@ -450,6 +485,7 @@ impl MultiThreadedDispatcher {
                         resources,
                         target_init,
                         self.recorder.root_is_blend_target,
+                        target_precleared,
                     );
                 });
             });
@@ -537,6 +573,7 @@ impl Dispatcher for MultiThreadedDispatcher {
         aliasing_threshold: Option<u8>,
         mask: Option<Mask>,
         filter_data: Option<FilterData>,
+        non_isolated: bool,
     ) {
         // TODO: Implement filter support in multi-threaded dispatcher.
         // The single-threaded dispatcher has full filter support, but multi-threaded needs
@@ -560,6 +597,7 @@ impl Dispatcher for MultiThreadedDispatcher {
             mask,
             fill_rule,
             aliasing_threshold,
+            non_isolated,
         });
         self.layer_depth += 1;
     }
@@ -575,36 +613,44 @@ impl Dispatcher for MultiThreadedDispatcher {
     fn reset(&mut self, width: u16, height: u16) {
         self.flush();
 
-        // Bucketer will be reset lazily during rasterization with the active viewport.
+        // Patched: clear the bucketer eagerly so `PaintFillAttrs`/`LayerFillAttrs`
+        // do not retain the previous render's `Arc` masks while a context is pooled.
+        let bucketer = self.bucketer.get_mut().unwrap_or_else(|e| e.into_inner());
+        bucketer.reset(RectU16::new(0, 0, 0, 0));
+        bucketer.shrink_scratch();
         self.clip_context.reset();
+        self.cached_clip = None;
         self.recorder.reset(width, height);
         self.strip_storage.clear();
-        self.allocation_group.clear();
+        if self.strip_storage.strips.capacity() > 65_536 {
+            self.strip_storage.strips.shrink_to(65_536);
+        }
+        if self.strip_storage.alphas.capacity() > 262_144 {
+            self.strip_storage.alphas.shrink_to(262_144);
+        }
+        self.allocation_group.shrink();
+        self.allocations.shrink();
         self.batch_cost = 0.0;
         self.task_idx = 0;
         self.layer_depth = 0;
         self.task_sender = None;
         self.recorded_command_receiver = None;
         self.strip_generator.reset(width, height);
+        self.strip_generator.shrink_scratch();
         self.alpha_storage.with_inner(|alphas| {
             for alpha in alphas {
                 alpha.clear();
+                if alpha.capacity() > 262_144 {
+                    alpha.shrink_to(262_144);
+                }
             }
         });
 
-        let workers = self.workers.clone();
-        // + 1 since we also wait on the main thread.
-        let barrier = Arc::new(Barrier::new(usize::from(self.num_threads) + 1));
-        let t_barrier = barrier.clone();
-
-        self.thread_pool.spawn_broadcast(move |_| {
-            let worker = workers.get().unwrap();
-            let mut borrowed = worker.borrow_mut();
-            borrowed.reset(width, height);
-            t_barrier.wait();
-        });
-
-        barrier.wait();
+        // Patched: defer `worker.reset(width, height)` into the next `init()`
+        // broadcast so resetting a reused context does not wake and barrier-sync
+        // every worker thread.
+        self.scene_size = (width, height);
+        self.needs_worker_reset = true;
     }
 
     fn flush(&mut self) {
@@ -692,6 +738,7 @@ impl Dispatcher for MultiThreadedDispatcher {
         aliasing_threshold: Option<u8>,
     ) {
         self.flush_tasks();
+        self.cached_clip = None;
         self.clip_context.push_clip_path(
             path.iter(),
             &mut self.strip_generator,
@@ -703,12 +750,14 @@ impl Dispatcher for MultiThreadedDispatcher {
 
     fn push_clip_rect(&mut self, rect: &Rect) {
         self.flush_tasks();
+        self.cached_clip = None;
         self.clip_context
             .push_clip_rect(rect, &mut self.strip_generator);
     }
 
     fn pop_clip(&mut self) {
         self.flush_tasks();
+        self.cached_clip = None;
         self.clip_context.pop_clip();
     }
 
@@ -759,6 +808,18 @@ impl<T> AllocationManager<T> {
         allocation.clear();
         self.entries.push(allocation);
     }
+
+    /// Patched: bound pooled batch buffers across frames so one heavy page does not retain
+    /// hundreds of megabytes of empty vectors.
+    fn shrink(&mut self, max_entries: usize, max_cap: usize) {
+        self.entries.retain(|v| v.capacity() <= max_cap);
+        if self.entries.len() > max_entries {
+            self.entries.truncate(max_entries);
+        }
+        if self.entries.capacity() > max_entries * 2 {
+            self.entries.shrink_to(max_entries);
+        }
+    }
 }
 
 impl<T> Default for AllocationManager<T> {
@@ -808,6 +869,13 @@ impl Allocations {
         self.strips.put(allocation.strips);
         self.recorded_commands.put(allocation.recorded_commands);
     }
+
+    fn shrink(&mut self) {
+        self.render_tasks.shrink(16, 1024);
+        self.paths.shrink(16, 4096);
+        self.strips.shrink(16, 4096);
+        self.recorded_commands.shrink(16, 1024);
+    }
 }
 
 #[derive(Default, Debug)]
@@ -819,18 +887,30 @@ pub(crate) struct AllocationGroup {
 }
 
 impl AllocationGroup {
-    fn clear(&mut self) {
+    fn shrink(&mut self) {
         self.path.clear();
+        if self.path.capacity() > 4096 {
+            self.path.shrink_to(4096);
+        }
         self.render_tasks.clear();
+        if self.render_tasks.capacity() > 1024 {
+            self.render_tasks.shrink_to(1024);
+        }
         self.strips.clear();
+        if self.strips.capacity() > 4096 {
+            self.strips.shrink_to(4096);
+        }
         self.recorded_commands.clear();
+        if self.recorded_commands.capacity() > 1024 {
+            self.recorded_commands.shrink_to(1024);
+        }
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct RenderTask {
     pub(crate) idx: u32,
-    pub(crate) clip_path: Option<OwnedClip>,
+    pub(crate) clip_path: Option<Arc<OwnedClip>>,
     pub(crate) allocation_group: AllocationGroup,
 }
 
@@ -867,6 +947,7 @@ pub(crate) enum RenderTaskType {
         mask: Option<Mask>,
         fill_rule: Fill,
         aliasing_threshold: Option<u8>,
+        non_isolated: bool,
     },
     PopLayer,
 }
@@ -891,6 +972,7 @@ pub(crate) enum RecordedCommand {
         blend_mode: BlendMode,
         mask: Option<Mask>,
         opacity: f32,
+        non_isolated: bool,
     },
     PopLayer,
 }

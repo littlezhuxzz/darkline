@@ -305,6 +305,23 @@ pub fn config_clear_corrupt() {
     ls_remove(&keys().settings);
 }
 
+// ---- Saved tools (`localStorage["reader-app:<scope>:tool_palette:v1"]`) ----
+
+fn tool_palette_key() -> String {
+    format!("reader-app:{}:tool_palette:v1", scope_path())
+}
+
+pub fn tool_palette_read(_dirs: Option<&AppDirs>) -> Option<String> {
+    ls_get(&tool_palette_key()).ok().flatten()
+}
+
+pub fn tool_palette_save(_dirs: Option<&AppDirs>, json: &str) {
+    match ls_set(&tool_palette_key(), json) {
+        Ok(()) => request_persist(),
+        Err(e) => mark_unavailable(js_error(e)),
+    }
+}
+
 // ---- Browser-local state (`localStorage["reader-app:<scope>:state:v1"]`) ----
 
 static STATE_MEM: Mutex<Option<BTreeMap<String, Value>>> = Mutex::new(None);
@@ -342,6 +359,10 @@ pub fn state() -> State {
     State(load_state_map())
 }
 
+pub fn state_at(_: Option<&AppDirs>) -> State {
+    state()
+}
+
 impl State {
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         serde_json::from_value(self.0.get(key)?.clone()).ok()
@@ -360,6 +381,22 @@ impl State {
                     request_persist();
                 }
             }
+            Err(e) => {
+                STATE_FALLBACK.store(true, Ordering::Release);
+                mark_unavailable(js_error(e));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, key: &str) -> Result<(), String> {
+        if self.0.remove(key).is_none() {
+            return Ok(());
+        }
+        *STATE_MEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.0.clone());
+        let json = serde_json::to_string(&self.0).map_err(|e| e.to_string())?;
+        match ls_set(&keys().state, &json) {
+            Ok(()) => STATE_FALLBACK.store(false, Ordering::Release),
             Err(e) => {
                 STATE_FALLBACK.store(true, Ordering::Release);
                 mark_unavailable(js_error(e));

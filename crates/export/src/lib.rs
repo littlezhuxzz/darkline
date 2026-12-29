@@ -142,6 +142,28 @@ pub struct TableInfo {
     pub method: TableMethod,
 }
 
+/// A detected table's grid in displayed page space (PDF points, origin at the displayed
+/// top-left, y down).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableGeom {
+    /// Bounding box `[x0, y0, x1, y1]` in displayed page space.
+    pub rect: [f64; 4],
+    /// Column edge x-coordinates in displayed page space, strictly increasing (`len == cols + 1`).
+    pub xs: Vec<f64>,
+    /// Row edge y-coordinates in displayed page space, strictly increasing (`len == rows + 1`).
+    pub ys: Vec<f64>,
+    /// Merged cells (row, col, rows, cols — existing `CellSpan`).
+    pub spans: Vec<CellSpan>,
+    /// How the table was detected (`Lattice`, `Hybrid`, or `Stream`).
+    pub method: TableMethod,
+}
+
+/// Detect tables on `page` (0-based) and return their grid geometry in displayed page space.
+/// Does not require `Pass` so callers can run it cheaply one page at a time (including on the web).
+pub fn page_tables(doc: &Document, page: usize, cancel: &CancelToken) -> Result<Vec<TableGeom>> {
+    page::page_tables(doc, page, cancel)
+}
+
 /// Blocks written, by kind.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, schemars::JsonSchema))]
@@ -289,6 +311,101 @@ fn count(blocks: &[Block], c: &mut BlockCounts) {
     }
 }
 
+/// Every page of `pages` as plain text by lines or layout, read in parallel, in order: each
+/// page's text with the separators between them and a final newline.
+fn plain_pages(doc: &Document, pages: &[usize], opts: &Options, vocab: &Vocabulary, cancel: &CancelToken) -> Result<String> {
+    // The browser build has one thread and no shared memory: reading page text there in a pool
+    // doubles the text buffers for no parallel speedup.
+    #[cfg(not(feature = "threads"))]
+    let threads = 1;
+    #[cfg(feature = "threads")]
+    let threads = if opts.threads == 0 { std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16) } else { opts.threads };
+    let threads = threads.min(pages.len().max(1));
+    let layout_mode = opts.text_mode == TextMode::Layout;
+    let sep = if opts.page_breaks { "\n\x0c" } else { "\n\n" };
+    // One worker (or one page): no threads, no pieces.
+    if threads <= 1 {
+        let mut out = String::new();
+        for (k, &p) in pages.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(Error::cancelled());
+            }
+            let tp = doc.text_page(p)?;
+            if k > 0 {
+                out.push_str(sep);
+            }
+            out.push_str(&if layout_mode { layout(&tp) } else { lines_text(&tp, vocab) });
+        }
+        out.push('\n');
+        return Ok(out);
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // Stop taking new pages once an earlier page failed: later pages need not be read, and the
+    // lowest-index error still wins.
+    let first_err = std::sync::atomic::AtomicUsize::new(pages.len());
+    let results: Vec<(usize, Result<String>)> = reader_core::par::scope(|sc| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= pages.len() || i >= first_err.load(std::sync::atomic::Ordering::Relaxed) || cancel.is_cancelled() {
+                            break;
+                        }
+                        let p = pages[i];
+                        // A page that breaks the pipeline is reported, not lost with the others
+                        // this thread read.
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<String> {
+                            let tp = doc.text_page(p)?;
+                            Ok(if layout_mode { layout(&tp) } else { lines_text(&tp, vocab) })
+                        }))
+                        .unwrap_or_else(|_| Err(Error::new(reader_core::ErrorKind::Unsupported, format!("page {} couldn't be converted", p.saturating_add(1)))));
+                        if r.is_err() {
+                            first_err.fetch_min(i, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        mine.push((i, r));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+    });
+    if cancel.is_cancelled() {
+        return Err(Error::cancelled());
+    }
+    let missing = |at: usize| Error::new(reader_core::ErrorKind::Unsupported, format!("page {} couldn't be converted", pages.get(at).copied().unwrap_or(usize::MAX).saturating_add(1)));
+    let mut results = results;
+    results.sort_by_key(|(i, _)| *i);
+    let mut pieces: Vec<String> = Vec::with_capacity(pages.len());
+    let mut total = 1; // the final newline
+    for (i, r) in results {
+        // Errors in page order, as the serial loop reports them: the first page's.
+        if i != pieces.len() {
+            return Err(missing(pieces.len()));
+        }
+        let s = r?;
+        if !pieces.is_empty() {
+            total += sep.len();
+        }
+        total += s.len();
+        pieces.push(s);
+    }
+    if pieces.len() < pages.len() {
+        return Err(missing(pieces.len()));
+    }
+    let mut out = String::with_capacity(total);
+    for (k, s) in pieces.iter().enumerate() {
+        if k > 0 {
+            out.push_str(sep);
+        }
+        out.push_str(s);
+    }
+    out.push('\n');
+    Ok(out)
+}
+
 /// A flow's report: its pages, blocks and tables (the binary formats write the flow).
 #[cfg(any(feature = "docx", feature = "xlsx"))]
 fn flow_report(f: &Flow) -> Report {
@@ -309,26 +426,13 @@ pub fn export(doc: &Document, pages: &[usize], opts: &Options, images: Option<&d
     let go = || if cancel.is_cancelled() { Err(Error::cancelled()) } else { Ok(()) };
     let (s, mut report) = match (opts.format, opts.text_mode) {
         (Format::Text, TextMode::Lines | TextMode::Layout) => {
-            let mut s = String::new();
             let vocab = if opts.text_mode == TextMode::Lines { Vocabulary::sample(doc) } else { Vocabulary::default() };
-            for (k, &p) in pages.iter().enumerate() {
-                if cancel.is_cancelled() {
-                    return Err(Error::cancelled());
-                }
-                let tp = doc.text_page(p)?;
-                if k > 0 {
-                    s.push_str(if opts.page_breaks { "\n\x0c" } else { "\n\n" });
-                }
-                s.push_str(&if opts.text_mode == TextMode::Layout { layout(&tp) } else { lines_text(&tp, &vocab) });
-            }
-            s.push('\n');
+            let s = plain_pages(doc, pages, opts, &vocab, cancel)?;
             (s, Report { pages: pages.iter().map(|p| p + 1).collect(), ..Default::default() })
         }
         #[cfg(feature = "docx")]
         (Format::Docx, _) => {
-            // The flow reading mode shows, so both read a document alike; figures are drawn from
-            // their regions.
-            let f = flow(doc, pages, &Pass::sample(doc, cancel)?, cancel)?;
+            let f = flow_with_tables(doc, pages, &Pass::sample(doc, cancel)?, opts.tables, cancel)?;
             let (bytes, media, chars) = docx::write(&f, doc, opts, cancel)?;
             go()?;
             out.write_all(&bytes)?;
@@ -336,8 +440,9 @@ pub fn export(doc: &Document, pages: &[usize], opts: &Options, images: Option<&d
         }
         #[cfg(feature = "xlsx")]
         (Format::Xlsx, _) => {
-            let f = flow_with_tables(doc, pages, &Pass::sample(doc, cancel)?, opts.tables, cancel)?;
-            let (bytes, _, chars) = xlsx::write(&f, opts, cancel)?;
+            let pass = Pass::sample(doc, cancel)?;
+            let f = flow_with_tables(doc, pages, &pass, opts.tables, cancel)?;
+            let (bytes, _, chars) = xlsx::write(&f, doc, &pass, opts, cancel)?;
             go()?;
             out.write_all(&bytes)?;
             return Ok(Report { chars, ms: t0.elapsed().as_secs_f64() * 1000.0, ..flow_report(&f) });
@@ -398,6 +503,14 @@ pub struct Pass {
     /// Its headings are tagged: a window's come from the structure tree, for its own pages.
     tagged: bool,
     scan_ops: usize,
+    /// The document's decimal mark from the sample's tables, when they agree ('.' or ',');
+    /// None when the sample gives no clear vote.
+    #[cfg(feature = "xlsx")]
+    sampled_table_mark: Option<char>,
+    /// The document's decimal mark from the sample's prose, when it agrees ('.' or ',');
+    /// None when the sample gives no clear vote.
+    #[cfg(feature = "xlsx")]
+    sampled_prose_mark: Option<char>,
 }
 
 impl Pass {
@@ -411,6 +524,18 @@ impl Pass {
     #[doc(hidden)]
     pub fn scan_ops(&self) -> usize {
         self.scan_ops
+    }
+
+    /// The document's decimal mark from its sampled pages' tables, when they show one.
+    #[cfg(feature = "xlsx")]
+    pub(crate) fn sampled_table_mark(&self) -> Option<char> {
+        self.sampled_table_mark
+    }
+
+    /// The document's decimal mark from its sampled pages' prose, when it shows one.
+    #[cfg(feature = "xlsx")]
+    pub(crate) fn sampled_prose_mark(&self) -> Option<char> {
+        self.sampled_prose_mark
     }
 
     pub fn sample(doc: &Document, cancel: &CancelToken) -> Result<Pass> {
@@ -430,7 +555,17 @@ impl Pass {
         for d in &drafts {
             measures.measure(d, !tagged);
         }
-        Ok(Pass { measures, tagged, scan_ops })
+        #[cfg(feature = "xlsx")]
+        let (sampled_table_mark, sampled_prose_mark) = xlsx::sampled_marks(&drafts);
+        Ok(Pass {
+            measures,
+            tagged,
+            scan_ops,
+            #[cfg(feature = "xlsx")]
+            sampled_table_mark,
+            #[cfg(feature = "xlsx")]
+            sampled_prose_mark,
+        })
     }
 }
 
@@ -519,7 +654,8 @@ pub fn flow(doc: &Document, pages: &[usize], pass: &Pass, cancel: &CancelToken) 
     flow_with_tables(doc, pages, pass, Tables::Auto, cancel)
 }
 
-fn flow_with_tables(doc: &Document, pages: &[usize], pass: &Pass, tables: Tables, cancel: &CancelToken) -> Result<Flow> {
+/// Like [`flow`], with the caller's table detection mode.
+pub fn flow_with_tables(doc: &Document, pages: &[usize], pass: &Pass, tables: Tables, cancel: &CancelToken) -> Result<Flow> {
     let opts = Options { tables, ..Default::default() };
     let (drafts, failed_pages) = flow_drafts(doc, pages, pass, tables, None, opts.threads, cancel)?;
     let page_ops = drafts.iter().fold(0usize, |acc, d| acc.saturating_add(d.scan_ops));

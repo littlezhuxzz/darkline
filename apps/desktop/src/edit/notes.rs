@@ -14,7 +14,7 @@ use reader_i18n::t;
 use reader_ops::edit::annots;
 use reader_ops::edit::Op;
 use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, ScrollBarStyle};
 use rune_theme_opencode::icons as ic;
 use std::sync::{Arc, Mutex};
 
@@ -443,6 +443,9 @@ fn group(members: Vec<Placed>, i: usize, doc: &Document, (px, py): (f32, f32), v
 /// here (`focused`: the pane that takes markup), and, while it's dragged, drawn where it would go.
 pub fn layer(s: &App, v: &crate::tab::View, doc: &Document, i: usize, k: &Kit, focused: bool) -> Vec<El> {
     let mut out = Vec::new();
+    if i >= v.layout.len() {
+        return out;
+    }
     let z = v.layout.zoom;
     let markers = on_page(s, doc, i, z);
     if markers.is_empty() {
@@ -553,7 +556,7 @@ pub fn layer(s: &App, v: &crate::tab::View, doc: &Document, i: usize, k: &Kit, f
             let top = line.map_or(y, |l| l.0.min(y));
             let cx = (x + m.side / 2.0 - cw / 2.0).clamp(4.0, (pw - cw - 4.0).max(4.0));
             let cy = if bottom + 6.0 + CARD_H <= ph { bottom + 6.0 } else { (top - 6.0 - CARD_H).max(0.0) };
-            let card = col().key("note-preview").absolute(px + cx, py + cy).w(cw).origin((anchor[0] - cx) / cw, 0.0).px(10.0).py(7.0).radius(k.radius.md).fill(c.bg_base).border(1.0, c.border_base).child(text(words.to_string()).font(k.ty.small).color(c.text_base).wrap().max_lines(4));
+            let card = col().key("note-preview").absolute(px + cx, py + cy).w(cw).origin((anchor[0] - cx) / cw, 0.0).px(10.0).py(7.0).radius(k.radius.md).fill(c.bg_base).border(1.0, c.border_base).child(text(words.to_string()).font(k.ty.small).color(c.text_base).w_full().min_w(0.0).wrap_anywhere().max_lines(4));
             out.push(fixed(k.elevate(card, &k.elevation.floating)));
         }
     }
@@ -580,7 +583,13 @@ pub fn toggle(s: &mut App) {
 /// Whether a second sidebar would leave the pages too little room (with one open, the frame
 /// that's left).
 pub fn cramped(s: &App) -> bool {
-    s.canvas[0] > 0.0 && s.canvas[0] - crate::chrome::SIDEBAR_W < 480.0
+    cramped_for(s, crate::chrome::SIDEBAR_W)
+}
+
+/// Like `cramped`, for a sidebar `added` points wide (the left sidebar may be wider than
+/// `SIDEBAR_W`).
+pub fn cramped_for(s: &App, added: f32) -> bool {
+    s.canvas[0] > 0.0 && s.canvas[0] - added < 480.0
 }
 
 pub fn shown(s: &App) -> bool {
@@ -727,35 +736,56 @@ fn row_el(s: &App, n: &Note, selected: bool, k: &Kit) -> El {
         .focus_selected(selected)
         .child(meta);
     if let Some(q) = &n.quote {
-        r = r.child(text(q.clone()).font(k.ty.small).color(c.text_muted).wrap().max_lines(2));
+        r = r.child(text(q.clone()).font(k.ty.small).color(c.text_muted).w_full().min_w(0.0).wrap_anywhere().max_lines(2));
     }
     r = if editing {
+        let end_pad = ScrollBarStyle::from_kit(k).strip();
+        let input = text_input(&s.edit.nt.text, k.ty.ui)
+            .key("note-row-text")
+            .autofocus()
+            .placeholder(t::markup_note().to_string(), c.text_faint)
+            .w_full()
+            .min_w(0.0)
+            .min_h(48.0)
+            .pl(6.0)
+            .pr(end_pad)
+            .py(4.0)
+            .wrap_anywhere()
+            .color(c.text_base)
+            .caret(c.text_base, k.selection())
+            .on_edit(|s: &mut App| &mut s.edit.nt.text)
+            .on_focus_change(|s: &mut App, on: bool, _tx: &mut Tx| {
+                if !on {
+                    commit_edit(s);
+                }
+            });
+        let scroll = col()
+            .key("note-row-scroll")
+            .w_full()
+            .shrink()
+            .min_w(0.0)
+            .min_h(48.0)
+            .max_h(12.0 * k.ty.ui.line_px() + 8.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .scroll_margin(4.0)
+            .child(input);
         r.child(
-            text_input(&s.edit.nt.text, k.ty.ui)
-                .key("note-row-text")
-                .autofocus()
-                .placeholder(t::markup_note().to_string(), c.text_faint)
+            col()
+                .key("note-row-field")
+                .role("textbox")
                 .w_full()
-                .min_h(48.0)
-                .max_lines(12)
-                .px(6.0)
-                .py(4.0)
+                .min_w(0.0)
                 .radius(k.radius.sm)
                 .fill(c.bg_base)
                 .border(1.0, c.border_focus)
-                .color(c.text_base)
-                .caret(c.text_base, k.selection())
-                .on_edit(|s: &mut App| &mut s.edit.nt.text)
-                .on_focus_change(|s: &mut App, on: bool, _tx: &mut Tx| {
-                    if !on {
-                        commit_edit(s);
-                    }
-                }),
+                .clip_rounded(k.radius.sm)
+                .child(scroll.scroll_bar(k)),
         )
     } else if words.is_empty() {
         r
     } else {
-        r.child(text(words).font(k.ty.ui).color(c.text_base).wrap().max_lines(4))
+        r.child(text(words).font(k.ty.ui).color(c.text_base).w_full().min_w(0.0).wrap_anywhere().max_lines(4))
     };
     if !n.replies.is_empty() {
         r = r.child(text(t::note_replies(n.replies.len() as u64)).font(k.ty.small).color(c.text_faint));
@@ -866,7 +896,7 @@ pub fn sidebar(s: &App, k: &Kit) -> Option<El> {
             ),
         );
     }
-    let empty = |words: String, button: El| col().key("notes-empty").w_full().grow(1.0).center().gap(10.0).px(16.0).child(text(words).font(k.ty.ui).color(c.text_muted).wrap().align(rune::Align::Center)).child(button);
+    let empty = |words: String, button: El| col().key("notes-empty").w_full().grow(1.0).center().gap(10.0).px(16.0).child(text(words).font(k.ty.ui).color(c.text_muted).w_full().min_w(0.0).wrap_anywhere().align(rune::Align::Center)).child(button);
     if notes.is_empty() {
         let add = Button::new(t::add_note()).on_press(|s: &mut App| markup::set_tool(s, markup::Tool::Note)).build(k).key("notes-add");
         return Some(side.child(empty(t::notes_empty().to_string(), add)));

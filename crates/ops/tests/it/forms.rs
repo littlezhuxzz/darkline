@@ -207,6 +207,46 @@ fn only_docmdp_level_three_permits_appending_markup() {
     }
 }
 
+#[test]
+fn undo_keeps_unrecorded_guard_on_certified_doc() {
+    let sig = "<< /Type /Sig /ByteRange [0 10 20 10] /Contents <0102> /Reference [<< /TransformMethod /DocMDP /TransformParams << /P 3 >> >>] >>";
+    let base = docmdp(sig);
+    let mut d = open(&base);
+    let mark = |id: &str| Op::AddMarkup { page: 0, markup: Default::default(), id: id.into(), date: "D:20261225000000Z".into() };
+
+    d.apply(mark("m1")).unwrap();
+    assert!(!d.requires_signed_copy());
+
+    // An unrecorded write between two permitted edits stays in the document when the later edit
+    // is undone, so it must still block incremental saving onto the certified original.
+    d.apply_unrecorded(Op::Rotate { pages: vec![0], degrees: 90, absolute: false }).unwrap();
+    assert!(d.requires_signed_copy());
+    d.apply(mark("m2")).unwrap();
+    assert!(d.requires_signed_copy());
+
+    d.undo().unwrap();
+    let p0 = d.page(0).unwrap();
+    assert_eq!(d.inherited(p0, b"Rotate"), Some(Obj::Int(90)), "unrecorded write between edits survives undoing the later edit");
+    assert!(d.requires_signed_copy(), "surviving unrecorded write must keep requires_signed_copy true");
+    let inc = SaveOptions { mode: reader_ops::edit::SaveMode::Incremental, ..Default::default() };
+    assert!(d.save_to(&mut Vec::new(), &inc).is_err());
+
+    // Undoing the earlier edit takes back the absorbed unrecorded write too.
+    d.undo().unwrap();
+    assert_eq!(d.inherited(p0, b"Rotate"), None);
+    assert!(!d.requires_signed_copy());
+    assert!(d.save_to(&mut Vec::new(), &inc).is_ok());
+
+    // Partial undo of a batch matches replaying its remaining prefix.
+    let mut b = open(&base);
+    b.apply_batch(vec![mark("b1"), mark("b2"), mark("b3")]).unwrap();
+    b.undo_many(1).unwrap();
+    assert_eq!(b.history().len(), 2);
+    assert!(!b.requires_signed_copy());
+    b.redo().unwrap();
+    assert_eq!(b.history().len(), 3);
+}
+
 /// A one-page document whose catalog's `/Perms /DocMDP` is `sig`: a whole signature dictionary
 /// (its /Contents, /ByteRange and /Reference) exactly as a forger might paste it.
 fn docmdp(sig: &str) -> Vec<u8> {
@@ -998,4 +1038,89 @@ fn plugin_page_text_does_not_republish_private_widget_values() {
     assert_eq!(snapshot["query"]["fields"][0]["value"], "public-value");
     assert!(snapshot["query"]["fields"][1]["value"].is_null());
     assert!(!snapshot.to_string().contains("private-value"));
+}
+
+#[test]
+fn has_form_widgets_and_flattenable_annotations_match_counts() {
+    use reader_ops::edit::form_author::{count_flattenable_annotations, count_form_widgets, has_flattenable_annotations, has_form_widgets};
+
+    let cases: [(&str, Vec<u8>, bool, bool); 6] = [
+        (
+            "empty",
+            pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+                "<< /Type /Page /Parent 2 0 R >>",
+            ]),
+            false,
+            false,
+        ),
+        (
+            "link and popup only",
+            pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+                "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >>",
+                "<< /Type /Annot /Subtype /Link /Rect [10 10 50 30] /A << /S /URI /URI (https://example.com) >> >>",
+                "<< /Type /Annot /Subtype /Popup /Rect [10 40 80 80] >>",
+            ]),
+            false,
+            false,
+        ),
+        (
+            "widget only via indirect annots array",
+            pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+                "<< /Type /Page /Parent 2 0 R /Annots 4 0 R >>",
+                "[5 0 R]",
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (f) /Rect [10 10 90 30] >>",
+            ]),
+            true,
+            false,
+        ),
+        (
+            "markup only on second page",
+            pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] >>",
+                "<< /Type /Page /Parent 2 0 R /Annots [5 0 R] >>",
+                "<< /Type /Page /Parent 2 0 R /Annots [6 0 R] >>",
+                "<< /Type /Annot /Subtype /Link /Rect [10 10 50 30] >>",
+                "<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] >>",
+            ]),
+            false,
+            true,
+        ),
+        (
+            "both widget and markup",
+            pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+                "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >>",
+                "<< /Type /Annot /Subtype /Widget /FT /Btn /T (b) /Rect [10 10 30 30] >>",
+                "<< /Type /Annot /Subtype /Text /Rect [40 40 60 60] /Contents (hi) >>",
+            ]),
+            true,
+            true,
+        ),
+        (
+            "annot dict missing Subtype and dangling ref",
+            pdf(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+                "<< /Type /Page /Parent 2 0 R /Annots [99 0 R 4 0 R] >>",
+                "<< /Type /Annot /Rect [10 10 30 30] >>",
+            ]),
+            false,
+            true,
+        ),
+    ];
+    for (name, bytes, want_w, want_a) in cases {
+        let d = open(&bytes);
+        assert_eq!(has_form_widgets(&d), count_form_widgets(&d) > 0, "{name}: widget parity");
+        assert_eq!(has_flattenable_annotations(&d), count_flattenable_annotations(&d) > 0, "{name}: annot parity");
+        assert_eq!(has_form_widgets(&d), want_w, "{name}: widget");
+        assert_eq!(has_flattenable_annotations(&d), want_a, "{name}: annot");
+    }
 }

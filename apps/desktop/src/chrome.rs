@@ -157,7 +157,14 @@ pub fn progress(k: &Kit, muted: Color) -> Color {
 /// 14 pt in; on Windows, and on Linux where Rune draws the frame, a 44 pt row with the caption
 /// buttons at its end (nothing on Linux under a native frame).
 pub const TITLEBAR_H: f32 = if cfg!(target_os = "macos") { 36.0 } else { 44.0 };
+
+pub fn titlebar_h(text_scale: f32) -> f32 {
+    TITLEBAR_H / crate::app::sanitize_text_scale(text_scale).min(1.0)
+}
 const TOP_ROW_PAD: f32 = 8.0;
+/// Visual height of a horizontal tab pill and titlebar icon button; the horizontal tab hit box
+/// spans the full titlebar height so clicks at `y = 0` activate tabs directly (#894).
+const TAB_PILL_H: f32 = 28.0;
 pub const TRAFFIC_LIGHTS: (f32, f32) = (14.0, TOP_ROW_PAD + 14.0 - 7.0);
 /// The width kept for the traffic lights before the first tab (`macTrafficLightsBaseWidth`).
 const LIGHTS_W: f32 = 74.0;
@@ -175,7 +182,42 @@ pub(crate) const TOOLBAR_ICON_LARGE: f32 = 32.0;
 pub(crate) fn toolbar_h(large_icons: bool) -> f32 {
     if large_icons { TOOLBAR_H_LARGE } else { TOOLBAR_H }
 }
+/// The notes' column on the right (`edit::notes`), and the left sidebar's default width.
 pub const SIDEBAR_W: f32 = 260.0;
+/// Narrowest the left sidebar may be dragged: at 200 the Pages/Outline switch and 160 pt
+/// thumbnails still fit cleanly.
+pub const SIDEBAR_MIN_W: f32 = 200.0;
+/// Widest the left sidebar may be dragged.
+pub const SIDEBAR_MAX_W: f32 = 640.0;
+/// Minimum width kept for the frame beside a resized sidebar when the window allows.
+const SIDEBAR_MIN_FRAME_W: f32 = 300.0;
+
+/// Clamp a stored or dragged sidebar width to its allowed range, ignoring non-finite values.
+pub fn clamp_sidebar_w(w: f32) -> f32 {
+    if w.is_finite() { w.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W) } else { SIDEBAR_W }
+}
+
+/// The widest the left sidebar may be in a body `window_w` points wide with a docked right column
+/// of `right_w` (0 when closed), so a wide saved width never crushes the frame on a narrow or
+/// zoomed window.
+pub fn sidebar_max_w(window_w: f32, right_w: f32) -> f32 {
+    let trail = if right_w > 0.0 { right_w } else { INSET };
+    let room = (window_w - trail).max(0.0);
+    let limit = (room - SIDEBAR_MIN_FRAME_W).min(SIDEBAR_MAX_W);
+    if limit >= SIDEBAR_MIN_W {
+        limit.floor()
+    } else {
+        // Narrower than SIDEBAR_MIN_W + SIDEBAR_MIN_FRAME_W (e.g. a 480 pt window, or a pinned
+        // vertical tab rail beside notes): hold SIDEBAR_MIN_W while it leaves at least half the
+        // remaining width for the frame, else split the remaining width so the frame stays open.
+        SIDEBAR_MIN_W.min((room * 0.5).floor().max(0.0))
+    }
+}
+
+/// The left sidebar's effective width for a preferred width inside `window_w` and `right_w`.
+pub fn sidebar_w_in(preferred: f32, window_w: f32, right_w: f32) -> f32 {
+    clamp_sidebar_w(preferred).min(sidebar_max_w(window_w, right_w))
+}
 /// The frame's corners (OpenCode's session frame).
 const FRAME_RADIUS: f32 = 10.0;
 /// Tabular figures, so a page number or a zoom that changes keeps its width.
@@ -189,31 +231,48 @@ static CHEVRON_UP: Icon = Icon { name: "chevron-up", view: 16.0, body: r#"<path 
 /// The viewer's size in a window `window` points large, before anything is laid out: what the
 /// first page renders for while the window is made (`tests::the_viewport_guess_is_the_layout`).
 pub fn viewport_in(window: (f32, f32), sidebar: bool, row: bool, large_icons: bool) -> [f32; 2] {
-    let side = if sidebar { SIDEBAR_W + INSET } else { 2.0 * INSET };
+    viewport_in_scaled(window, sidebar, row, large_icons, 1.0)
+}
+
+pub fn viewport_in_scaled(window: (f32, f32), sidebar: bool, row: bool, large_icons: bool, text_scale: f32) -> [f32; 2] {
+    viewport_in_with(window, sidebar.then(|| sidebar_w_in(SIDEBAR_W, window.0, 0.0)), row, large_icons, text_scale)
+}
+
+/// Like `viewport_in_scaled`, for an already-clamped left sidebar width (`None` when closed).
+pub fn viewport_in_with(window: (f32, f32), sidebar_w: Option<f32>, row: bool, large_icons: bool, text_scale: f32) -> [f32; 2] {
+    let side = sidebar_w.map_or(2.0 * INSET, |w| w + INSET);
     let row = if row { ROW_H } else { 0.0 };
-    [window.0 - side, window.1 - TITLEBAR_H - INSET - toolbar_h(large_icons) - row - INSET]
+    [window.0 - side, window.1 - titlebar_h(text_scale) - INSET - toolbar_h(large_icons) - row - INSET]
 }
 
 /// The viewport's layout report arrives a frame after a window resize. The ordinary
 /// reader has fixed chrome, so commit its new pane sizes before that frame paints
 /// (the same mount phase as the presentation stage). Wrapping rows need measurement.
-fn resize(s: &App, window: (f32, f32), sidebar: bool, right_width: f32) -> Option<El> {
+fn resize(s: &App, window: (f32, f32), sidebar: bool, right_width: f32, col_h: f32) -> Option<El> {
+    let canvas = canvas_for(s, window, sidebar, right_width, col_h)?;
+    Some(el().key("canvas-resize").absolute(0.0, 0.0).size(0.0, 0.0).on_mount(move |s: &mut App, tx: &mut Tx| {
+        s.canvas = canvas;
+        crate::split::arrange_with_scale(s, Some(tx.scale()));
+    }))
+}
+
+/// The pages' new size in a window `window` large, when the fixed chrome says it changed.
+fn canvas_for(s: &App, window: (f32, f32), sidebar: bool, right_width: f32, col_h: f32) -> Option<[f32; 2]> {
     let tab = s.tab()?;
     if s.canvas[0] <= 0.0 || tab.doc.is_none() || tab.reading.on {
         return None;
     }
-    let mut canvas = viewport_in(window, sidebar, false, s.large_icons);
+    let side = sidebar.then(|| sidebar_w_in(s.sidebar_w, window.0, right_width));
+    let mut canvas = viewport_in_with(window, side, false, s.large_icons, s.observed_text_scale.get());
     canvas[0] -= (right_width - INSET).max(0.0);
+    canvas[1] -= crate::edit::markups_list::effective_height(s, col_h);
     if (canvas[0] - s.canvas[0]).abs() <= 0.5 && (canvas[1] - s.canvas[1]).abs() <= 0.5 {
         return None;
     }
-    if canvas[0] <= 0.0 || canvas[1] <= 0.0 || s.edit.cr.on || crate::scan::shown(s) || crate::ocr::web_prompt(s).is_some() {
+    if canvas[0] <= 0.0 || canvas[1] <= 0.0 || s.edit.cr.on || crate::scan::shown(s) || crate::overlay::active(s) || crate::ocr::web_prompt(s).is_some() {
         return None;
     }
-    Some(el().key("canvas-resize").absolute(0.0, 0.0).size(0.0, 0.0).on_mount(move |s: &mut App, _: &mut Tx| {
-        s.canvas = canvas;
-        crate::split::arrange(s);
-    }))
+    Some(canvas)
 }
 
 /// The row a mode puts under the toolbar (Crop's, scanning's), its hairline included.
@@ -294,8 +353,27 @@ pub fn full_strip_w(tabs: usize) -> f32 {
 /// Wayland), and empty space moves the window (a double click zooms it per the system setting);
 /// its `TabStrip` shares `strip_w` between the tabs, then scrolls, reorders by drag and closes
 /// with a middle click. A right-click opens the tab's menu.
-pub fn tab_bar(s: &App, k: &Kit, insets: rune::ChromeInsets, strip_w: Option<f32>) -> El {
-    let c = &k.c;
+/// Kit used by the horizontal `TabStrip` shell so its slots and scroll viewport span the full
+/// titlebar height (clickable/draggable from `y = 0`) while each tab paints its own calm 28 pt
+/// visual pill inset inside the slot.
+fn horizontal_tab_kit(dark: bool) -> &'static Kit {
+    static KITS: Kits = kits();
+    let srgb = rune::theme::blends_srgb();
+    let colour = crate::theme_color::chosen();
+    KITS[colour][dark as usize][srgb as usize].get_or_init(|| {
+        let mut k = kit(dark).clone();
+        k.c.pressed = Color::TRANSPARENT;
+        k.c.hover = Color::TRANSPARENT;
+        k.c.border_focus = Color::TRANSPARENT;
+        k.c.layer_02 = Color::TRANSPARENT;
+        k.c.layer_03 = Color::TRANSPARENT;
+        k.elevation.floating.clear();
+        k
+    })
+}
+
+/// Titlebar height, top row padding, leading padding, and visual 28 pt pill top inset.
+fn tab_bar_metrics(insets: rune::ChromeInsets, text_scale: f32) -> (f32, f32, f32, f32) {
     // Rune draws the window's caption buttons in this row (Windows, frameless Linux).
     let caption_row = cfg!(target_os = "windows") || (cfg!(target_os = "linux") && insets.height > 0.0);
     let (row_pad, leading_pad) = match () {
@@ -307,21 +385,37 @@ pub fn tab_bar(s: &App, k: &Kit, insets: rune::ChromeInsets, strip_w: Option<f32
         // Under a native frame (X11, KDE) the tabs sit centred in the band.
         _ => (0.0, 8.0),
     };
+    let bar_h = titlebar_h(text_scale);
+    let top_inset = row_pad + ((bar_h - row_pad - TAB_PILL_H) * 0.5).max(0.0);
+    (bar_h, row_pad, leading_pad, top_inset)
+}
+
+pub fn tab_bar(s: &App, k: &Kit, insets: rune::ChromeInsets, strip_w: Option<f32>) -> El {
+    let c = &k.c;
+    let (bar_h, row_pad, leading_pad, top_inset) = tab_bar_metrics(insets, s.observed_text_scale.get());
+    let horizontal_tabs = !s.tab_layout.vertical;
     let bar = WindowTitlebar::from_insets(insets)
         .key("tabs")
         // The same height under every frame, so the view below starts where `viewport_in` says.
-        .height(TITLEBAR_H)
-        .top_padding(row_pad)
+        .height(bar_h)
+        // Horizontal tabs extend their hit targets to `y = 0`; visual pills stay inset by `top_inset`.
+        .top_padding(if horizontal_tabs { 0.0 } else { row_pad })
         .leading_padding(leading_pad)
         // Right to left the tabs run from the right; the room for the window's own controls stays on their side.
         .direction(crate::i18n::direction())
         .fill(c.bg_deep);
     // The app's menu at the row's start on every OS, after the traffic lights on macOS (`menu::popup`).
-    let bar = bar.leading(crate::rail::leading(s, k, menu_button(s, k)));
+    let leading = crate::rail::leading(s, k, menu_button(s, k));
+    let leading = if horizontal_tabs && row_pad > 0.0 {
+        row().h_full().pt(row_pad).center_y().child(leading)
+    } else {
+        leading
+    };
+    let bar = bar.leading(leading);
     let bar = if s.tab_layout.vertical {
         bar.center(text(s.tab().map_or_else(String::new, |tab| tab.title.clone())).font(k.ty.ui_medium).color(c.text_base).truncate_middle())
     } else {
-        bar.tabs(strip(s, k, strip_w, false, false))
+        bar.tabs(horizontal_strip(s, k, strip_w, bar_h, row_pad, top_inset))
     };
     // A landmark, so F6 reaches it: the tab bar, the toolbar, the sidebar and the pages, top to
     // bottom as the window shows them (as a toolbar only Tab did).
@@ -343,6 +437,486 @@ fn distinct_title<'a>(title: &'a str, tabs: &[Tab], vertical: bool, width: f32) 
     title
 }
 
+fn tab_status(tab: &Tab) -> Option<TabItemStatus> {
+    match (&tab.doc, &tab.error) {
+        // A Start tab isn't opening anything.
+        _ if tab.start => None,
+        (_, Some(_)) => Some(TabItemStatus::Failed),
+        (None, None) => Some(TabItemStatus::Busy),
+        // Edited (rune-kit has no edited state yet: Unread's dot, said as "Edited").
+        _ if tab.edit.dirty() => Some(TabItemStatus::Unread),
+        _ => None,
+    }
+}
+
+fn tab_status_description(status: Option<TabItemStatus>) -> &'static str {
+    match status {
+        Some(TabItemStatus::Busy) => t::tab_opening(),
+        Some(TabItemStatus::Attention) => t::tab_attention(),
+        Some(TabItemStatus::Unread) => t::tab_edited(),
+        Some(TabItemStatus::Failed) => t::tab_failed(),
+        Some(TabItemStatus::Saved) => t::image_saved(),
+        None => "",
+    }
+}
+
+/// Top-edge-reaching `+` button for the horizontal tab bar: the hit target fills `bar_h` from
+/// `y = 0` while the visual 28×28 ghost button stays inset at `top_inset`.
+fn horizontal_new_tab_button(k: &Kit, bar_h: f32, top_inset: f32) -> El {
+    let c = &k.c;
+    let radius = k.radius.md;
+    let visual = row()
+        .key("new-tab-pill")
+        .pin(Some(0.0), Some(top_inset), Some(0.0), None)
+        .h(TAB_PILL_H)
+        .radius(radius)
+        .center()
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .child(
+            el().key("hover")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(radius)
+                .fill(c.hover)
+                .transition(rune::Transition::none())
+                .group_opacity(0.0, 1.0)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("press")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(radius)
+                .group_press()
+                .press_fill(c.pressed)
+                .a11y_hidden(),
+        )
+        .child(icon(&ic::PLUS, 16.0).color(c.icon_muted).group_color(c.icon_base).a11y_hidden());
+    IconButton::from_el(visual)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Large)
+        .height(bar_h)
+        .skin_with(|mut s| {
+            s.hover = Color::TRANSPARENT;
+            s.pressed = Color::TRANSPARENT;
+            s
+        })
+        .help(t::mobile_new_tab())
+        .shortcut(crate::keymap::label("new-tab"))
+        .on_press(|s: &mut App| s.new_start_tab(None))
+        .build(k)
+        .key("new-tab")
+        .hover_group_pointer()
+        .press_group()
+        .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+        .no_focus_ring()
+        .preserve_focus_on_press(true)
+}
+
+/// Visual 28 pt horizontal tab pill pinned at `top_inset` inside a full-height `t-{id}` slot so
+/// clicks, hover, middle-clicks, context menus and drag-reorder work from the top edge (`y = 0`)
+/// without altering the calm 28 pt pill appearance.
+#[allow(clippy::too_many_arguments)]
+fn horizontal_tab_pill(
+    tab_id: u64,
+    label: &str,
+    status: Option<TabItemStatus>,
+    density: TabDensity,
+    active: bool,
+    grouped: bool,
+    in_pair: bool,
+    lifted: bool,
+    torn: bool,
+    drop_target: bool,
+    touch: bool,
+    group_accent: Option<Color>,
+    audio_mark: Option<El>,
+    agent_mark: Option<El>,
+    top_inset: f32,
+    lock_w: f32,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let radius = k.radius.md;
+    let icon_only = density == TabDensity::IconOnly;
+    let touch = touch && !icon_only;
+    let dotted = matches!(status, Some(TabItemStatus::Attention | TabItemStatus::Unread | TabItemStatus::Failed));
+    let busy = status == Some(TabItemStatus::Busy);
+    let overlay = if active || lifted {
+        c.pressed
+    } else if grouped {
+        c.hover
+    } else {
+        Color::TRANSPARENT
+    };
+    let mut pill = row()
+        .key("tab-pill")
+        .pin(Some(0.0), Some(top_inset), Some(0.0), None)
+        .h(TAB_PILL_H)
+        .radius(radius)
+        .center_y()
+        .focus_ring(2.0, -2.0, c.border_focus);
+    pill = if lifted {
+        let p = pill
+            .fill(c.bg_deep)
+            .child(el().key("ground").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(radius).fill(overlay).a11y_hidden());
+        if torn { k.elevate(p, &k.elevation.floating) } else { p }
+    } else {
+        pill.fill(overlay)
+    };
+    if !active && !lifted && !grouped {
+        pill = pill.child(
+            el().key("hover-wash")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(radius)
+                .fill(c.hover)
+                .transition(rune::Transition::none())
+                .group_opacity(0.0, 1.0)
+                .a11y_hidden(),
+        );
+    }
+    if drop_target {
+        pill = pill.border(1.0, c.border_focus);
+    }
+    pill = if icon_only { pill.justify_center() } else { pill.px(6.0).gap(6.0) };
+
+    // Leading mark (16 pt icon, agent activity grid, or transparent spacer under the clickable audio button).
+    let lead_el = if icon_only && busy {
+        row().key("avatar").size(16.0, 16.0).a11y_hidden()
+    } else {
+        let mark = match (&audio_mark, agent_mark) {
+            (Some(_), _) => el().size(16.0, 16.0),
+            (None, Some(m)) => m,
+            (None, None) => icon(if in_pair { &ic::SPLIT } else { &ic::FILE_DOCUMENT }, 16.0)
+                .key("icon")
+                .color(if active { c.icon_base } else { c.icon_muted }),
+        };
+        if icon_only && dotted {
+            let dot_c = match status {
+                Some(TabItemStatus::Attention) => c.warning.fg,
+                Some(TabItemStatus::Failed) => c.danger.fg,
+                _ => c.bg_accent,
+            };
+            let cut = row().key("mark").size(16.0, 16.0).center().cutout_circle([16.0, 0.0], 4.0, 5.0).child(mark);
+            row().key("avatar").size(16.0, 16.0).center().child(cut).a11y_hidden().child(
+                el().key("badge").absolute(13.0, -3.0).size(6.0, 6.0).radius(3.0).fill(dot_c),
+            )
+        } else {
+            row().key("avatar").size(16.0, 16.0).center().child(mark).a11y_hidden()
+        }
+    };
+    pill = pill.child(lead_el);
+
+    // Title (matches rune-kit's horizontal TabStrip fade and hover behaviour).
+    if !icon_only {
+        let font = TextStyle { weight: k.ty.ui_medium.weight, tracking: 0.0, ..k.ty.ui_compact };
+        let ink = if active { c.text_base } else { c.text_faint };
+        let make_label = || {
+            text(label.to_owned())
+                .key("label")
+                .font(font)
+                .color(ink)
+                .grow(1.0)
+                .shrink()
+                .a11y_hidden()
+                .isolate(0..label.len(), Direction::Auto)
+        };
+        let slot_at_rest = status.is_some() || touch;
+        let room = 4.0 + 20.0 * if touch && status.is_some() { 2.0 } else { 1.0 };
+        let fade = 16.0;
+        let fade_em = fade / font.size;
+        let title_el = if density == TabDensity::Compact {
+            if slot_at_rest {
+                row().key("title").grow(1.0).shrink().min_w(0.0).child(
+                    make_label().truncate_fade_width(0.0).opacity(0.0).transition(rune::Transition::none()),
+                )
+            } else {
+                row().key("title").grow(1.0).shrink().min_w(0.0).mr(4.0).child(
+                    make_label().truncate_fade_width(fade_em).transition(rune::Transition::none()).group_opacity(1.0, 0.0),
+                )
+            }
+        } else if slot_at_rest {
+            row().key("title").grow(1.0).shrink().min_w(0.0).mr(room).clip_fade_x_linear(0.0, fade).child(
+                make_label().truncate_fade_width(0.0),
+            )
+        } else {
+            let rest = row().key("rest").grow(1.0).shrink().min_w(0.0).mr(4.0).child(
+                make_label().truncate_fade_width(fade_em).transition(rune::Transition::none()).group_opacity(1.0, 0.0),
+            );
+            let hovered = row()
+                .key("hovered")
+                .pin(Some(0.0), Some(0.0), Some(24.0), Some(0.0))
+                .clip_fade_x_linear(0.0, fade)
+                .transition(rune::Transition::none())
+                .group_opacity(0.0, 1.0)
+                .child(make_label().truncate_fade_width(0.0));
+            row().key("title").grow(1.0).shrink().min_w(0.0).child(rest).child(hovered)
+        };
+        pill = pill.child(title_el);
+    }
+
+    // Status mark + hover-revealed close button (`×`), matching `rune-kit`'s 20 pt trailing slot.
+    let show_close = !(icon_only && !active);
+    let mark = match status {
+        Some(TabItemStatus::Busy) => Some(rune_kit::Spinner::new().size(14.0).color(if k.dark { c.icon_base } else { c.icon_muted }).build(k)),
+        Some(s) if !icon_only => {
+            let dot_c = match s {
+                TabItemStatus::Attention => c.warning.fg,
+                TabItemStatus::Failed => c.danger.fg,
+                _ => c.bg_accent,
+            };
+            Some(el().size(7.0, 7.0).radius(3.5).fill(dot_c))
+        }
+        _ => None,
+    };
+    if mark.is_some() || show_close {
+        let side = 20.0;
+        let slot_top = (TAB_PILL_H - side) * 0.5;
+        let painted = touch || (status.is_some() && !(icon_only && !busy));
+        let hover_overlay = (overlay == Color::TRANSPARENT).then_some(c.hover);
+        let mut slot = row().key("status").size(side, side).center();
+        let ground = |key: &'static str, fill: Color| {
+            el().key(key)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(fill)
+                .transition(rune::Transition::none())
+                .group_opacity(0.0, 1.0)
+                .a11y_hidden()
+        };
+        if painted {
+            slot = slot
+                .fill(c.bg_deep)
+                .child(el().key("ground").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(overlay).a11y_hidden());
+        } else {
+            slot = slot.child(ground("ground-base", c.bg_deep));
+            if hover_overlay.is_none() {
+                slot = slot.child(ground("ground-rest", overlay));
+            }
+        }
+        if let Some(over) = hover_overlay {
+            slot = slot.child(ground("ground-hover", over));
+        }
+        if let Some(m) = mark {
+            let keep = icon_only && busy && !active;
+            let m = row().key("status-mark").size(side, side).absolute(0.0, 0.0).center().child(m).a11y_hidden();
+            slot = slot.child(if touch && show_close {
+                m.absolute(4.0 - side, 0.0)
+            } else if show_close && !keep {
+                m.transition(rune::Transition::none()).group_opacity(1.0, 0.0)
+            } else {
+                m
+            });
+        }
+        if show_close {
+            let button = IconButton::new(k.glyph.close)
+                .control_size(ControlSize::Small)
+                .variant(IconButtonVariant::GhostMuted)
+                .label(t::close_tab())
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    if lock_w > 0.0 {
+                        s.tab_drag.width_lock = Some(lock_w);
+                    }
+                    s.close_tab_id(tab_id);
+                    s.flush_quit(tx);
+                })
+                .build(k)
+                .key(format!("tab-close-{tab_id}"))
+                .focusable(false)
+                .no_focus_ring();
+            let close = row().key("close").absolute(0.0, 0.0).instant_changes().child(button);
+            slot = slot.child(if touch { close } else { close.transition(rune::Transition::none()).group_opacity(0.0, 1.0) });
+        }
+        if icon_only {
+            let wrap = row().key("status-center").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(slot);
+            pill = pill.child(if !busy { wrap.transition(rune::Transition::none()).group_opacity(0.0, 1.0) } else { wrap });
+        } else {
+            pill = pill.child(slot.pin(None, Some(slot_top), Some(4.0), None));
+        }
+    }
+
+    if let Some(mark) = audio_mark {
+        pill = pill.child(tab_audio_button(mark, density, k));
+    }
+    if let Some(accent) = group_accent {
+        pill = pill.child(el().key("group-accent").pin(Some(4.0), None, Some(4.0), Some(0.0)).h(2.0).radius(1.0).fill(accent).a11y_hidden());
+    }
+    pill
+}
+
+/// Width to lock horizontal tabs at when closing one from the pointer (matches `TabOverflow::HORIZONTAL_DEFAULT`).
+fn horizontal_close_lock_width(s: &App, strip_w: Option<f32>, group_headers_w: f32) -> f32 {
+    if let Some(lock) = s.tab_drag.width_lock {
+        return lock;
+    }
+    let visible = s.tabs.iter().filter(|t| !s.tab_groups.iter().any(|g| Some(g.id) == t.group && g.collapsed)).count();
+    if visible == 0 {
+        return 0.0;
+    }
+    let Some(vw) = strip_w else { return 224.0 };
+    let taken = TAB_PILL_H + 6.0 + group_headers_w;
+    let gaps = visible.saturating_sub(1) as f32 * 6.0;
+    ((vw - taken - gaps) / visible as f32).clamp(28.0, 224.0)
+}
+
+fn horizontal_strip(s: &App, k: &Kit, strip_w: Option<f32>, bar_h: f32, row_pad: f32, top_inset: f32) -> El {
+    let c = &k.c;
+    let tab_kit = horizontal_tab_kit(k.dark);
+    let ids: Vec<String> = s.tabs.iter().map(|t| t.id.to_string()).collect();
+    let active_id = s.tabs.get(s.active).map(|t| t.id);
+    let active = active_id.map(|id| id.to_string());
+    // A split's other pane: its tab drawn as hovered, next to the focused one (one group).
+    let paired = crate::split::other(s).map(|(i, _)| s.tabs[i].id).filter(|id| Some(*id) != active_id);
+    let (headers, group_headers_w) = crate::rail::headers(s, k, false, false, row_pad);
+    let lock_w = horizontal_close_lock_width(s, strip_w, group_headers_w);
+    let touch = s.hover_none.get();
+    let sep_color = if k.dark { c.layer_02 } else { c.layer_03 };
+    let dragging_group = s.tab_drag.dragging_group().and_then(|g| g.parse::<u64>().ok());
+
+    let mut prev_was_tab = false;
+    let mut prev_group: Option<u64> = None;
+    let mut prev_visible_tab: Option<(u64, bool)> = None;
+    let items: Vec<TabItem<'_, App>> = s.tabs.iter().enumerate().zip(&ids).map(|((idx, tab), id)| {
+        let status = tab_status(tab);
+        let tab_id = tab.id;
+        let is_active = active_id == Some(tab_id);
+        let grouped = paired == Some(tab_id);
+        let in_pair = grouped || (paired.is_some() && is_active);
+        let has_group_header = tab.group.is_some_and(|gid| prev_group != Some(gid) && s.tab_groups.iter().any(|g| g.id == gid));
+        prev_group = tab.group;
+        if has_group_header {
+            prev_was_tab = false;
+        }
+        let hidden = tab.group.is_some_and(|gid| s.tab_groups.iter().any(|g| g.id == gid && g.collapsed));
+        let sep_prev = if !hidden && prev_was_tab && !is_active {
+            prev_visible_tab.and_then(|(pid, p_active)| (!p_active).then_some(pid))
+        } else {
+            None
+        };
+        if !hidden {
+            prev_visible_tab = Some((tab_id, is_active));
+            prev_was_tab = true;
+        }
+        let lifted = s.tab_drag.dragging() == Some(idx) || (tab.group.is_some() && dragging_group == tab.group);
+        let torn = lifted && s.tab_drag.torn_out();
+        let drop_target = !s.tab_groups.is_empty() && s.rail.over_tab(tab_id);
+        let group_accent = tab
+            .group
+            .and_then(|gid| s.tab_groups.iter().find(|g| g.id == gid))
+            .map(|g| crate::groups::color(g.color, k.dark));
+        let audio_mark = crate::media::tab_mark(s, tab_id, k);
+        let agent_mark = crate::agents::view::tab_mark(s, tab_id, k);
+        let label = distinct_title(&tab.title, &s.tabs, false, s.tab_layout.width).to_owned();
+        let title_full = tab.title.clone();
+        let desc = tab_status_description(status);
+
+        TabItem::new(id.as_str(), "")
+            .avatar(el().size(0.0, 0.0))
+            .status(None)
+            .closable(false)
+            .drag_out(!s.tab_groups.is_empty())
+            .help(title_full.clone())
+            .decorate(move |e: El, density: TabDensity| {
+                let mut e = e
+                    .label(title_full)
+                    .description_static(desc)
+                    .on_middle_press(move |s: &mut App, tx: &mut Tx| {
+                        if lock_w > 0.0 {
+                            s.tab_drag.width_lock = Some(lock_w);
+                        }
+                        s.close_tab_id(tab_id);
+                        s.flush_quit(tx);
+                    })
+                    .on_secondary_press(move |s: &mut App, p: PointerPress, tx: &mut Tx| tab_menu(s, tab_id, p, tx));
+                e = crate::rail::decorate(s, e, tab_id, false, k);
+                if let Some(prev_id) = sep_prev {
+                    let line = el()
+                        .key("line")
+                        .absolute(0.0, 0.0)
+                        .size(1.5, 12.0)
+                        .radius(0.75)
+                        .fill(sep_color)
+                        .transition(rune::Transition::none())
+                        .group_opacity(1.0, 0.0);
+                    let around = el()
+                        .key("tab-separator")
+                        .pin(Some(-3.75), Some(top_inset + (TAB_PILL_H - 12.0) * 0.5), None, None)
+                        .size(0.0, 0.0)
+                        .a11y_hidden()
+                        .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+                        .group_opacity(1.0, 0.0)
+                        .hover_group_shared(format!("{STRIP}-list-hover-{prev_id}"))
+                        .transition(rune::Transition::none())
+                        .child(line);
+                    e = e.child(around);
+                }
+                e.child(horizontal_tab_pill(
+                    tab_id,
+                    &label,
+                    status,
+                    density,
+                    is_active,
+                    grouped,
+                    in_pair,
+                    lifted,
+                    torn,
+                    drop_target,
+                    touch,
+                    group_accent,
+                    audio_mark,
+                    agent_mark,
+                    top_inset,
+                    lock_w,
+                    k,
+                ))
+            })
+    }).collect();
+
+    let new_tab = horizontal_new_tab_button(k, bar_h, top_inset);
+    let words = TabWords { close: t::close_tab(), busy: t::tab_opening(), attention: t::tab_attention(), unread: t::tab_edited(), saved: t::image_saved(), failed: t::tab_failed() };
+    // While a tab or group is actively dragged, keep the outer strip ground transparent so
+    // rune-kit's full-height grounded wrapper does not paint opaque notches around our 28 pt
+    // rounded visual pill; at rest c.bg_deep backs ScrollOverflow's edge gradient.
+    let strip_fill = if s.tab_drag.dragging().is_some() || s.tab_drag.dragging_group().is_some() {
+        Color::TRANSPARENT
+    } else {
+        c.bg_deep
+    };
+    TabStrip::new(STRIP, TabOrientation::Horizontal)
+        .row_height(bar_h)
+        .groups(headers)
+        .on_group_press(|s: &mut App, id, _| {
+            if let Ok(id) = id.parse() { crate::groups::toggle_group(s, id); }
+        })
+        .on_group_reorder(|s: &mut App, r, _| {
+            if let Ok(id) = r.id.parse() { crate::groups::move_group(s, id, r.to); }
+        })
+        .tabs(items)
+        .active(active.as_deref())
+        .viewport_width(strip_w)
+        .fill(strip_fill)
+        .label(t::tabs())
+        .words(words)
+        .trailing_action(new_tab)
+        .drag_state(&s.tab_drag, |s: &mut App| &mut s.tab_drag)
+        // A tab pulled down over the pages' left or right third opens in a split there.
+        .tear_out(Some(rune_kit::shell::TearOutSpec::default()))
+        .on_tear_move(|s: &mut App, m: rune_kit::shell::TabTearMove, _tx: &mut Tx| crate::split::tear_move(s, m.window_point, m.torn))
+        .on_tear_out(|s: &mut App, t: rune_kit::shell::TabTearOut, _tx: &mut Tx| crate::split::tear_out(s, &t.id, t.window_point))
+        .on_select(|s: &mut App, id, _| {
+            if let Some(i) = s.tabs.iter().position(|t| t.id.to_string() == id) {
+                // A tab picked from Settings: back to the documents, that one.
+                crate::settings::close(s);
+                s.activate(i);
+            }
+        })
+        .on_close(|s: &mut App, id, tx| {
+            if let Ok(id) = id.parse() {
+                s.close_tab_id(id);
+                s.flush_quit(tx);
+            }
+        })
+        .on_reorder(|s: &mut App, r, _| s.move_tab(r.from, r.to))
+        .build(tab_kit)
+}
+
 pub(crate) fn strip(s: &App, k: &Kit, strip_w: Option<f32>, vertical: bool, compact: bool) -> El {
     let c = &k.c;
     let ids: Vec<String> = s.tabs.iter().map(|t| t.id.to_string()).collect();
@@ -351,15 +925,7 @@ pub(crate) fn strip(s: &App, k: &Kit, strip_w: Option<f32>, vertical: bool, comp
     let paired = crate::split::other(s).map(|(i, _)| s.tabs[i].id).filter(|id| Some(*id) != s.tab().map(|t| t.id));
     let hover = c.hover;
     let items = s.tabs.iter().zip(&ids).map(|(tab, id)| {
-        let status = match (&tab.doc, &tab.error) {
-            // A Start tab isn't opening anything.
-            _ if tab.start => None,
-            (_, Some(_)) => Some(TabItemStatus::Failed),
-            (None, None) => Some(TabItemStatus::Busy),
-            // Edited (rune-kit has no edited state yet: Unread's dot, said as "Edited").
-            _ if tab.edit.dirty() => Some(TabItemStatus::Unread),
-            _ => None,
-        };
+        let status = tab_status(tab);
         let tab_id = tab.id;
         let grouped = paired == Some(tab_id);
         let in_pair = grouped || (paired.is_some() && s.tab().is_some_and(|t| t.id == tab_id));
@@ -409,7 +975,7 @@ pub(crate) fn strip(s: &App, k: &Kit, strip_w: Option<f32>, vertical: bool, comp
     let words = TabWords { close: t::close_tab(), busy: t::tab_opening(), attention: t::tab_attention(), unread: t::tab_edited(), saved: t::image_saved(), failed: t::tab_failed() };
     let orientation = if vertical { TabOrientation::Vertical } else { TabOrientation::Horizontal };
     let strip = TabStrip::new(STRIP, orientation)
-        .groups(crate::rail::headers(s, k, vertical, compact))
+        .groups(crate::rail::headers(s, k, vertical, compact, 0.0).0)
         .on_group_press(|s: &mut App, id, _| {
             if let Ok(id) = id.parse() { crate::groups::toggle_group(s, id); }
         })
@@ -435,9 +1001,10 @@ pub(crate) fn strip(s: &App, k: &Kit, strip_w: Option<f32>, vertical: bool, comp
                 s.activate(i);
             }
         })
-        .on_close(|s: &mut App, id, _| {
+        .on_close(|s: &mut App, id, tx| {
             if let Ok(id) = id.parse() {
                 s.close_tab_id(id);
+                s.flush_quit(tx);
             }
         })
         .on_reorder(|s: &mut App, r, _| s.move_tab(r.from, r.to));
@@ -564,6 +1131,7 @@ fn tab_menu(s: &mut App, id: u64, p: PointerPress, _tx: &mut Tx) {
         for id in close {
             s.close_tab_id(id);
         }
+        s.flush_quit(tx);
     });
 }
 
@@ -607,7 +1175,11 @@ fn field(key: &'static str, edit: &rune::TextEdit, placeholder: &str, w: f32, k:
 /// The go-to-page field, "[ 12 ] of 340": in the toolbar, or a split pane's header.
 /// Focus leaving closes the field without committing; only Return commits (`commands::goto_typed`).
 pub fn goto_field(s: &App, k: &Kit, return_to: impl Into<String>) -> El {
-    let n = s.tab().map_or(0, |t| t.view.layout.len());
+    let n = if crate::overlay::active(s) {
+        crate::overlay::page_count(s)
+    } else {
+        s.tab().map_or(0, |t| t.view.layout.len())
+    };
     row()
         .center_y()
         .child(
@@ -669,7 +1241,11 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
         } else if s.goto_open {
             lead = lead.child(goto_field(s, k, "page"));
         } else {
-            let label = format!("{} / {n}", crate::reading::current_page(s).unwrap_or(tab.view.vis.current) + 1);
+            let label = if crate::overlay::active(s) {
+                format!("{} / {}", s.overlay.page + 1, crate::overlay::page_count(s))
+            } else {
+                format!("{} / {n}", crate::reading::current_page(s).unwrap_or(tab.view.vis.current) + 1)
+            };
             lead = lead.child(
                 Button::new(label.clone())
                     .variant(ButtonVariant::GhostMuted)
@@ -694,8 +1270,9 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
                     .key("signatures").preserve_focus_on_press(true),
             );
         }
-        // Reading mode, beside where the pages are.
-        if !narrow {
+        // Reading mode, beside where the pages are (hidden while the revision overlay replaces the pages).
+        let overlaying = crate::overlay::active(s);
+        if !narrow && !overlaying {
             lead = lead.child(crate::reading::view::toggle(s, tk, crate::tools::labels(s, tk)));
         }
         // Undo and Redo, each only while there's a step to take (no greyed-out buttons): with
@@ -723,21 +1300,42 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
         // Reading mode: no tools, no page layout or zoom: Aa, Find and ⋯.
         if reading {
             rest = Some(Vec::new());
+        } else if crate::overlay::active(s) {
+            group = Some(el().grow(1.0).key("overlay-tool-spacer"));
+            rest = Some(Vec::new());
         } else {
             let (g, r) = crate::tools::group(s, tk);
             group = Some(g);
             rest = Some(r);
         }
-        let pct = t::zoom_percent(format_args!("{:.0}", tab.view.zoom() * 100.0));
+        let pct = if crate::overlay::active(s) {
+            t::zoom_percent(format_args!("{}", (s.overlay.zoom * 100.0).round() as u32))
+        } else {
+            t::zoom_percent(format_args!("{:.0}", tab.view.user_zoom() * 100.0))
+        };
         if reading {
             trail = trail.child(crate::reading::view::aa_button(s, tk));
         } else {
         // Line width lives at the trailing end of the right spacer so toggling Draw doesn't slide
         // the tool group out from under the pointer.
-        width_btn = crate::edit::markup::width_button(s, tk);
-        trail = trail.child(crate::arrange::button(s, tk));
+        if !overlaying {
+            width_btn = crate::edit::markup::width_button(s, tk);
+            trail = trail.child(crate::arrange::button(s, tk));
+        }
         if !narrow {
-            trail = trail.child(tool(&ic::MINUS, t::zoom_out_help(), crate::keymap::label("zoom-out")).on_press(|s: &mut App| s.zoom_step(false)).build(tk).key("zoom-out").preserve_focus_on_press(true));
+            trail = trail.child(
+                tool(&ic::MINUS, t::zoom_out_help(), crate::keymap::label("zoom-out"))
+                    .on_press(|s: &mut App| {
+                        if crate::overlay::active(s) {
+                            crate::overlay::zoom_step(s, false);
+                        } else {
+                            s.zoom_step(false);
+                        }
+                    })
+                    .build(tk)
+                    .key("zoom-out")
+                    .preserve_focus_on_press(true),
+            );
         }
         trail = trail
             .child(
@@ -752,22 +1350,36 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
                     .key("zoom").preserve_focus_on_press(true)
                     .min_w(56.0),
             )
-            .children((!narrow).then(|| tool(&ic::PLUS, t::zoom_in_help(), crate::keymap::label("zoom-in")).on_press(|s: &mut App| s.zoom_step(true)).build(tk).key("zoom-in").preserve_focus_on_press(true)));
-        }
-        trail = trail
-            .child(
-                tool(&ic::MAGNIFYING_GLASS, t::find(), crate::keymap::label("find"))
-                    .pressed(s.search_open)
-                    .on_press(|s: &mut App, tx: &mut Tx| {
-                        if s.search_open {
-                            crate::commands::close_search(s);
+            .children((!narrow).then(|| {
+                tool(&ic::PLUS, t::zoom_in_help(), crate::keymap::label("zoom-in"))
+                    .on_press(|s: &mut App| {
+                        if crate::overlay::active(s) {
+                            crate::overlay::zoom_step(s, true);
                         } else {
-                            crate::commands::open_search(s, tx);
+                            s.zoom_step(true);
                         }
                     })
                     .build(tk)
-                    .key("find").preserve_focus_on_press(true),
-            );
+                    .key("zoom-in")
+                    .preserve_focus_on_press(true)
+            }));
+        }
+        if !overlaying {
+            trail = trail
+                .child(
+                    tool(&ic::MAGNIFYING_GLASS, t::find(), crate::keymap::label("find"))
+                        .pressed(s.search_open)
+                        .on_press(|s: &mut App, tx: &mut Tx| {
+                            if s.search_open {
+                                crate::commands::close_search(s);
+                            } else {
+                                crate::commands::open_search(s, tx);
+                            }
+                        })
+                        .build(tk)
+                        .key("find").preserve_focus_on_press(true),
+                );
+        }
         // Notes, with how many there are; the list opens only when asked for.
         if !reading && !narrow {
             let n = crate::edit::notes::count(s);
@@ -853,20 +1465,36 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
 fn zoom_menu(s: &mut App, _tx: &mut Tx) {
     use crate::own_menu::{At, Item, Rows};
     let Some(tab) = s.tab() else { return };
-    let z = (tab.view.zoom() * 100.0).round() as u32;
+    let overlaying = crate::overlay::active(s);
+    let z = if overlaying { (s.overlay.zoom * 100.0).round() as u32 } else { (tab.view.user_zoom() * 100.0).round() as u32 };
+    let fit = if overlaying { Fit::None } else { tab.view.fit };
     let mut rows = Rows::new()
-        .item(Item::new("width", t::fit_width()).checked(tab.view.fit == Fit::Width).shortcut_of("fit-width"))
-        .item(Item::new("page", t::fit_page()).checked(tab.view.fit == Fit::Page).shortcut_of("fit-page"))
+        .item(Item::new("width", t::fit_width()).checked(fit == Fit::Width).shortcut_of("fit-width"))
+        .item(Item::new("page", t::fit_page()).checked(fit == Fit::Page).shortcut_of("fit-page"))
         .group();
     for p in [50, 75, 100, 125, 150, 200, 400] {
-        rows = rows.item(Item::new(p.to_string(), t::zoom_percent(p)).checked(tab.view.fit == Fit::None && z == p));
+        rows = rows.item(Item::new(p.to_string(), t::zoom_percent(p)).checked(fit == Fit::None && z == p));
     }
-    crate::own_menu::open(s, t::zoom(), rows.done(), At::Under("zoom".into()), |s, picked, _| match picked {
-        "width" => s.fit(Fit::Width),
-        "page" => s.fit(Fit::Page),
-        p => {
-            if let Ok(p) = p.parse::<f32>() {
-                s.set_zoom(p / 100.0, None);
+    crate::own_menu::open(s, t::zoom(), rows.done(), At::Under("zoom".into()), |s, picked, _| {
+        if crate::overlay::active(s) {
+            match picked {
+                "width" => crate::overlay::fit(s, true),
+                "page" => crate::overlay::fit(s, false),
+                p => {
+                    if let Ok(p) = p.parse::<f32>() {
+                        crate::overlay::set_zoom(s, p / 100.0);
+                    }
+                }
+            }
+        } else {
+            match picked {
+                "width" => s.fit(Fit::Width),
+                "page" => s.fit(Fit::Page),
+                p => {
+                    if let Ok(p) = p.parse::<f32>() {
+                        s.set_zoom(p / 100.0, None);
+                    }
+                }
             }
         }
     });
@@ -881,12 +1509,12 @@ const SELECTION: [&[&str]; 4] = [&["copy", "copy-as-markdown"], &["highlight", "
 /// selection's commands (`SELECTION`, Highlight's colours beside it), else Edit text where it was
 /// pressed (`local`, the view point), Select all and the fits.
 pub fn page_menu_at(s: &mut App, local: (f32, f32), x: f32, y: f32, _tx: &mut Tx) {
-    let on_page = s.tab().and_then(|tab| {
+    let Some(tab) = s.tab().filter(|t| !t.start && t.error.is_none() && t.doc.is_some() && !t.view.layout.is_empty()) else { return };
+    let on_page = {
         let l = &tab.view.layout;
         let (page, pt) = l.to_page(reader_core::Point::new(tab.view.scroll[0] + local.0, tab.view.scroll[1] + local.1));
-        let sz = l.sizes.get(page)?;
-        (pt.x >= 0.0 && pt.y >= 0.0 && pt.x <= sz.w && pt.y <= sz.h).then_some((page, [pt.x as f64, pt.y as f64]))
-    });
+        l.sizes.get(page).filter(|sz| pt.x >= 0.0 && pt.y >= 0.0 && pt.x <= sz.w && pt.y <= sz.h).map(|_| (page, [pt.x as f64, pt.y as f64]))
+    };
     open_page_menu(s, crate::own_menu::At::Point(x, y), on_page);
 }
 
@@ -902,7 +1530,7 @@ pub fn selection_menu(s: &mut App, _tx: &mut Tx) {
 /// embedded page images are hit-tested for Copy image / Save image….
 fn open_page_menu(s: &mut App, at: crate::own_menu::At, edit_at: Option<(usize, [f64; 2])>) {
     use crate::own_menu::{Item, Rows};
-    if !s.tab().is_some_and(|tab| tab.doc.is_some()) {
+    if !s.tab().is_some_and(|tab| !tab.start && tab.error.is_none() && tab.doc.is_some() && !tab.view.layout.is_empty()) {
         return;
     }
     let selected = crate::export::has_selection(s);
@@ -957,6 +1585,7 @@ fn open_page_menu(s: &mut App, at: crate::own_menu::At, edit_at: Option<(usize, 
                 .item(Item::new("copy-image", t::image_copy()).icon(&ic::COPY))
                 .item(Item::new("save-image", t::image_save()).icon(&ic::DOWNLOAD));
         }
+        let table = !selected && edit_at.is_some_and(|(page, pt)| crate::edit::elements::table_offered(s, page, pt));
         // Changing the page's own text, from where people look for it: on the text itself.
         let editable = edit_at.is_some() && crate::commands::by_id("edit-text").is_some_and(|c| c.is_enabled(s));
         // An image copied here goes where the page was pressed (edit/picture.rs).
@@ -967,6 +1596,8 @@ fn open_page_menu(s: &mut App, at: crate::own_menu::At, edit_at: Option<(usize, 
             .item_if(paste, Item::new("paste-image", t::paste()).icon(&ic::PHOTO))
             .item_if(has_synctex, Item::new("synctex-inverse", t::synctex_jump_to_source()).icon(&ic::CODE))
             .item_if(editable, Item::new("edit-text-here", t::markup_edit_text()).icon(&crate::edit::text_edit::ICON).shortcut_of("edit-text"))
+            .item_if(editable && image_hit.is_some(), Item::new("edit-image", t::edit_image()).icon(&ic::PHOTO))
+            .item_if(editable && table, Item::new("edit-table", t::edit_table()).icon(&crate::edit::table_edit::ICON))
             .item(Item::new("take-snapshot", t::take_snapshot()).icon(&crate::tools::SNAPSHOT).shortcut_of("take-snapshot"))
             .group()
             .item(Item::new("select-all", t::select_all()).shortcut_of("select-all"))
@@ -1007,6 +1638,16 @@ fn open_page_menu(s: &mut App, at: crate::own_menu::At, edit_at: Option<(usize, 
             "edit-text-here" => {
                 if let Some((page, pt)) = edit_at {
                     crate::edit::markup::edit_text_at(s, page, pt);
+                }
+            }
+            "edit-image" => {
+                if let Some((page, pt)) = edit_at {
+                    crate::edit::elements::edit_image_at(s, page, pt);
+                }
+            }
+            "edit-table" => {
+                if let Some((page, pt)) = edit_at {
+                    crate::edit::elements::edit_table_at(s, page, pt);
                 }
             }
             c if c.starts_with("colour-") => {
@@ -1164,7 +1805,7 @@ pub fn pills(notes: &[String], below: Vec<El>, foot: f32, k: &Kit) -> Option<El>
 /// A note's pill: its words, small and muted, on the base, a capsule at least 24 pt high.
 pub fn note(key: String, words: &str, k: &Kit) -> El {
     let c = &k.c;
-    row().key(key).min_h(24.0).py(4.0).px(10.0).radius(12.0).center().shrink().min_w(0.0).fill(c.bg_base).child(text(words.to_string()).font(k.ty.small_medium).color(c.text_muted).wrap().align(rune::Align::Center).shrink().min_w(0.0))
+    row().key(key).min_h(24.0).py(4.0).px(10.0).radius(12.0).center().shrink().min_w(0.0).fill(c.bg_base).child(text(words.to_string()).font(k.ty.small_medium).color(c.text_muted).wrap_anywhere().align(rune::Align::Center).shrink().min_w(0.0))
 }
 
 /// An error about a field or an object, under it (DESIGN.md: errors): the warning circle and the
@@ -1178,7 +1819,7 @@ pub fn inline_error(key: &str, words: String, k: &Kit) -> El {
         // Center the 14 pt icon on the first 12 pt line, even when the message wraps.
         .items_start()
         .child(icon(&ic::CIRCLE_EXCLAMATION, 14.0).color(c.danger.fg))
-        .child(text(words).font(k.ty.small).color(c.danger.fg).wrap().shrink().min_w(0.0).mt(1.0))
+        .child(text(words).font(k.ty.small).color(c.danger.fg).wrap_anywhere().shrink().min_w(0.0).mt(1.0))
 }
 
 /// The last edit that failed atop a sidebar panel (Pages, Outline): the error's words and sign
@@ -1226,9 +1867,9 @@ pub struct Details {
 /// works or what it's about goes, so it has no countdown line.
 pub fn error_pill(f: Failed, k: &Kit) -> El {
     let c = &k.c;
-    let mut words = col().shrink().min_w(0.0).py(5.0).gap(2.0).child(text(f.title).font(k.ty.small_medium).color(c.text_base).wrap());
+    let mut words = col().shrink().min_w(0.0).py(5.0).gap(2.0).child(text(f.title).font(k.ty.small_medium).color(c.text_base).wrap_anywhere().min_w(0.0));
     if let Some(about) = f.about {
-        words = words.child(text(about).font(k.ty.small).color(c.text_muted).wrap());
+        words = words.child(text(about).font(k.ty.small).color(c.text_muted).wrap_anywhere().min_w(0.0));
     }
     let mut details = None;
     if let Some(Details { why, shown, toggle }) = f.details {
@@ -1343,6 +1984,130 @@ pub fn gotor_pill(s: &App, k: &Kit) -> Option<El> {
     Some(error_pill(Failed { key: "gotor-error", title, about: None, fix, details: None, close: crate::nav::dismiss_gotor_notice }, k))
 }
 
+/// Cut a long file name or path in the middle with `…` so both ends stay readable (DESIGN.md).
+pub fn ellipsize_middle(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars < 2 {
+        return String::new();
+    }
+    let keep = max_chars - 1;
+    let head = keep.div_ceil(2);
+    let tail = keep / 2;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(count.saturating_sub(tail)).collect();
+    format!("{start}…{end}")
+}
+
+fn dialog_padding(k: &Kit) -> f32 {
+    let dm = k.metrics.dialog.unwrap_or_else(|| rune_kit::DialogMetrics::kit(k));
+    if dm.padding.is_finite() { dm.padding.max(0.0) } else { 0.0 }
+}
+
+/// Dialog header matching `rune_kit::Dialog`'s built-in header, with `wrap_anywhere` on both
+/// title and description so long unbroken filenames, paths, and hostnames stay inside the card.
+fn dialog_header(title: &str, description: Option<&str>, close: Option<El>, k: &Kit) -> El {
+    let dm = k.metrics.dialog.unwrap_or_else(|| rune_kit::DialogMetrics::kit(k));
+    let padding = dialog_padding(k);
+    let title_font = dm.title.unwrap_or_else(|| {
+        if description.is_some() {
+            TextStyle { size: k.text_size(15.0), tracking: k.text_size(-0.13), ..k.ty.ui_medium }.lh(k.text_size(20.0))
+        } else {
+            k.ty.ui_medium.lh(k.text_size(16.0))
+        }
+    });
+    let mut head = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(text(title.to_string()).font(title_font).color(k.c.text_base).wrap_anywhere().w_full().min_w(0.0));
+    if let Some(desc) = description {
+        head = head.child(text(desc.to_string()).font(k.ty.ui.lh(k.text_size(20.0))).color(k.c.text_muted).wrap_anywhere().w_full().min_w(0.0));
+    }
+    let mut header = row().key("header").w_full().padding(padding).items_start().child(head);
+    if let Some(dismiss) = close {
+        header = header.gap(8.0).child(dismiss);
+    }
+    header
+}
+
+/// Pinned divider footer matching `rune_kit::Dialog::footer`, placed inside `body` beside
+/// `dialog_header` and a shrinking scroll column so header and footer never overlap on short
+/// viewports.
+pub fn dialog_footer(footer: El, k: &Kit) -> El {
+    row()
+        .key("footer")
+        .w_full()
+        .padding(dialog_padding(k))
+        .items_center()
+        .justify_end()
+        .border_sides([k.metrics.divider_thickness.filter(|t| t.is_finite()).map_or(1.0, |t| t.max(0.0)), 0.0, 0.0, 0.0], k.c.border_base)
+        .child(footer)
+}
+
+/// A `rune_kit::Dialog` without a header close button whose title and description wrap long
+/// unbroken tokens inside the card while preserving `Dialog`'s accessible name and description.
+/// Callers must not chain `.header(true)`, `.description(...)`, `.body_scrollable(true)`,
+/// `.body_padded(true)`, or `.footer(...)` on the returned builder (use an inner shrinking scroll
+/// column and [`dialog_footer`] instead).
+pub fn dialog(key: impl Into<String>, title: impl Into<String>, description: Option<String>, k: &Kit) -> rune_kit::Dialog {
+    let title = title.into();
+    let header = dialog_header(&title, description.as_deref(), None, k);
+    let mut d = rune_kit::Dialog::new(key, title).header(false).close_button(false);
+    if let Some(desc) = description {
+        d = d.description(desc);
+    }
+    d.child(header)
+}
+
+/// A `rune_kit::Dialog` with a header close button whose title and description wrap long unbroken
+/// tokens inside the card while preserving `Dialog`'s accessible name, description, and dismiss
+/// behaviour. Do not chain `.close_disabled(...)` or the header/body/footer setters listed on
+/// [`dialog`] on the returned builder.
+pub fn dialog_closable<S: 'static>(
+    key: impl Into<String>,
+    title: impl Into<String>,
+    description: Option<String>,
+    close_label: impl Into<String>,
+    on_close: impl Fn(&mut S) + Clone + 'static,
+    k: &Kit,
+) -> rune_kit::Dialog {
+    let title = title.into();
+    let raw_label = close_label.into();
+    let close_label = if raw_label.trim().is_empty() {
+        rune::labels::label(rune::Label::Close)
+    } else {
+        raw_label
+    };
+    let dm = k.metrics.dialog.unwrap_or_else(|| rune_kit::DialogMetrics::kit(k));
+    let close_size = dm.close_button_size.unwrap_or(ControlSize::Regular);
+    let use_icon_button_metrics = dm.close_button_size.is_some() || k.metrics.icon_button.is_some();
+    let mut dismiss = IconButton::new(k.glyph.close)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(close_size)
+        .label(close_label.clone())
+        .on_press(on_close.clone())
+        .build(k)
+        .key("close");
+    if !use_icon_button_metrics {
+        let side = k.text_size(20.0);
+        dismiss = dismiss.size(side, side).mt(-2.0).mr(-2.0);
+    }
+    let header = dialog_header(&title, description.as_deref(), Some(dismiss), k);
+    let mut d = rune_kit::Dialog::new(key, title)
+        .header(false)
+        .close_button(false)
+        .close_label(close_label)
+        .on_close(on_close);
+    if let Some(desc) = description {
+        d = d.description(desc);
+    }
+    d.child(header)
+}
+
 /// A document link's next step, asked in a dialog: open a file outside this document's folder,
 /// its path under the question cut in the middle; or, where files have no folders (the browser),
 /// choose the file it names.
@@ -1364,7 +2129,7 @@ pub fn gotor_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }
         PendingGoToR::PickSandboxed { file_name, relative_hint, .. } => {
             let name = if relative_hint.is_empty() { file_name } else { relative_hint };
-            let hint = text(t::gotor_sandboxed_body_hint(name)).font(k.ty.small).color(c.text_muted).wrap().grow(1.0).shrink().min_w(0.0).key("gotor-hint");
+            let hint = text(t::gotor_sandboxed_body_hint(name)).font(k.ty.small).color(c.text_muted).wrap_anywhere().grow(1.0).shrink().min_w(0.0).key("gotor-hint");
             let pick = Button::new(t::gotor_sandboxed_pick()).variant(ButtonVariant::Submit).shortcut("↩").on_press(crate::nav::pick_gotor_sandboxed).build(k).key("gotor-pick").default_button();
             ("gotor-find", t::gotor_sandboxed_title(file_name), t::gotor_sandboxed_body().to_string(), hint, pick)
         }
@@ -1376,9 +2141,7 @@ pub fn gotor_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .child(el().grow(1.0))
         .child(Button::new(t::cancel()).variant(ButtonVariant::Ghost).on_press(crate::nav::cancel_gotor).build(k).key("gotor-cancel"))
         .child(go);
-    rune_kit::Dialog::new(key, title)
-        .close_button(false)
-        .description(body)
+    dialog(key, title, Some(body), k)
         .width(440.0)
         .fit()
         .open(true)
@@ -1470,28 +2233,36 @@ pub fn sidebar_open(s: &App) -> bool {
 }
 
 pub fn sidebar(s: &App, k: &Kit, dark: bool) -> Option<El> {
+    sidebar_at(s, k, dark, clamp_sidebar_w(s.sidebar_w))
+}
+
+fn sidebar_at(s: &App, k: &Kit, dark: bool, side_w: f32) -> Option<El> {
     if !sidebar_open(s) {
         return None;
     }
     let tab = s.tab()?;
     // Reading mode: Contents.
     if tab.reading.on {
-        return crate::reading::view::contents(s, k, dark);
+        return crate::reading::view::contents(s, k, dark, side_w);
     }
     // An enabled plugin's panel.
     if s.edit.panel == crate::edit::Panel::Plugins && crate::plugins::has_panels(s) {
-        return Some(crate::edit::sidebar(s, k, dark, Some(crate::plugins::panel(s, k))));
+        return Some(crate::edit::sidebar(s, k, dark, Some(crate::plugins::panel(s, k)), side_w));
     }
     // Comparing: the Changes list.
     if s.edit.panel == crate::edit::Panel::Changes && crate::compare::active(s) {
-        return Some(crate::edit::sidebar(s, k, dark, Some(crate::compare::panel(s, k, dark))));
+        return Some(crate::edit::sidebar(s, k, dark, Some(crate::compare::panel(s, k, dark)), side_w));
     }
     // The document's layers.
     if crate::layers::shows(s) {
-        return Some(crate::edit::sidebar(s, k, dark, Some(crate::layers::panel(s, k, dark))));
+        return Some(crate::edit::sidebar(s, k, dark, Some(crate::layers::panel(s, k, dark)), side_w));
+    }
+    // The tool palette.
+    if crate::edit::tool_palette::shows(s) {
+        return Some(crate::edit::sidebar(s, k, dark, Some(crate::edit::tool_palette::panel(s, k, side_w)), side_w));
     }
     if !crate::edit::shows_outline(s) {
-        return Some(crate::edit::sidebar(s, k, dark, None));
+        return Some(crate::edit::sidebar(s, k, dark, None, side_w));
     }
     use crate::edit::bookmarks;
     // A generated outline under review stands in for the document's until it's used or dropped;
@@ -1589,9 +2360,10 @@ pub fn sidebar(s: &App, k: &Kit, dark: bool) -> Option<El> {
         let mut below = None;
         if p.found.len() > 1 {
             let used = rune::text::measure(&format!("{} {count}", t::suggested_outline()), &[], k.ty.text_xsmall_medium, None).0;
-            match source_pick(p.pick, SIDEBAR_W - 16.0 - used - 12.0, k) {
+            let inner = (side_w - 16.0).max(0.0);
+            match source_pick(p.pick, inner - used - 12.0, k) {
                 Some(pick) => head = head.child(pick),
-                None => below = Some(source_segments(p.pick, k)),
+                None => below = Some(source_segments(p.pick, inner, k)),
             }
         }
         let mut block = col().key("outline-review-head").w_full().pt(4.0).gap(4.0).child(head).children(below);
@@ -1670,13 +2442,13 @@ pub fn sidebar(s: &App, k: &Kit, dark: bool) -> Option<El> {
     // The last edit that failed (an outline that can't be made), atop the panel until the next
     // works or it's closed (DESIGN.md: errors).
     let panel = col().key("outline").w_full().grow(1.0).min_h(0.0).children(panel_error(s, k));
-    Some(crate::edit::sidebar(s, k, dark, Some(panel.child(list.build(k)))))
+    Some(crate::edit::sidebar(s, k, dark, Some(panel.child(list.build(k))), side_w))
 }
 
 /// The preview's source as segments each as wide as its own label, Headings and Contents.
-fn source_segments(pick: usize, k: &Kit) -> El {
+fn source_segments(pick: usize, max_w: f32, k: &Kit) -> El {
     let labels = [t::outline_source_headings(), t::outline_source_contents()];
-    SegmentedControl::new(&labels, Some(pick)).width(Some(segments_w(&labels, k))).label(t::outline_source()).on_pick(|s: &mut App, i, _tx: &mut Tx| crate::edit::bookmarks::pick_source(s, i)).build(k).key("outline-source")
+    SegmentedControl::new(&labels, Some(pick)).width(Some(segments_w(&labels, k).min(max_w))).label(t::outline_source()).on_pick(|s: &mut App, i, _tx: &mut Tx| crate::edit::bookmarks::pick_source(s, i)).build(k).key("outline-source")
 }
 
 /// How wide segments are that each just hold their label: the labels in the control's type,
@@ -1692,7 +2464,7 @@ fn source_pick(pick: usize, room: f32, k: &Kit) -> Option<El> {
     use crate::edit::bookmarks;
     let labels = [t::outline_source_headings(), t::outline_source_contents()];
     if segments_w(&labels, k) <= room {
-        return Some(source_segments(pick, k));
+        return Some(source_segments(pick, room, k));
     }
     let shown = labels[pick.min(1)].to_string();
     // The menu button's label, its chevron and the button's own padding.
@@ -1772,7 +2544,7 @@ fn filtered_row(tab: &crate::tab::Tab, r: usize, picked: bool, k: &Kit, dark: bo
 
 /// The frame: the raised panel the toolbar and pages sit in, ringed in the accent while a PDF
 /// is dragged over the window.
-pub fn frame(s: &App, k: &Kit, sidebar: bool, notes: bool, content: El) -> El {
+pub fn frame(s: &App, k: &Kit, sidebar: bool, notes: bool, col_h: f32, content: El) -> El {
     let c = &k.c;
     // Its contents clip to its rounded corners, as OpenCode's `overflow: hidden` does: a
     // rectangular clip let the pages' square canvas paint over the corners and the ring around
@@ -1788,6 +2560,7 @@ pub fn frame(s: &App, k: &Kit, sidebar: bool, notes: bool, content: El) -> El {
         .children(s.tab().is_some_and(|t| t.error.is_none()).then(|| toolbar(s, k)))
         .children(crate::edit::crop::row_el(s, k))
         .children(crate::scan::row_el(s, k))
+        .children(crate::overlay::row_el(s, k))
         // The pages: F6's `main` region, which the keyboard can land on (a click doesn't focus
         // it), the page's keys working with it focused (keymap.rs). Its ring is the frame's, over
         // the pages (an element's own ring is under its children, which the pages cover), and
@@ -1808,7 +2581,8 @@ pub fn frame(s: &App, k: &Kit, sidebar: bool, notes: bool, content: El) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .child(content),
-        );
+        )
+        .children(crate::edit::markups_list::drawer(s, k, col_h));
     let f = col()
         .key("frame")
         .grow(1.0)
@@ -1828,15 +2602,15 @@ pub fn frame(s: &App, k: &Kit, sidebar: bool, notes: bool, content: El) -> El {
 /// it changes at once (Deadbolt's rule): a sidebar that slid open would resize the pages, and
 /// lay them out again, on every frame of the slide.
 pub fn body(s: &App, k: &Kit, dark: bool, window: (f32, f32), body_y: f32, content: El) -> El {
-    let side = sidebar(s, k, dark);
-    let shown = side.is_some();
+    let open = sidebar_open(s);
     // Notes on the right (`edit::notes`), as the pages and outline are on the left.
     let notes = crate::edit::notes::sidebar(s, k);
     let width = if notes.is_some() { SIDEBAR_W } else { 0.0 };
     #[cfg(feature = "fs")]
     let (notes, width) = if let Some(panel) = crate::signatures::panel(s, k) {
         // A narrow frame cannot give up another column and still fit its toolbar.
-        let available = viewport_in(window, shown, false, s.large_icons)[0];
+        let side = open.then(|| sidebar_w_in(s.sidebar_w, window.0, 0.0));
+        let available = viewport_in_with(window, side, false, s.large_icons, 1.0)[0];
         let w = 356.0_f32.min((window.0 - INSET * 2.0).max(0.0));
         if available - w < 460.0 {
             let sheet = col().pin(None, Some(INSET), Some(INSET), Some(INSET)).w(w).fill(k.c.layer_01).radius(FRAME_RADIUS).child(panel);
@@ -1847,12 +2621,78 @@ pub fn body(s: &App, k: &Kit, dark: bool, window: (f32, f32), body_y: f32, conte
     } else {
         (notes, width)
     };
+    let side_w = if open { sidebar_w_in(s.sidebar_w, window.0, width) } else { 0.0 };
+    let side = sidebar_at(s, k, dark, side_w);
+    let shown = side.is_some();
     let right = width > 0.0;
-    let resize = resize(s, window, shown, width);
-    let edges = crate::viewer::edge_bars(s, window, body_y, right);
-    let body = row().key("body").w_full().grow(1.0).min_h(0.0).pt(INSET).pb(INSET).instant_changes().children(side).child(frame(s, k, shown, right, content)).children(notes).children(edges).children(resize);
+    let col_h = (window.1 - body_y - INSET * 2.0 - toolbar_h(s.large_icons)).max(0.0);
+    let resize = resize(s, window, shown, width, col_h);
+    let edges = crate::viewer::edge_bars(s, window, body_y, right, shown.then_some(side_w));
+    let grip = shown.then(|| sidebar_grip(side_w, window, width, col_h));
+    // Place the grip above the sidebar and frame, yet below a floating signatures overlay sheet.
+    let body = row().key("body").w_full().grow(1.0).min_h(0.0).pt(INSET).pb(INSET).instant_changes().children(side).child(frame(s, k, shown, right, col_h, content)).children(grip).children(notes).children(edges).children(resize);
     // Under Settings: Tab doesn't walk into the toolbar and pages it covers.
     if s.settings.open { body.inert() } else { body }
+}
+
+/// The sidebar's edge, dragged to widen it so long outline titles read whole; a double click
+/// puts it back. The pages take their new size in the same frame as the sidebar: left to
+/// `resize`'s mount, they lagged it by a frame and the drag looked jagged.
+fn sidebar_grip(side_w: f32, window: (f32, f32), right_width: f32, col_h: f32) -> El {
+    const GRIP: f32 = 8.0;
+    let rtl = crate::i18n::direction() == Direction::Rtl;
+    // Rune mirrors start/end pins under RTL, so the grip stays on the sidebar's inner edge.
+    el().key("sidebar-grip")
+        .pin(Some(side_w - GRIP * 0.5), Some(0.0), None, Some(0.0))
+        .w(GRIP)
+        .cursor(rune::Cursor::ResizeColumn)
+        .role("separator")
+        .label(t::mobile_resize_sidebar())
+        .pointer_buttons([rune::PointerButton::Primary])
+        .touch_drags_at_once()
+        .touch_drag_axis(true)
+        .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+            let max_w = sidebar_max_w(window.0, right_width);
+            let next = match d.phase {
+                rune::Phase::Down if d.clicks == 2 => {
+                    d.set_data_xy([s.sidebar_w, 0.0]);
+                    d.data = SIDEBAR_W;
+                    Some(SIDEBAR_W)
+                }
+                rune::Phase::Down => {
+                    d.set_data_xy([s.sidebar_w, 0.0]);
+                    d.data = side_w;
+                    return;
+                }
+                rune::Phase::Up if d.cancelled() => Some(d.data_xy()[0]),
+                rune::Phase::Move | rune::Phase::Up => {
+                    if max_w <= SIDEBAR_MIN_W {
+                        None
+                    } else {
+                        let dx = if rtl { -d.dx } else { d.dx };
+                        // Whole points: a sub-point move would lay the outline's titles out again for nothing.
+                        let target = (d.data + dx).round().clamp(SIDEBAR_MIN_W, max_w);
+                        // Skip when the effective width wouldn't change, so a click (even with
+                        // slight vertical jitter) while clamped to a narrow window does not
+                        // overwrite a wider saved preference; dragging back to dx == 0 still
+                        // restores the start width because the effective width changed meanwhile.
+                        let current = sidebar_w_in(s.sidebar_w, window.0, right_width);
+                        ((target - current).abs() > f32::EPSILON).then_some(target)
+                    }
+                }
+            };
+            if let Some(next) = next && (s.sidebar_w - next).abs() > f32::EPSILON {
+                s.sidebar_w = next;
+                if let Some(canvas) = canvas_for(s, window, true, right_width, col_h) {
+                    s.canvas = canvas;
+                    crate::split::arrange_with_scale(s, Some(tx.scale()));
+                }
+                tx.instant();
+            }
+            if d.phase == rune::Phase::Up && !d.cancelled() && (s.sidebar_w - d.data_xy()[0]).abs() > f32::EPSILON {
+                s.mark_dirty();
+            }
+        })
 }
 
 /// Why a document couldn't be opened, as a person reads it: worked out once, when it failed
@@ -1925,11 +2765,11 @@ pub fn failed(tab: &crate::tab::Tab, error: &str, k: &Kit) -> El {
         .center()
         .px(24.0)
         .gap(6.0)
-        .child(text(t::cant_open(&tab.title)).font(TITLE).color(c.text_base).wrap().align(rune::Align::Center).max_w(520.0))
-        .child(text(why).font(k.ty.ui).color(c.text_muted).wrap().align(rune::Align::Center).max_w(420.0))
+        .child(text(t::cant_open(&tab.title)).font(TITLE).color(c.text_base).wrap_anywhere().align(rune::Align::Center).w_full().min_w(0.0).max_w(520.0))
+        .child(text(why).font(k.ty.ui).color(c.text_muted).wrap().align(rune::Align::Center).w_full().min_w(0.0).max_w(420.0))
         .child(el().h(6.0))
         .child(details)
-        .children(tab.details.then(|| text(error.to_string()).font(k.ty.small).color(c.text_faint).wrap_anywhere().align(rune::Align::Center).max_w(520.0).key("failed-why")))
+        .children(tab.details.then(|| text(error.to_string()).font(k.ty.small).color(c.text_faint).wrap_anywhere().align(rune::Align::Center).w_full().min_w(0.0).max_w(520.0).key("failed-why")))
 }
 
 /// The caption buttons' symbols (Windows, frameless Linux): whichever of white and black reads
@@ -2016,6 +2856,103 @@ mod tests {
         rt.frame(1.0 / 60.0);
     }
 
+    /// #830: clicking the Page grid toolbar button enters grid view with the button pressed, and
+    /// clicking it again returns to the previous view state (Single, TwoUp, Cover, and per pane
+    /// in a same-document split) and clears the pressed state.
+    #[test]
+    fn toolbar_page_grid_button_toggles_and_shows_pressed_state() {
+        fn view(s: &App, _: &mut rune::Cx<App>) -> El {
+            col().w_full().h_full().child(toolbar(s, kit(false)).w(s.canvas[0]))
+        }
+        fn press_grid(rt: &mut rune::Runtime<App>) {
+            let (x, y) = rt.find("tool-page-grid").expect("page-grid toolbar button");
+            click(rt, x, y);
+        }
+        fn snap(s: &App) -> (crate::layout::Arrange, f32, crate::tab::Fit, bool, [f32; 2]) {
+            let v = &s.tab().unwrap().view;
+            (v.layout.arrange, v.layout.zoom, v.fit, v.per_row_locked, v.scroll)
+        }
+
+        let mut app = test_app_with_outline();
+        app.tool_ids = Some(vec!["page-grid".into()]);
+        let mut rt = rune::Runtime::new(app, view, (1200.0, 800.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        for (per_row, cover) in [(1u8, false), (2, false), (2, true)] {
+            rt.update(|s, _| {
+                crate::arrange::set(s, per_row);
+                if s.tab().unwrap().view.layout.arrange.cover != cover && per_row > 1 {
+                    crate::arrange::toggle_cover(s);
+                }
+                let vp = s.viewport;
+                s.tab_mut().unwrap().view.pan([0.0, 180.0], false, vp, 1.0);
+            });
+            rt.frame(1.0 / 60.0);
+            let before = snap(&rt.state);
+            assert_eq!((before.0.per_row, before.0.cover), (per_row, cover));
+            assert!(!crate::tools::pressed(&rt.state, "page-grid"));
+
+            press_grid(&mut rt);
+            assert!(crate::arrange::grid(&rt.state));
+            assert!(crate::tools::pressed(&rt.state, "page-grid"));
+
+            press_grid(&mut rt);
+            assert!(!crate::arrange::grid(&rt.state));
+            assert!(!crate::tools::pressed(&rt.state, "page-grid"));
+            assert_eq!(snap(&rt.state), before);
+        }
+
+        // Same-document split: pane 0 stays Cover, pane 1 switches to Single, each toggles alone.
+        rt.update(|s, _| {
+            crate::split::toggle(s);
+            crate::split::pick_this(s);
+            crate::arrange::set(s, 1);
+        });
+        rt.frame(1.0 / 60.0);
+        let pane1_before = snap(&rt.state);
+        assert_eq!(pane1_before.0.per_row, 1);
+        press_grid(&mut rt);
+        assert!(crate::tools::pressed(&rt.state, "page-grid"));
+
+        rt.update(|s, _| crate::split::focus(s, 0));
+        rt.frame(1.0 / 60.0);
+        let pane0_before = snap(&rt.state);
+        assert_eq!((pane0_before.0.per_row, pane0_before.0.cover), (2, true));
+        assert!(!crate::tools::pressed(&rt.state, "page-grid"));
+        press_grid(&mut rt);
+        assert!(crate::tools::pressed(&rt.state, "page-grid"));
+        press_grid(&mut rt);
+        assert_eq!(snap(&rt.state), pane0_before);
+
+        rt.update(|s, _| crate::split::focus(s, 1));
+        rt.frame(1.0 / 60.0);
+        assert!(crate::tools::pressed(&rt.state, "page-grid"));
+        press_grid(&mut rt);
+        assert_eq!(snap(&rt.state), pane1_before);
+        assert!(!crate::tools::pressed(&rt.state, "page-grid"));
+
+        // Invoking Page grid from Reading mode over an underlying grid leaves Reading mode and
+        // shows the grid (keeping its page) instead of toggling it closed; while reading, Page
+        // grid does not report as pressed/shown.
+        crate::config::with_test("", || {
+            let cmd = crate::commands::by_id("page-grid").expect("page-grid command");
+            rt.update(|s, tx| {
+                crate::split::separate(s);
+                cmd.run(s, tx);
+                assert!(crate::arrange::grid_shown(s));
+                s.go_to_page(2, None);
+                s.tab_mut().unwrap().reading.on = true;
+                assert!(!crate::arrange::grid_shown(s));
+                assert!(!crate::tools::pressed(s, "page-grid"));
+                cmd.run(s, tx);
+            });
+            assert!(!crate::reading::active(&rt.state));
+            assert!(crate::arrange::grid_shown(&rt.state));
+            assert!(crate::tools::pressed(&rt.state, "page-grid"));
+            assert_eq!(rt.state.tab().unwrap().view.current, Some(2));
+        });
+    }
+
     #[test]
     fn toolbar_undo_and_redo_buttons_reverse_and_reapply_edits() {
         use crate::edit::{apply, can_redo, can_undo};
@@ -2085,7 +3022,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("undo").is_some() && rt.find("redo").is_none());
         press(&mut rt, "text-box-arrow");
-        assert_eq!(rt.state.own_menu.take().unwrap().item_ids(), ["fonts", "sizes", "colours"]);
+        assert_eq!(rt.state.own_menu.take().unwrap().item_ids(), ["fonts", "sizes", "colours", "sample-style"]);
         rt.update(|s, _| s.canvas = [380.0, 800.0]);
         rt.frame(1.0 / 60.0);
         assert!(narrow_frame(&rt.state));
@@ -2603,5 +3540,959 @@ mod tests {
         app.tab_mut().unwrap().outline = outline;
         sync_panel(&mut app);
         assert_eq!(app.edit.panel, Panel::Outline);
+    }
+
+    fn text_link_pdf() -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        let mut push_obj = |body: &[u8]| {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(body);
+        };
+        push_obj(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        push_obj(b"2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >> endobj\n");
+        push_obj(b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R /Annots [8 0 R] >> endobj\n");
+        push_obj(b"4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] >> endobj\n");
+        push_obj(b"5 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 792] >> endobj\n");
+        let content = b"BT /F1 28 Tf 72 700 Td (Hello World) Tj ET\n";
+        push_obj(format!("6 0 obj << /Length {} >>\nstream\n{}\nendstream\nendobj\n", content.len(), String::from_utf8_lossy(content)).as_bytes());
+        push_obj(b"7 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj\n");
+        push_obj(b"8 0 obj << /Type /Annot /Subtype /Link /Rect [60 620 320 680] /Border [0 0 0] /Dest [4 0 R /Fit] >> endobj\n");
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len()).as_bytes());
+        pdf
+    }
+
+    const SCALE_WIN: (f32, f32) = (1180.0, 860.0);
+    const SCALE_FRAME: f64 = 1.0 / 60.0;
+
+    fn scale_frames(rt: &mut rune::Runtime<App>, n: usize) {
+        for _ in 0..n {
+            rt.frame(SCALE_FRAME);
+        }
+    }
+
+    fn open_text_pdf(rt: &mut rune::Runtime<App>) {
+        rt.update(|s, _| {
+            let doc = reader_core::Document::from_bytes(text_link_pdf(), None).expect("open text pdf");
+            let sizes = std::sync::Arc::new(doc.page_sizes_quick(&[]).0);
+            let k = crate::app::sanitize_text_scale(s.text_scale);
+            let mut tab = crate::tab::Tab::new(1, std::path::PathBuf::from("test.pdf"));
+            tab.doc = Some(doc);
+            tab.view.layout = crate::layout::Layout::new(sizes, 1.0 / k, s.viewport, s.scale);
+            tab.view.ui_scale = k;
+            tab.view.placed = true;
+            tab.view.viewport = s.viewport;
+            tab.view.fit = Fit::None;
+            s.tabs = vec![tab];
+            s.active = 0;
+            s.set_zoom(1.0, None);
+        });
+        scale_frames(rt, 4);
+    }
+
+    fn scale_runtime(host_scale: f32, text_scale: f32) -> rune::Runtime<App> {
+        let app = crate::build_headless_app(SCALE_WIN);
+        let mut rt = app.headless_runtime(SCALE_WIN, rune::Env::new(false, host_scale));
+        rt.frame(SCALE_FRAME);
+        open_text_pdf(&mut rt);
+        if (text_scale - 1.0).abs() > 1e-4 {
+            rt.set_system_text_scale(text_scale);
+            scale_frames(&mut rt, 4);
+        }
+        rt
+    }
+
+    fn assert_physical_100(rt: &rune::Runtime<App>, text_scale: f32, host_scale: f32, ctx: &str) {
+        let env = rt.env();
+        assert!((rt.zoom() - text_scale).abs() < 1e-3, "{ctx}: rt.zoom()={} expected {text_scale}", rt.zoom());
+        assert!((env.scale - host_scale * text_scale).abs() < 1e-3, "{ctx}: env.scale={} expected {}", env.scale, host_scale * text_scale);
+        let vp = rt.viewport();
+        assert!((vp.0 - SCALE_WIN.0 / text_scale).abs() < 1.0, "{ctx}: rt.viewport width {} expected {}", vp.0, SCALE_WIN.0 / text_scale);
+        assert!((vp.1 - SCALE_WIN.1 / text_scale).abs() < 1.0, "{ctx}: rt.viewport height {} expected {}", vp.1, SCALE_WIN.1 / text_scale);
+        let tabs = rt.presented("tabs").expect("tabs").0;
+        let tabs_phys = tabs[3] * env.scale;
+        let want_tabs = crate::chrome::TITLEBAR_H * host_scale * text_scale.max(1.0);
+        assert!((tabs_phys - want_tabs).abs() < 2.0, "{ctx}: tabs physical height {tabs_phys} expected {want_tabs}");
+        let s = &rt.state;
+        let tab = s.tab().expect("tab");
+        let page_phys = tab.view.layout.page_rect(0).width() * env.scale;
+        assert!((page_phys - 600.0 * host_scale).abs() < 2.0, "{ctx}: 100% page physical width {page_phys} expected {}", 600.0 * host_scale);
+        assert!((tab.view.user_zoom() - 1.0).abs() < 1e-3, "{ctx}: user_zoom {} expected 1.0", tab.view.user_zoom());
+        let render_scale = tab.view.layout.zoom * s.scale;
+        assert!((render_scale - host_scale).abs() < 0.05, "{ctx}: render scale {} expected {}", render_scale, host_scale);
+    }
+
+    fn view_point_of(rt: &rune::Runtime<App>, page: usize, pt: [f32; 2]) -> (f32, f32) {
+        let s = &rt.state;
+        let tab = s.tab().expect("tab");
+        let r = tab.view.layout.page_rect(page);
+        let z = tab.view.layout.zoom;
+        let x = s.canvas_at[0] + r.x0 + pt[0] * z - tab.view.scroll[0];
+        let y = s.canvas_at[1] + r.y0 + pt[1] * z - tab.view.scroll[1];
+        (x, y)
+    }
+
+    fn visible_top_y(rt: &rune::Runtime<App>) -> (usize, f32) {
+        let s = &rt.state;
+        let tab = s.tab().expect("tab");
+        let (page, pt) = tab.view.layout.to_page(reader_core::Point::new(
+            tab.view.scroll[0] + s.viewport[0] * 0.5,
+            tab.view.scroll[1],
+        ));
+        (page, pt.y)
+    }
+
+    fn restore_saved_tab(rt: &mut rune::Runtime<App>, saved: &crate::session::SavedTab) {
+        rt.update(|s, _| {
+            let doc = reader_core::Document::from_bytes(text_link_pdf(), None).expect("restore text pdf");
+            let sizes = std::sync::Arc::new(doc.page_sizes_quick(&[]).0);
+            let k = crate::app::sanitize_text_scale(s.text_scale);
+            let mut tab = crate::tab::Tab::new(7, std::path::PathBuf::from("restored.pdf"));
+            tab.doc = Some(doc);
+            tab.view.layout = crate::layout::Layout::new(sizes, 1.0 / k, s.viewport, s.scale);
+            tab.view.ui_scale = k;
+            tab.view.fit = Fit::parse(&saved.fit);
+            tab.view.restore = Some(saved.restore());
+            tab.view.placed = false;
+            tab.view.viewport = s.viewport;
+            s.tabs = vec![tab];
+            s.active = 0;
+            s.relayout();
+        });
+        scale_frames(rt, 4);
+    }
+
+    /// #693: interface follows GNOME / OS system text scaling while PDF page zoom stays physical.
+    #[test]
+    fn system_text_scale_zooms_chrome_and_keeps_page_physical_size() {
+        // The fixture has selectable text at PDF (72, 700) -> top-down (72, 92), and a link
+        // annotation on page 0 to page 1.
+        let doc = reader_core::Document::from_bytes(text_link_pdf(), None).expect("open text+link pdf");
+        let links = doc.links(0);
+        assert_eq!(links.len(), 1, "page 0 should carry the link annotation");
+        assert!(matches!(links[0].target, reader_core::LinkTarget::Page { page: 1, .. }), "link target: {:?}", links[0].target);
+
+        // a/b: scales, HiDPI and crisp native page rendering.
+        for (host, text) in [(1.0_f32, 1.0_f32), (1.0, 1.5), (1.0, 2.0), (1.0, 0.85), (2.0, 2.0)] {
+            let mut rt = scale_runtime(host, text);
+            assert_physical_100(&rt, text, host, &format!("host={host} text={text}"));
+            // Tabs physically scale proportionally as text scale changes.
+            let tabs_1x = scale_runtime(host, 1.0).presented("tabs").expect("tabs").0[3] * host;
+            let tabs_now = rt.presented("tabs").expect("tabs").0[3] * rt.env().scale;
+            let want_tabs = tabs_1x * text.max(1.0);
+            assert!((tabs_now - want_tabs).abs() < 2.0, "host={host} text={text}: tabs {tabs_now} expected {want_tabs}");
+            // Settled live transition too.
+            rt.update(|s, _| s.set_zoom(1.0, None));
+            scale_frames(&mut rt, 2);
+            assert_physical_100(&rt, text, host, &format!("host={host} text={text} after set_zoom"));
+        }
+
+        // c: live transitions after panning down page 0 keep page size and the visible PDF y.
+        let mut rt = scale_runtime(1.0, 1.0);
+        rt.update(|s, _| {
+            s.pan(0.0, 220.0);
+        });
+        scale_frames(&mut rt, 2);
+        let (top_page, top_y) = visible_top_y(&rt);
+        assert_eq!(top_page, 0, "panning should stay on page 0");
+        assert!(top_y > 100.0, "panned down page 0: top PDF y={top_y}");
+        for next in [2.0_f32, 1.5, 1.0] {
+            rt.set_system_text_scale(next);
+            scale_frames(&mut rt, 4);
+            assert_physical_100(&rt, next, 1.0, &format!("live transition to {next}"));
+            let (page, y) = visible_top_y(&rt);
+            assert_eq!(page, 0, "transition to {next}: top page {page}");
+            assert!((y - top_y).abs() <= 2.0, "transition to {next}: top PDF y {y} drifted from {top_y}");
+        }
+
+        // d: fits, zoom steps and saved-session zoom across text scales.
+        let mut rt = scale_runtime(1.0, 2.0);
+        rt.update(|s, _| s.fit(Fit::Width));
+        scale_frames(&mut rt, 3);
+        {
+            let tab = rt.state.tab().expect("tab");
+            assert_eq!(tab.view.fit, Fit::Width);
+            assert!(tab.view.layout.page_rect(0).width() <= rt.state.viewport[0] + 1.0, "fit width exceeds viewport");
+            let uz = tab.view.user_zoom();
+            assert!(uz.is_finite() && (0.09..=16.1).contains(&uz), "fit width user_zoom={uz}");
+        }
+        rt.update(|s, _| s.fit(Fit::Page));
+        scale_frames(&mut rt, 3);
+        {
+            let tab = rt.state.tab().expect("tab");
+            assert_eq!(tab.view.fit, Fit::Page);
+            let r = tab.view.layout.page_rect(0);
+            assert!(r.width() <= rt.state.viewport[0] + 1.0 && r.height() <= rt.state.viewport[1] + 1.0, "fit page exceeds viewport: {r:?} vs {:?}", rt.state.viewport);
+            let uz = tab.view.user_zoom();
+            assert!(uz.is_finite() && (0.09..=16.1).contains(&uz), "fit page user_zoom={uz}");
+        }
+        rt.update(|s, _| s.set_zoom(1.0, None));
+        scale_frames(&mut rt, 2);
+        rt.update(|s, _| s.zoom_step(true));
+        scale_frames(&mut rt, 2);
+        {
+            let tab = rt.state.tab().expect("tab");
+            assert!((tab.view.user_zoom() - 1.25).abs() < 1e-3, "zoom_step(true) from 100% gave {}", tab.view.user_zoom());
+            let page_phys = tab.view.layout.page_rect(0).width() * rt.env().scale;
+            assert!((page_phys - 600.0 * 1.25).abs() < 2.0, "125% page physical width {page_phys}");
+        }
+        // Save 100% at 1x, restore at 2x.
+        let mut rt_1x = scale_runtime(1.0, 1.0);
+        rt_1x.update(|s, _| s.set_zoom(1.0, None));
+        let saved_1x = rt_1x.state.session();
+        assert_eq!(saved_1x.tabs.len(), 1);
+        assert!((saved_1x.tabs[0].zoom - 1.0).abs() < 1e-3, "1x saved zoom {}", saved_1x.tabs[0].zoom);
+        let mut restored_2x = scale_runtime(1.0, 2.0);
+        restore_saved_tab(&mut restored_2x, &saved_1x.tabs[0]);
+        assert_physical_100(&restored_2x, 2.0, 1.0, "restored 100% from 1x to 2x");
+        // Save 100% at 2x, restore at 1x.
+        restored_2x.update(|s, _| s.set_zoom(1.0, None));
+        scale_frames(&mut restored_2x, 2);
+        let saved_2x = restored_2x.state.session();
+        assert!((saved_2x.tabs[0].zoom - 1.0).abs() < 1e-3, "2x saved zoom {}", saved_2x.tabs[0].zoom);
+        let mut restored_1x = scale_runtime(1.0, 1.0);
+        restore_saved_tab(&mut restored_1x, &saved_2x.tabs[0]);
+        assert_physical_100(&restored_1x, 1.0, 1.0, "restored 100% from 2x to 1x");
+        // A non-100% zoom saved at one text scale restores at the same physical percentage.
+        restored_2x.update(|s, _| s.set_zoom(1.5, None));
+        scale_frames(&mut restored_2x, 2);
+        let saved_150 = restored_2x.state.session();
+        assert!((saved_150.tabs[0].zoom - 1.5).abs() < 1e-3, "150% saved zoom {}", saved_150.tabs[0].zoom);
+        let mut restored_150 = scale_runtime(1.0, 1.25);
+        restore_saved_tab(&mut restored_150, &saved_150.tabs[0]);
+        {
+            let tab = restored_150.state.tab().expect("tab");
+            assert!((tab.view.user_zoom() - 1.5).abs() < 1e-3, "restored 150% user_zoom {}", tab.view.user_zoom());
+            let page_phys = tab.view.layout.page_rect(0).width() * restored_150.env().scale;
+            assert!((page_phys - 900.0).abs() < 2.0, "restored 150% page physical width {page_phys}");
+        }
+
+        // e: pointer hit-testing at text_scale = 2.0.
+        let mut rt = scale_runtime(1.0, 2.0);
+        let (vw, vh) = rt.viewport();
+        assert!((vw - 590.0).abs() < 1.0 && (vh - 430.0).abs() < 1.0, "2x viewport {vw}x{vh}");
+        // Drag across the known text on page 0.
+        let (sx, sy) = view_point_of(&rt, 0, [72.0, 84.0]);
+        let (ex, ey) = view_point_of(&rt, 0, [233.0, 84.0]);
+        {
+            let tab = rt.state.tab().expect("tab");
+            let p0 = tab.view.layout.to_page(reader_core::Point::new(tab.view.scroll[0] + sx, tab.view.scroll[1] + sy));
+            let p1 = tab.view.layout.to_page(reader_core::Point::new(tab.view.scroll[0] + ex, tab.view.scroll[1] + ey));
+            assert_eq!(p0.0, 0);
+            assert_eq!(p1.0, 0);
+        }
+        rt.pointer_move(sx, sy);
+        rt.pointer_down(sx, sy);
+        rt.frame(SCALE_FRAME);
+        rt.pointer_move(ex, ey);
+        rt.frame(SCALE_FRAME);
+        rt.pointer_up(ex, ey);
+        rt.frame(SCALE_FRAME);
+        {
+            let tab = rt.state.tab().expect("tab");
+            let sel = tab.view.selection.expect("drag should select text");
+            assert!(!sel.is_empty(), "selection should not be empty");
+            let doc = tab.doc.as_ref().expect("doc");
+            let text = doc.selection_text(&sel).expect("selection text");
+            assert!(text.contains("Hello"), "selected text was {text:?}");
+        }
+        rt.update(|s, _| {
+            if let Some(t) = s.tab_mut() {
+                t.view.selection = None;
+            }
+        });
+        scale_frames(&mut rt, 2);
+
+        // Right-click on a known PDF point: own menu opens inside the zoomed viewport.
+        let (rx, ry) = view_point_of(&rt, 0, [300.0, 300.0]);
+        rt.pointer_move(rx, ry);
+        rt.secondary_down(rx, ry);
+        rt.secondary_up(rx, ry);
+        rt.frame(SCALE_FRAME);
+        assert!(rt.state.own_menu.is_some(), "right-click on page should open own_menu");
+        let menu_rect = rt
+            .presented("own-menu-menu")
+            .or_else(|| rt.presented("own-menu-content"))
+            .map(|p| p.0)
+            .or_else(|| rt.elements().into_iter().find(|e| !e.exiting && e.role == "menu").map(|e| e.rect))
+            .expect("own_menu should present a menu surface");
+        assert!(menu_rect[0] >= -0.5 && menu_rect[1] >= -0.5 && menu_rect[0] + menu_rect[2] <= vw + 0.5 && menu_rect[1] + menu_rect[3] <= vh + 0.5, "menu {menu_rect:?} outside zoomed viewport {vw}x{vh}");
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        scale_frames(&mut rt, 2);
+        assert!(rt.state.own_menu.is_none(), "Escape should close own_menu");
+
+        // Sidebar open at 314-ish canvas points: every toolbar control stays in the window.
+        rt.update(|s, _| s.sidebar = true);
+        scale_frames(&mut rt, 4);
+        let tb = rt.presented("toolbar").expect("toolbar").0;
+        let mut seen = Vec::new();
+        for e in rt.elements() {
+            if e.exiting { continue; }
+            let Some(key) = e.key.clone() else { continue; };
+            let r = e.rect;
+            if r[2] <= 0.0 || r[3] <= 0.0 || r[3] > tb[3] + 1.0 { continue; }
+            let cy = r[1] + r[3] * 0.5;
+            if cy < tb[1] - 1.0 || cy > tb[1] + tb[3] + 1.0 { continue; }
+            if r[0] + r[2] <= tb[0] + 0.5 || r[0] >= tb[0] + tb[2] - 0.5 { continue; }
+            seen.push(key.clone());
+            assert!(r[0] >= tb[0] - 0.5 && r[0] + r[2] <= tb[0] + tb[2] + 0.5, "toolbar control {key} rect {r:?} outside toolbar {tb:?}");
+            assert!(r[0] >= -0.5 && r[0] + r[2] <= vw + 0.5, "toolbar control {key} rect {r:?} outside window width {vw}");
+        }
+        assert!(seen.len() >= 4, "expected toolbar controls, saw {seen:?}");
+        for key in ["sidebar", "zoom", "find", "more"] {
+            let r = rt.elements().into_iter().find(|e| {
+                !e.exiting
+                    && e.key.as_deref() == Some(key)
+                    && e.rect[2] > 0.0
+                    && e.rect[3] > 0.0
+                    && e.rect[3] <= tb[3] + 1.0
+                    && e.rect[0] + e.rect[2] > tb[0] + 0.5
+                    && e.rect[0] < tb[0] + tb[2] - 0.5
+                    && e.rect[1] + e.rect[3] * 0.5 >= tb[1] - 1.0
+                    && e.rect[1] + e.rect[3] * 0.5 <= tb[1] + tb[3] + 1.0
+            }).unwrap_or_else(|| panic!("toolbar control {key} missing; seen {seen:?}")).rect;
+            assert!(r[0] >= tb[0] - 0.5 && r[0] + r[2] <= tb[0] + tb[2] + 0.5, "toolbar control {key} rect {r:?} outside toolbar {tb:?}");
+            assert!(r[0] >= -0.5 && r[0] + r[2] <= vw + 0.5, "toolbar control {key} rect {r:?} outside window width {vw}");
+        }
+
+        // About dialog fits inside the zoomed viewport.
+        rt.update(crate::about::open);
+        scale_frames(&mut rt, 4);
+        let close_rect = rt.presented("about-close").expect("about-close").0;
+        let card = rt.elements().into_iter().find(|e| !e.exiting && e.role == "dialog" && e.key.as_deref().is_some_and(|k| k.starts_with("about-"))).expect("about card");
+        for (name, r) in [("about-close", close_rect), ("about card", card.rect)] {
+            assert!(r[0] >= -0.5 && r[1] >= -0.5 && r[0] + r[2] <= vw + 0.5 && r[1] + r[3] <= vh + 0.5, "{name} {r:?} outside zoomed viewport {vw}x{vh}");
+        }
+        rt.update(|s, _| crate::about::close(s));
+        scale_frames(&mut rt, 2);
+
+        // The link annotation on page 0 still follows the pointer at 2x.
+        rt.update(|s, _| {
+            s.sidebar = false;
+            if let Some(t) = s.tab_mut() {
+                t.view.selection = None;
+            }
+        });
+        scale_frames(&mut rt, 4);
+        let (lx, ly) = view_point_of(&rt, 0, [100.0, 140.0]);
+        rt.pointer_move(lx, ly);
+        scale_frames(&mut rt, 2);
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        scale_frames(&mut rt, 4);
+        assert_eq!(rt.state.tab().expect("tab").view.vis.current, 1, "clicking the page 0 link at 2x should go to page 1");
+
+        // f: a deep scroll survives live 1x -> 2x -> 1x without premature clamping.
+        let mut rt = scale_runtime(1.0, 1.0);
+        rt.update(|s, _| {
+            let scale = s.scale;
+            if let Some(t) = s.tab_mut() {
+                t.view.scroll[1] = 1500.0;
+                let vp = t.view.viewport;
+                t.view.apply_scroll(vp, scale);
+            }
+        });
+        scale_frames(&mut rt, 2);
+        let deep = rt.state.tab().expect("tab").view.scroll[1];
+        assert!((deep - 1500.0).abs() < 1.0, "deep scroll setup {deep} expected 1500");
+        let (deep_page, deep_y) = visible_top_y(&rt);
+        for next in [2.0_f32, 1.0] {
+            rt.set_system_text_scale(next);
+            scale_frames(&mut rt, 4);
+            let (page, y) = visible_top_y(&rt);
+            assert_eq!(page, deep_page, "deep scroll page at text_scale={next}");
+            assert!((y - deep_y).abs() <= 2.0, "deep scroll PDF y at text_scale={next}: {y} drifted from {deep_y}");
+            assert_physical_100(&rt, next, 1.0, &format!("deep scroll text_scale={next}"));
+            if next == 1.0 {
+                let now = rt.state.tab().expect("tab").view.scroll[1];
+                assert!((now - deep).abs() <= 2.0, "deep scroll clamped on return to 1x: {deep} -> {now}");
+            }
+        }
+
+        // g: This Document in a split copies the view's ui_scale, keeping physical 100%.
+        let mut rt = scale_runtime(1.0, 2.0);
+        rt.update(|s, _| crate::split::pick_this(s));
+        scale_frames(&mut rt, 2);
+        {
+            let second = rt.state.tab().expect("tab").second.as_ref().expect("second view");
+            assert!((second.ui_scale - 2.0).abs() < 1e-3, "pick_this ui_scale {} expected 2.0", second.ui_scale);
+            assert!((second.user_zoom() - 1.0).abs() < 1e-2, "pick_this user_zoom {} expected 1.0", second.user_zoom());
+        }
+
+        // h: below 1.0 the titlebar follows Rune's caption-row floor, not a shrinking band.
+        let rt = scale_runtime(1.0, 0.5);
+        let tabs = rt.presented("tabs").expect("tabs").0;
+        let tabs_phys_h = tabs[3] * rt.env().scale;
+        assert!(tabs_phys_h >= crate::chrome::TITLEBAR_H - 0.5, "0.5x tabs physical height {tabs_phys_h} below {}", crate::chrome::TITLEBAR_H);
+        assert!((tabs_phys_h - crate::chrome::TITLEBAR_H).abs() < 2.0, "0.5x tabs physical height {tabs_phys_h} expected {}", crate::chrome::TITLEBAR_H);
+    }
+
+    fn sidebar_nav_rect(rt: &rune::Runtime<App>) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("sidebar") && e.role == "navigation")
+            .expect("sidebar navigation column")
+            .rect
+    }
+
+    /// #678: dragging the sidebar's edge resizes it within bounds in the same frame, double-click
+    /// resets it, narrow viewports clamp it without crushing the frame or losing the saved width,
+    /// and the width persists cleanly in the session.
+    #[test]
+    fn sidebar_drag_resize_clamp_reset_and_persist() {
+        let win = (1200.0, 800.0);
+        let app = crate::build_headless_app(win);
+        let mut rt = app.headless_runtime(win, rune::Env::new(false, 1.0));
+        rt.frame(SCALE_FRAME);
+        open_text_pdf(&mut rt);
+        rt.update(|s, _| {
+            s.sidebar = true;
+            s.edit.panel = crate::edit::Panel::Outline;
+            if let Some(tab) = s.tab_mut() {
+                tab.outline = vec![
+                    crate::tab::OutlineRow {
+                        depth: 0,
+                        title: "A very long outline heading that used to be truncated at the fixed 260 point sidebar width".into(),
+                        page: Some(0),
+                        top: None,
+                        open: true,
+                        action: None,
+                    },
+                    crate::tab::OutlineRow { depth: 1, title: "Section 1.1".into(), page: Some(1), top: None, open: true, action: None },
+                ];
+                tab.ov.rebuild(&tab.outline, false);
+            }
+        });
+        scale_frames(&mut rt, 3);
+
+        // Default width and omitted from session JSON.
+        assert_eq!(sidebar_nav_rect(&rt)[2], SIDEBAR_W);
+        let default_json = serde_json::to_string(&rt.state.session()).expect("session json");
+        assert!(!default_json.contains("sidebar_w"), "default width omitted: {default_json}");
+        let old: crate::session::Session = serde_json::from_str(r#"{"version":1,"active":0,"sidebar":true,"tabs":[]}"#).expect("older session");
+        assert_eq!(old.sidebar_w, None);
+        assert_eq!(clamp_sidebar_w(f32::NAN), SIDEBAR_W);
+        assert_eq!(clamp_sidebar_w(f32::INFINITY), SIDEBAR_W);
+        assert_eq!(clamp_sidebar_w(50.0), SIDEBAR_MIN_W);
+        assert_eq!(clamp_sidebar_w(9999.0), SIDEBAR_MAX_W);
+
+        // Hovering the grip shows the column-resize cursor.
+        let grip = rt.presented("sidebar-grip").expect("sidebar-grip").0;
+        let (gx, gy) = (grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5);
+        assert!((gx - SIDEBAR_W).abs() <= 0.5, "grip centered on sidebar edge: {grip:?}");
+        rt.pointer_move(gx, gy);
+        rt.frame(SCALE_FRAME);
+        assert_eq!(rt.cursor(), rune::Cursor::ResizeColumn);
+
+        // Drag wider: 260 -> 420, committing canvas width in the same frame as the move.
+        rt.pointer_down(gx, gy);
+        rt.frame(SCALE_FRAME);
+        rt.pointer_move(gx + 160.3, gy);
+        rt.frame(SCALE_FRAME);
+        assert_eq!(rt.state.sidebar_w, 420.0, "snaps to whole points");
+        assert_eq!(sidebar_nav_rect(&rt)[2], 420.0, "sidebar laid out at 420 in same frame");
+        assert!((rt.state.canvas[0] - (win.0 - 420.0 - INSET)).abs() <= 0.5, "canvas resized in same frame: {:?}", rt.state.canvas);
+        // Drag back to the exact starting x (dx == 0) restores 260 before releasing at 420.
+        rt.pointer_move(gx, gy);
+        rt.frame(SCALE_FRAME);
+        assert_eq!(rt.state.sidebar_w, SIDEBAR_W);
+        rt.pointer_move(gx + 160.0, gy);
+        rt.frame(SCALE_FRAME);
+        rt.pointer_up(gx + 160.0, gy);
+        rt.frame(SCALE_FRAME);
+        assert_eq!(sidebar_nav_rect(&rt)[2], 420.0);
+
+        // Session round-trip and boot viewport guess reflect the dragged width.
+        let json = serde_json::to_string(&rt.state.session()).expect("session json");
+        let saved: crate::session::Session = serde_json::from_str(&json).expect("session read back");
+        assert_eq!(saved.sidebar_w, Some(420.0));
+        let default_guess = crate::boot::viewport_guess(true, SIDEBAR_W, Default::default());
+        let wide_guess = crate::boot::viewport_guess(true, 420.0, Default::default());
+        assert_eq!(default_guess[0] - wide_guess[0], 420.0 - SIDEBAR_W);
+
+        // Drag past max -> clamped to SIDEBAR_MAX_W (640).
+        let grip = rt.presented("sidebar-grip").expect("sidebar-grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        rt.pointer_move(gx, gy);
+        rt.pointer_down(gx, gy);
+        rt.pointer_move(gx + 500.0, gy);
+        rt.pointer_up(gx + 500.0, gy);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.sidebar_w, SIDEBAR_MAX_W);
+        assert_eq!(sidebar_nav_rect(&rt)[2], SIDEBAR_MAX_W);
+        assert!(rt.presented("frame").expect("frame").0[2] >= SIDEBAR_MIN_FRAME_W);
+
+        // Viewport-resize clamping: never crushes the frame, preserves preferred width.
+        rt.set_viewport((700.0, 800.0), 1.0);
+        scale_frames(&mut rt, 3);
+        let side_700 = sidebar_nav_rect(&rt)[2];
+        let frame_700 = rt.presented("frame").expect("frame").0[2];
+        assert_eq!(side_700, 700.0 - INSET - SIDEBAR_MIN_FRAME_W);
+        assert_eq!(frame_700, SIDEBAR_MIN_FRAME_W);
+        // Click (even with slight vertical jitter) on the grip while clamped does not clobber
+        // the saved 640 pt preference.
+        let grip = rt.presented("sidebar-grip").expect("sidebar-grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        rt.pointer_move(gx, gy);
+        rt.pointer_down(gx, gy);
+        rt.frame(SCALE_FRAME);
+        rt.pointer_move(gx, gy + 1.0);
+        rt.frame(SCALE_FRAME);
+        rt.pointer_up(gx, gy + 1.0);
+        rt.frame(SCALE_FRAME);
+        assert_eq!(rt.state.sidebar_w, SIDEBAR_MAX_W);
+
+        rt.set_viewport((480.0, 800.0), 1.0);
+        scale_frames(&mut rt, 3);
+        assert_eq!(sidebar_nav_rect(&rt)[2], SIDEBAR_MIN_W);
+        assert!(rt.presented("frame").expect("frame").0[2] >= 270.0);
+
+        // Even narrower (e.g. pinned rail or notes open at minimum window): frame stays > 0.
+        rt.set_viewport((300.0, 800.0), 1.0);
+        scale_frames(&mut rt, 3);
+        assert!(sidebar_nav_rect(&rt)[2] > 0.0);
+        assert!(rt.presented("frame").expect("frame").0[2] >= 140.0);
+
+        rt.set_viewport((480.0, 800.0), 1.0);
+        rt.update(|s, _| s.edit.nt.open = true);
+        scale_frames(&mut rt, 3);
+        assert!(rt.presented("frame").expect("frame").0[2] >= 100.0);
+        rt.update(|s, _| s.edit.nt.open = false);
+
+        // Growing back restores the preferred 640 pt width.
+        rt.set_viewport(win, 1.0);
+        scale_frames(&mut rt, 3);
+        assert_eq!(sidebar_nav_rect(&rt)[2], SIDEBAR_MAX_W);
+
+        // Drag narrower past min -> clamped to SIDEBAR_MIN_W (200).
+        let grip = rt.presented("sidebar-grip").expect("sidebar-grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        rt.pointer_move(gx, gy);
+        rt.pointer_down(gx, gy);
+        rt.pointer_move(gx - 600.0, gy);
+        rt.pointer_up(gx - 600.0, gy);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.sidebar_w, SIDEBAR_MIN_W);
+        assert_eq!(sidebar_nav_rect(&rt)[2], SIDEBAR_MIN_W);
+
+        // Double-click resets to SIDEBAR_W (260).
+        rt.frame(1.0);
+        let grip = rt.presented("sidebar-grip").expect("sidebar-grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        rt.pointer_move(gx, gy);
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        rt.frame(SCALE_FRAME);
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.sidebar_w, SIDEBAR_W);
+        assert_eq!(sidebar_nav_rect(&rt)[2], SIDEBAR_W);
+
+        // Escape mid-drag cancels and restores the width from before the drag.
+        rt.frame(1.0);
+        let grip = rt.presented("sidebar-grip").expect("sidebar-grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        rt.pointer_move(gx, gy);
+        rt.pointer_down(gx, gy);
+        rt.frame(SCALE_FRAME);
+        rt.pointer_move(gx + 200.0, gy);
+        rt.frame(SCALE_FRAME);
+        assert_eq!(rt.state.sidebar_w, 460.0);
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        rt.frame(SCALE_FRAME);
+        assert_eq!(rt.state.sidebar_w, SIDEBAR_W);
+        assert_eq!(sidebar_nav_rect(&rt)[2], SIDEBAR_W);
+
+        // Opening a wide saved sidebar while Notes is open closes Notes when < 480 pt would remain.
+        rt.update(|s, _| {
+            s.sidebar = false;
+            s.sidebar_w = SIDEBAR_MAX_W;
+            s.edit.nt.open = true;
+        });
+        scale_frames(&mut rt, 3);
+        rt.update(|s, _| crate::edit::toggle_sidebar(s));
+        scale_frames(&mut rt, 2);
+        assert!(rt.state.sidebar && !rt.state.edit.nt.open, "wide sidebar closes Notes on 1200 pt window");
+        assert!(rt.presented("frame").expect("frame").0[2] >= 480.0);
+
+        // Default 260 stays untouched at 1180x860 under 2x text scale (590 logical pt).
+        assert_eq!(sidebar_w_in(SIDEBAR_W, 590.0, 0.0), SIDEBAR_W);
+    }
+
+    /// #678: Pages thumbnails, Outline rows and Saved tools tiles stay inside the sidebar at both
+    /// minimum and maximum widths, and the grip mirrors to the inner edge under RTL.
+    #[test]
+    fn sidebar_panels_fit_at_min_and_max_widths_and_rtl_grip_mirrors() {
+        let win = (1200.0, 800.0);
+        let app = crate::build_headless_app(win);
+        let mut rt = app.headless_runtime(win, rune::Env::new(false, 1.0));
+        rt.frame(SCALE_FRAME);
+        open_text_pdf(&mut rt);
+        rt.update(|s, _| {
+            s.sidebar = true;
+            s.edit.tp.enabled = true;
+            if let Some(tab) = s.tab_mut() {
+                tab.outline = vec![
+                    crate::tab::OutlineRow {
+                        depth: 0,
+                        title: "A very long outline heading to verify bounds at minimum and maximum widths".into(),
+                        page: Some(0),
+                        top: None,
+                        open: true,
+                        action: None,
+                    },
+                    crate::tab::OutlineRow { depth: 0, title: "Second heading".into(), page: Some(1), top: None, open: true, action: None },
+                ];
+                tab.ov.rebuild(&tab.outline, false);
+            }
+        });
+
+        for w in [SIDEBAR_MIN_W, SIDEBAR_W, SIDEBAR_MAX_W] {
+            // Outline
+            rt.update(|s, _| {
+                s.sidebar_w = w;
+                if let Some(tab) = s.tab_mut() {
+                    tab.outline_loaded = true;
+                }
+                crate::edit::show_panel(s, crate::edit::Panel::Outline);
+            });
+            scale_frames(&mut rt, 3);
+            let sb = sidebar_nav_rect(&rt);
+            assert_eq!(sb[2], w);
+            let sw = rt.presented("sidebar-switch").expect("sidebar-switch").0;
+            assert!(sw[0] >= sb[0] - 0.5 && sw[0] + sw[2] <= sb[0] + sb[2] + 0.5, "switch {sw:?} outside sidebar {sb:?} at {w}");
+            let outline = rt.presented("outline").expect("outline").0;
+            assert!(outline[0] >= sb[0] - 0.5 && outline[0] + outline[2] <= sb[0] + sb[2] + 0.5, "outline {outline:?} outside sidebar {sb:?} at {w}");
+            let row0 = rt.presented("o0").expect("outline row o0").0;
+            assert!(row0[0] >= sb[0] - 0.5 && row0[0] + row0[2] <= sb[0] + sb[2] + 0.5, "o0 {row0:?} outside sidebar {sb:?} at {w}");
+
+            // Pages (thumbnails)
+            rt.update(|s, _| crate::edit::show_panel(s, crate::edit::Panel::Pages));
+            scale_frames(&mut rt, 3);
+            let thumbs = rt.presented("thumbs").expect("thumbs").0;
+            assert!(thumbs[0] >= sb[0] - 0.5 && thumbs[0] + thumbs[2] <= sb[0] + sb[2] + 0.5, "thumbs {thumbs:?} outside sidebar {sb:?} at {w}");
+            let p0 = rt.presented("p0").expect("thumb row p0").0;
+            assert!(p0[0] >= sb[0] - 0.5 && p0[0] + p0[2] <= sb[0] + sb[2] + 0.5, "p0 {p0:?} outside sidebar {sb:?} at {w}");
+            let thumb = rt.presented("thumb").expect("thumb").0;
+            assert!(thumb[0] >= sb[0] - 0.5 && thumb[0] + thumb[2] <= sb[0] + sb[2] + 0.5, "thumb {thumb:?} outside sidebar {sb:?} at {w}");
+
+            // Saved tools (tool palette)
+            rt.update(|s, _| crate::edit::show_panel(s, crate::edit::Panel::ToolPalette));
+            scale_frames(&mut rt, 3);
+            let tiles: Vec<[f32; 4]> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("tool-palette-tile-") && !k.ends_with("-mode")))
+                .map(|e| e.rect)
+                .collect();
+            assert!(!tiles.is_empty(), "expected starter tool palette tiles at {w}");
+            for r in &tiles {
+                assert!(r[0] >= sb[0] - 0.5 && r[0] + r[2] <= sb[0] + sb[2] + 0.5, "tile {r:?} outside sidebar {sb:?} at {w}");
+            }
+            if w == SIDEBAR_W {
+                assert_eq!(tiles[0][2], 118.0, "default 260 pt sidebar keeps exact 118 pt tiles");
+            }
+        }
+
+        // RTL: body mirrors the sidebar to the right and pins sidebar-grip to its inner (left) edge.
+        let mut rtl_app = test_app_with_outline();
+        rtl_app.sidebar_w = 320.0;
+        let mut rtl_rt = rune::Runtime::new(
+            rtl_app,
+            |s: &App, cx: &mut rune::Cx<App>| {
+                let k = kit(false);
+                let sz = cx.window_size();
+                col().dir(Direction::Rtl).w_full().h_full().child(body(s, k, false, sz, 0.0, el().w_full().h_full()))
+            },
+            (1000.0, 600.0),
+            rune::Env::new(false, 1.0),
+        );
+        rtl_rt.frame(SCALE_FRAME);
+        let sb = sidebar_nav_rect(&rtl_rt);
+        let grip = rtl_rt.presented("sidebar-grip").expect("rtl sidebar-grip").0;
+        let gx = grip[0] + grip[2] * 0.5;
+        assert!((sb[0] - (1000.0 - 320.0)).abs() <= 0.5, "RTL sidebar on right: {sb:?}");
+        assert!((gx - sb[0]).abs() <= 0.5, "RTL grip on sidebar's inner edge: grip={grip:?} sb={sb:?}");
+    }
+
+    /// #894: moving the pointer to the top edge of the window (y = 0.5 / 2.0) over a horizontal
+    /// tab or the new-tab button switches/opens tabs directly, while keeping the visual pill inset
+    /// calm and leaving empty titlebar space draggable.
+    #[test]
+    fn horizontal_tabs_and_new_tab_are_clickable_from_top_edge() {
+        let win = (1200.0, 800.0);
+        let app = crate::build_headless_app(win);
+        let mut rt = app.headless_runtime(win, rune::Env::new(false, 1.0));
+        rt.frame(SCALE_FRAME);
+        rt.update(|s, _| {
+            let mut t1 = crate::tab::Tab::new(10, std::path::PathBuf::from("alpha.pdf"));
+            t1.title = "alpha.pdf".into();
+            let mut t2 = crate::tab::Tab::new(11, std::path::PathBuf::from("beta.pdf"));
+            t2.title = "beta.pdf".into();
+            let mut t3 = crate::tab::Tab::new(12, std::path::PathBuf::from("gamma.pdf"));
+            t3.title = "gamma.pdf".into();
+            s.tabs = vec![t1, t2, t3];
+            s.active = 0;
+        });
+        scale_frames(&mut rt, 3);
+
+        let bar = rt.presented("tabs").expect("tabs bar").0;
+        assert!(bar[1].abs() <= 0.5, "tab bar starts at top edge: {bar:?}");
+
+        let tab1 = rt.presented("t-10").expect("tab 10").0;
+        let tab2 = rt.presented("t-11").expect("tab 11").0;
+        let tab3 = rt.presented("t-12").expect("tab 12").0;
+        let plus = rt.presented("new-tab").expect("new-tab").0;
+
+        // Clicking at y = 0.5 over inactive tab 2's horizontal center switches to tab 2.
+        let t2_cx = tab2[0] + tab2[2] * 0.5;
+        rt.pointer_move(t2_cx, 0.5);
+        rt.pointer_down(t2_cx, 0.5);
+        rt.pointer_up(t2_cx, 0.5);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.active, 1, "click at y=0.5 over tab 2 (rect {tab2:?}) must activate tab 2");
+
+        // Clicking at y = 2.0 over inactive tab 3's horizontal center switches to tab 3.
+        let t3_cx = tab3[0] + tab3[2] * 0.5;
+        rt.pointer_move(t3_cx, 2.0);
+        rt.pointer_down(t3_cx, 2.0);
+        rt.pointer_up(t3_cx, 2.0);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.active, 2, "click at y=2.0 over tab 3 (rect {tab3:?}) must activate tab 3");
+
+        // Clicking at y = 0.5 over tab 1 switches back to tab 1.
+        let t1_cx = tab1[0] + tab1[2] * 0.5;
+        rt.pointer_move(t1_cx, 0.5);
+        rt.pointer_down(t1_cx, 0.5);
+        rt.pointer_up(t1_cx, 0.5);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.active, 0, "click at y=0.5 over tab 1 (rect {tab1:?}) must activate tab 1");
+
+        // Clicking empty titlebar space to the right of `+` must NOT switch tabs and must still
+        // act as a window-drag region.
+        let empty_x = (plus[0] + plus[2] + 80.0).min(win.0 - 160.0);
+        rt.pointer_move(empty_x, 0.5);
+        rt.pointer_down(empty_x, 0.5);
+        rt.pointer_move(empty_x + 16.0, 0.5);
+        let drag_action = rt.take_titlebar_action();
+        rt.pointer_up(empty_x + 16.0, 0.5);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.active, 0, "clicking empty space to the right of tabs must not switch tabs");
+        assert!(drag_action.is_some(), "dragging empty titlebar space at y=0.5 must start window drag");
+
+        // Dragging tab 1 from y = 1.0 past tab 2 reorders tab 1 after tab 2.
+        let from_x = tab1[0] + tab1[2] * 0.5;
+        let to_x = tab2[0] + tab2[2] * 0.75;
+        rt.pointer_move(from_x, 1.0);
+        rt.pointer_down(from_x, 1.0);
+        rt.frame(SCALE_FRAME);
+        for step in 1..=8 {
+            let x = from_x + (to_x - from_x) * (step as f32 / 8.0);
+            rt.pointer_move(x, 1.0);
+            rt.frame(SCALE_FRAME);
+        }
+        rt.pointer_up(to_x, 1.0);
+        scale_frames(&mut rt, 3);
+        let order: Vec<u64> = rt.state.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![11, 10, 12], "dragging tab 1 from y=1.0 must reorder tabs");
+
+        // Right-clicking tab 2 at y = 1.0 opens its context menu.
+        let tab2_after = rt.presented("t-11").expect("tab 11 after reorder").0;
+        let r_cx = tab2_after[0] + tab2_after[2] * 0.5;
+        rt.pointer_move(r_cx, 1.0);
+        rt.secondary_down(r_cx, 1.0);
+        rt.secondary_up(r_cx, 1.0);
+        scale_frames(&mut rt, 2);
+        assert!(rt.state.own_menu.is_some(), "right-click at y=1.0 over tab must open tab menu");
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        scale_frames(&mut rt, 2);
+        assert!(rt.state.own_menu.is_none());
+
+        // Clicking `+` at y = 0.5 opens a new Start tab.
+        let plus_now = rt.presented("new-tab").expect("new-tab").0;
+        let p_cx = plus_now[0] + plus_now[2] * 0.5;
+        let before_n = rt.state.tabs.len();
+        rt.pointer_move(p_cx, 0.5);
+        rt.pointer_down(p_cx, 0.5);
+        rt.pointer_up(p_cx, 0.5);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.tabs.len(), before_n + 1, "click at y=0.5 over `+` (rect {plus_now:?}) must open a new tab");
+        assert!(rt.state.tab().is_some_and(|t| t.start), "new tab opened from y=0.5 must be active Start tab");
+
+        // Visual pills stay calmly inset at y = 8..36 (28 pt tall), aligned with leading controls.
+        let pill_rect = rt.presented("t-11/tab-pill").expect("tab 11 visual pill").0;
+        assert!((pill_rect[1] - 8.0).abs() <= 0.5 && (pill_rect[3] - TAB_PILL_H).abs() <= 0.5, "visual tab pill must remain 28 pt tall at y=8: {pill_rect:?}");
+        let plus_pill = rt.presented("new-tab/new-tab-pill").expect("new-tab visual pill").0;
+        assert!((plus_pill[1] - 8.0).abs() <= 0.5 && (plus_pill[3] - TAB_PILL_H).abs() <= 0.5, "visual + pill must remain 28 pt tall at y=8: {plus_pill:?}");
+
+        // Hovering at y = 0.5 over an inactive tab hovers that tab without moving downward.
+        let hover_tab = rt.presented("t-11").expect("tab 11").0;
+        rt.pointer_move(hover_tab[0] + hover_tab[2] * 0.5, 0.5);
+        rt.frame(SCALE_FRAME);
+        assert_eq!(rt.state.tab_drag.hovered(), Some("11"), "hovering at y=0.5 must hover tab 11");
+
+        // Double-clicking empty titlebar space at y = 0.5 requests zoom/maximize without switching tabs.
+        let active_before_dbl = rt.state.active;
+        let plus_after = rt.presented("new-tab").expect("new-tab after adding start tab").0;
+        let empty_x2 = (plus_after[0] + plus_after[2] + 80.0).min(win.0 - 160.0);
+        rt.pointer_move(empty_x2, 0.5);
+        rt.pointer_down(empty_x2, 0.5);
+        rt.pointer_up(empty_x2, 0.5);
+        rt.frame(SCALE_FRAME);
+        rt.pointer_down(empty_x2, 0.5);
+        let dbl_action = rt.take_titlebar_action();
+        rt.pointer_up(empty_x2, 0.5);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.active, active_before_dbl, "double-clicking empty titlebar space must not switch tabs");
+        assert!(matches!(dbl_action, Some(rune::TitlebarAction::DoubleClick)), "double-clicking empty space at y=0.5 must trigger titlebar double-click: {dbl_action:?}");
+
+        // Middle-clicking a tab at y = 1.0 closes it.
+        let tab3_now = rt.presented("t-12").expect("tab 12").0;
+        let m_cx = tab3_now[0] + tab3_now[2] * 0.5;
+        let count_before_mid = rt.state.tabs.len();
+        rt.pointer_move(m_cx, 1.0);
+        rt.button_down(m_cx, 1.0, rune::PointerButton::Middle);
+        rt.button_up(m_cx, 1.0, rune::PointerButton::Middle);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.tabs.len(), count_before_mid - 1, "middle-click at y=1.0 must close tab");
+        assert!(rt.state.tabs.iter().all(|t| t.id != 12), "tab 12 must be closed");
+
+        // Clicking the tab's close button closes it.
+        let t10 = rt.presented("t-10").expect("tab 10").0;
+        rt.pointer_move(t10[0] + t10[2] * 0.5, 22.0);
+        rt.frame(SCALE_FRAME);
+        let close_btn = rt.presented("tab-close-10").expect("close button for tab 10").0;
+        let count_before_x = rt.state.tabs.len();
+        rt.pointer_move(close_btn[0] + close_btn[2] * 0.5, close_btn[1] + close_btn[3] * 0.5);
+        rt.pointer_down(close_btn[0] + close_btn[2] * 0.5, close_btn[1] + close_btn[3] * 0.5);
+        rt.pointer_up(close_btn[0] + close_btn[2] * 0.5, close_btn[1] + close_btn[3] * 0.5);
+        scale_frames(&mut rt, 2);
+        assert_eq!(rt.state.tabs.len(), count_before_x - 1, "clicking close button must close tab 10");
+        assert!(rt.state.tabs.iter().all(|t| t.id != 10), "tab 10 must be closed");
+
+        // Text scales (0.85x, 1.5x, 2.0x): top-edge clicks still switch tabs.
+        for scale in [0.85_f32, 1.5, 2.0] {
+            let mut srt = scale_runtime(1.0, scale);
+            srt.update(|s, _| {
+                let mut t1 = crate::tab::Tab::new(30, std::path::PathBuf::from("one.pdf"));
+                t1.title = "one.pdf".into();
+                let mut t2 = crate::tab::Tab::new(31, std::path::PathBuf::from("two.pdf"));
+                t2.title = "two.pdf".into();
+                s.tabs = vec![t1, t2];
+                s.active = 0;
+            });
+            scale_frames(&mut srt, 3);
+            let r2 = srt.presented("t-31").expect("scaled tab 31").0;
+            assert!(r2[1].abs() <= 0.5, "scale {scale}: tab 31 hit box must start at y=0: {r2:?}");
+            let cx = r2[0] + r2[2] * 0.5;
+            srt.pointer_move(cx, 0.5);
+            srt.pointer_down(cx, 0.5);
+            srt.pointer_up(cx, 0.5);
+            scale_frames(&mut srt, 2);
+            assert_eq!(srt.state.active, 1, "scale {scale}: click at y=0.5 must switch to tab 31");
+        }
+
+        // Leading-inset titlebar (traffic lights, row_pad = TOP_ROW_PAD): tab hit box reaches y=0
+        // while visual pill and leading menu button stay aligned below TOP_ROW_PAD.
+        // Passing height = 0.0 keeps caption_row == false on Linux so this always exercises TOP_ROW_PAD.
+        let mut mac_app = crate::app::init();
+        let mut m1 = crate::tab::Tab::new(40, std::path::PathBuf::from("a.pdf"));
+        m1.title = "a.pdf".into();
+        let mut m2 = crate::tab::Tab::new(41, std::path::PathBuf::from("b.pdf"));
+        m2.title = "b.pdf".into();
+        mac_app.tabs = vec![m1, m2];
+        mac_app.active = 0;
+        let mut mac_rt = rune::Runtime::new(
+            mac_app,
+            |s: &App, _: &mut rune::Cx<App>| {
+                let k = kit(false);
+                col().w_full().h_full().child(tab_bar(s, k, rune::ChromeInsets::new(74.0, 0.0, 0.0), Some(800.0)))
+            },
+            (1000.0, 120.0),
+            rune::Env::new(false, 1.0),
+        );
+        mac_rt.frame(SCALE_FRAME);
+        let mac_t2 = mac_rt.presented("t-41").expect("mac tab 41").0;
+        let mac_pill = mac_rt.presented("t-41/tab-pill").expect("mac tab 41 pill").0;
+        let mac_menu = mac_rt.presented("app-menu").expect("mac menu").0;
+        assert!(mac_t2[1].abs() <= 0.5, "mac insets: tab hit box must start at y=0: {mac_t2:?}");
+        assert!((mac_pill[1] - mac_menu[1]).abs() <= 0.5, "mac insets: visual pill y={} must align with menu button y={}", mac_pill[1], mac_menu[1]);
+        let mcx = mac_t2[0] + mac_t2[2] * 0.5;
+        mac_rt.pointer_move(mcx, 0.5);
+        mac_rt.pointer_down(mcx, 0.5);
+        mac_rt.pointer_up(mcx, 0.5);
+        scale_frames(&mut mac_rt, 2);
+        assert_eq!(mac_rt.state.active, 1, "mac insets: click at y=0.5 must switch to tab 41");
+
+        // RTL layout: clicking at y = 0.5 over the inactive tab switches cleanly.
+        let mut rtl_app = crate::app::init();
+        let mut r1 = crate::tab::Tab::new(50, std::path::PathBuf::from("rtl1.pdf"));
+        r1.title = "rtl1.pdf".into();
+        let mut r2 = crate::tab::Tab::new(51, std::path::PathBuf::from("rtl2.pdf"));
+        r2.title = "rtl2.pdf".into();
+        rtl_app.tabs = vec![r1, r2];
+        rtl_app.active = 0;
+        let mut rtl_rt = rune::Runtime::new(
+            rtl_app,
+            |s: &App, _: &mut rune::Cx<App>| {
+                let k = kit(false);
+                col().dir(Direction::Rtl).w_full().h_full().child(tab_bar(s, k, rune::ChromeInsets::default(), Some(800.0)))
+            },
+            (1000.0, 120.0),
+            rune::Env::new(false, 1.0),
+        );
+        rtl_rt.frame(SCALE_FRAME);
+        let rt1 = rtl_rt.presented("t-50").expect("rtl tab 50").0;
+        let rt2 = rtl_rt.presented("t-51").expect("rtl tab 51").0;
+        assert!(rt1[0] > rt2[0], "RTL tab 50 ({rt1:?}) must sit to the right of tab 51 ({rt2:?})");
+        assert!(rt2[1].abs() <= 0.5, "RTL tab 51 hit box must start at y=0: {rt2:?}");
+        let rcx = rt2[0] + rt2[2] * 0.5;
+        rtl_rt.pointer_move(rcx, 0.5);
+        rtl_rt.pointer_down(rcx, 0.5);
+        rtl_rt.pointer_up(rcx, 0.5);
+        scale_frames(&mut rtl_rt, 2);
+        assert_eq!(rtl_rt.state.active, 1, "RTL: click at y=0.5 must switch to tab 51");
+
+        // Grouped tabs: expanded group paints a single group-accent bar (never duplicated on the
+        // outer full-height slot), and a collapsed group emits no stray separator before the next tab.
+        let mut grp_app = crate::app::init();
+        let mut g1 = crate::tab::Tab::new(60, std::path::PathBuf::from("g1.pdf"));
+        g1.title = "g1.pdf".into();
+        let mut g2 = crate::tab::Tab::new(61, std::path::PathBuf::from("g2.pdf"));
+        g2.title = "g2.pdf".into();
+        g2.group = Some(1);
+        let mut g3 = crate::tab::Tab::new(62, std::path::PathBuf::from("g3.pdf"));
+        g3.title = "g3.pdf".into();
+        let mut g4 = crate::tab::Tab::new(63, std::path::PathBuf::from("g4.pdf"));
+        g4.title = "g4.pdf".into();
+        grp_app.tabs = vec![g1, g2, g3, g4];
+        grp_app.active = 3;
+        grp_app.tab_groups = vec![reader_core::tabs::TabGroup { id: 1, name: "Grp".into(), color: 0, collapsed: false }];
+        let mut grp_rt = rune::Runtime::new(
+            grp_app,
+            |s: &App, _: &mut rune::Cx<App>| {
+                let k = kit(false);
+                col().w_full().h_full().child(tab_bar(s, k, rune::ChromeInsets::default(), Some(800.0)))
+            },
+            (1000.0, 120.0),
+            rune::Env::new(false, 1.0),
+        );
+        grp_rt.frame(SCALE_FRAME);
+        let accent_count = grp_rt.elements().into_iter().filter(|e| !e.exiting && e.key.as_deref() == Some("group-accent")).count();
+        assert_eq!(accent_count, 1, "expanded grouped tab must render exactly one group-accent bar");
+        grp_rt.update(|s, _| s.tab_groups[0].collapsed = true);
+        scale_frames(&mut grp_rt, 2);
+        assert!(grp_rt.presented("t-62/tab-separator").is_none(), "tab immediately after a collapsed group must have no stray separator");
+
+        // Vertical tabs mode keeps working with zero regression.
+        rt.update(|s, _| s.tab_layout.vertical = true);
+        scale_frames(&mut rt, 3);
+        assert!(rt.presented("tab-rail").is_some(), "vertical tab rail must mount cleanly");
     }
 }

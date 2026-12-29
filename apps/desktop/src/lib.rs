@@ -10,6 +10,7 @@ pub mod agents;
 #[path = "off/agents.rs"]
 pub mod agents;
 pub mod app;
+pub mod appearance;
 #[cfg(feature = "scanner")]
 pub mod scan;
 #[cfg(not(feature = "scanner"))]
@@ -48,6 +49,7 @@ pub mod plugins;
 pub mod keymap;
 pub mod launch;
 pub mod layers;
+pub mod link_preview;
 pub use reader_view_core::{layout, releases};
 pub mod logs;
 // Media: the documents' videos and sounds, their controls, and each platform's player.
@@ -75,6 +77,7 @@ pub mod ocr_view;
 #[cfg(all(any(windows, all(target_os = "linux", not(target_env = "ohos"))), feature = "ocr-native"))]
 pub mod ocr_models;
 pub mod outline;
+pub mod overlay;
 pub mod own_menu;
 pub mod palette;
 // Presenting: full screen, one page at a time (src/present.rs), and how it's drawn.
@@ -123,8 +126,10 @@ pub mod updater;
 #[path = "off/updater.rs"]
 pub mod updater;
 pub mod tab;
+pub mod task;
 pub mod theme_color;
 pub mod tiles;
+pub mod toolbox;
 pub mod tools;
 pub mod viewer;
 pub mod whats_new;
@@ -146,12 +151,22 @@ use rune::{AppSpec, Cx, El, PopupMenuRequest, Tx, col};
 pub const WINDOW: (f32, f32) = (1180.0, 860.0);
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let text_scale = app::sanitize_text_scale(cx.system_text_scale());
+    s.observed_text_scale.set(text_scale);
+    cx.zoom(text_scale);
+    if (text_scale - 1.0).abs() > 1e-4 {
+        cx.titlebar_height(chrome::TITLEBAR_H * text_scale.max(1.0));
+    }
     edit::sign::graph::motion(s, cx.is_reduced_motion());
     s.reduced_motion.set(cx.is_reduced_motion());
+    s.hover_none.set(cx.hover_none());
+    present::observe_full_screen(s, cx.is_full_screen());
     #[cfg(target_arch = "wasm32")]
     edit::sign::graph::position(s,cx);
     launch::mark("app.view.first");
-    let dark = cx.system_dark();
+    let system_dark = cx.system_dark();
+    s.observed_system_dark.set(system_dark);
+    let dark = appearance::dark(system_dark);
     let insets = cx.chrome_insets();
     // The strip's width matters only while the tabs can't all have their full width.
     let fits = chrome::full_strip_w(s.tabs.len());
@@ -194,6 +209,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                 {
                     sp.compare_pick = true;
                 }
+                if task::dropped(s, files) {
+                    return;
+                }
                 // Images on an empty window or a Start tab: a new document of them (with a document open, images
                 // go on a page or in the sidebar, which take them first).
                 let (images, other): (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) = files.iter().cloned().partition(|f| edit::image_pages::is_image(f));
@@ -217,22 +235,43 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     let root = root
         .on_key_up(keymap::key_up)
-        .on_window_focus(|s: &mut App, focused: bool, tx: &mut Tx| {
-            if focused {
-                tx.live_only();
-            } else {
-                s.clear_bars();
-            }
+        .on_any_press(|s: &mut App, _, p: rune::PointerEvent, _| {
+            s.keyed = false;
+            s.alt_tap = None;
+            link_preview::pressed(s, [p.window_x, p.window_y]);
         })
-        .on_any_press(|s: &mut App, _, _, _| s.keyed = false)
         // Nothing fades, scales or slides in (DESIGN.md); leaving keeps its motion.
         .instant_entrances()
         .on_button(nav::on_button)
-        .child(chrome::tab_bar(s, k, insets, strip_w))
+        .child(chrome::tab_bar(s, k, insets, strip_w));
+    let with_viewer = |cx: &Cx<App>| {
         // Changing tab orientation replaces the body's parent. An exiting copy would
         // paint its old paper over the live page while the GPU slot has already moved.
-        .child(rail::body(s, k, cx.window_size(), cx.layout_with("body", |r| r[1]).unwrap_or(chrome::TITLEBAR_H), viewer::viewer(s, k, dark)).transition(rune::Transition::none()));
-    let root = files::drop_target(root);
+        let body = rail::body(s, k, cx.window_size(), cx.layout_with("body", |r| r[1]).unwrap_or(chrome::titlebar_h(text_scale)), viewer::viewer(s, k, dark));
+        // Deliver OS theme flips in the same frame before painting so Follow app page appearance
+        // updates immediately even while the window is idle; omitted whenever already in sync.
+        let body = if system_dark != s.system_dark {
+            body.child(
+                rune::el()
+                    .key(format!("system-dark-sync-{}", system_dark as u8))
+                    .absolute(0.0, 0.0)
+                    .size(0.0, 0.0)
+                    .a11y_hidden()
+                    .on_mount(move |s: &mut App, tx: &mut Tx| {
+                        if s.set_system_dark(system_dark) {
+                            tx.instant();
+                        } else {
+                            tx.live_only();
+                        }
+                    }),
+            )
+        } else {
+            body
+        };
+        files::drop_target(root.child(body.transition(rune::Transition::none())))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let root = with_viewer(cx);
     // Linux has no native pop-up menus: Rune hands them over and rune-kit draws them.
     let mut layer = Vec::new();
     // Settings' screen, over the document below the titlebar and under every dialog.
@@ -250,6 +289,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     edit::pages::layers(s, k, &mut layer);
     edit::markup::layers(s, k, &mut layer);
     arrange::layers(s, k, &mut layer);
+    overlay::layers(s, k, &mut layer);
     reading::view::layers(s, k, &mut layer);
     scan::layers(s, k, &mut layer);
     // A presentation over the window, under the dialogs (a document link's question shows over it).
@@ -303,13 +343,41 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         })
         .build(k, &mut layer);
     }
+    // The browser's preview canvas must yield to menus and dialogs.
+    #[cfg(target_arch = "wasm32")]
+    let root = {
+        s.edit.placement.window_layer.set(!layer.is_empty());
+        with_viewer(cx)
+    };
     let layer: Vec<El> = layer.into_iter().map(|e| chrome::overlay(e, s.keyed)).collect();
     launch::mark("app.view.built");
     // The window lays out in the interface's language's direction (the pages keep the PDF's).
     // A paste with no field focused (the browser's ⌘V, macOS's Edit ▸ Paste): a text box copied
     // here while the clipboard holds its words (edit/text_box.rs), else what the clipboard holds,
     // for an image on the page (edit/picture.rs).
-    rune_kit::root(root, layer).dir(i18n::direction()).on_paste_content(edit::text_box::on_paste)
+    rune_kit::root(root, layer)
+        .dir(i18n::direction())
+        .on_paste_content(edit::text_box::on_paste)
+        .on_window_focus(|s: &mut App, focused: bool, tx: &mut Tx| {
+            let was = s.window_focused;
+            keymap::alt_focus(s, focused, tx);
+            if focused {
+                // Grid page selection reads window_focused in view() to switch between active
+                // accent and inactive grey; commit when regaining focus with selected grid pages.
+                let grid_selected = !was && arrange::grid(s) && s.tab().is_some_and(|t| !t.edit.selected.is_empty());
+                if !grid_selected {
+                    tx.live_only();
+                }
+            } else {
+                s.clear_bars();
+                link_preview::dismiss(s);
+            }
+        })
+        .on_wheel(|s: &mut App, _, tx: &mut Tx| {
+            s.alt_tap = None;
+            tx.live_only();
+            false
+        })
 }
 
 
@@ -324,6 +392,19 @@ pub fn init_headless_process() {
         frames::init();
         i18n::init();
     });
+}
+
+/// Save the session at quit, preserving open tabs for the next launch when an update is
+/// restarting the app (`s.updates.restarting`). If installing or spawning the relaunch does
+/// not happen, rewrite the session without `reopen_once` so a later manual launch still
+/// honours `reopen-documents = false`.
+pub(crate) fn quit_session_and_update(s: &mut App, run_updater: impl FnOnce(bool) -> bool) {
+    let relaunch = s.updates.restarting;
+    s.save_session_for_quit(relaunch);
+    let relaunched = run_updater(relaunch);
+    if relaunch && !relaunched {
+        s.save_session(true);
+    }
 }
 
 /// A Rune app over this window's state with no window: Rune's headless runtime drives `view` and
@@ -341,13 +422,17 @@ pub fn build_headless_app(size: (f32, f32)) -> rune::App<app::App> {
     rune::App::new(spec)
         // Tab and Shift+Tab visit every control, as the window has them.
         .tab_visits_controls(true)
+        .wheel_glide(app::smooth_scroll())
+        // Standalone modifier key presses and releases reach `keymap::after` for lone-Alt menu
+        // activation, distinguishing real presses from focus-in sync and inferred releases (#734).
+        .modifier_keys()
         // Every key goes to the keymap first, before whatever has focus (keymap.rs).
         .on_key_capture(keymap::dispatch)
-        // Option (Alt) held moves one pane of a synced split alone; a tap of Alt alone opens the
-        // ≡ menu off macOS.
+        // Option (Alt) held moves one pane of a synced split alone; other modifiers disarm a
+        // pending Alt tap.
         .on_modifiers(|s: &mut App, m: rune::Mods, tx: &mut Tx| {
-            let tapped = keymap::alt_tap(s, m);
-            if !split::alt(s, m.alt) && !tapped {
+            keymap::alt_mods(s, m, tx);
+            if !split::alt(s, m.alt) {
                 tx.live_only();
             }
         })
@@ -358,18 +443,19 @@ pub fn build_headless_app(size: (f32, f32)) -> rune::App<app::App> {
         })
         .on_quit(|s: &mut App, _tx: &mut Tx| {
             s.plugins.entries.clear();
-            s.save_session(true);
+            recents::flush(s);
             recovery::flush(s);
-            updater::on_quit(s.updates.restarting);
+            quit_session_and_update(s, updater::on_quit);
             gpu::settle();
             reader_log::flush();
         })
         .on_popup_menu(|s: &mut App, req: PopupMenuRequest, _tx: &mut Tx| s.popup = Some(req))
-        .on_focus(|s: &mut App, focused: bool, tx: &mut Tx| {
-            keymap::alt_focus(s, focused, tx);
+        .on_focus(|s: &mut App, focused: bool, _tx: &mut Tx| {
             if focused {
                 app::reload_config(s);
                 default_app::focused(s);
+            } else {
+                link_preview::dismiss(s);
             }
         })
         .on_rest(rest::on_rest)
@@ -380,7 +466,7 @@ pub fn build_headless_app(size: (f32, f32)) -> rune::App<app::App> {
 /// The running window, shared by file launches and menu refreshes.
 static WINDOW_HANDLE: std::sync::OnceLock<rune::AppHandle<App>> = std::sync::OnceLock::new();
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
 fn reopen() {
     // Unlike a focus request, open consumes the launcher's activation token on Linux.
     if let Some(window) = WINDOW_HANDLE.get() {
@@ -416,9 +502,9 @@ pub fn run() {
     i18n::start();
     logs::init();
     launch::mark("logs.started");
-    // Wayland app_id and X11 WM_CLASS: desktops match it to the .desktop entry and its icon
-    // (scripts/package-linux.sh names both after it).
-    rune::set_app_id(brand::BUNDLE_ID);
+    // Wayland app_id and X11 WM_CLASS: desktops match it to the .desktop entry and its icon.
+    // Flatpak launches with the sandbox's app id; native packages use the bundle id.
+    rune::set_app_id(brand::app_id());
     // The windows' icon where the desktop doesn't take it from the bundle or the desktop entry:
     // the executable's own icon on Windows (build.rs), on Linux the
     // 256 px PNG (X11, and Wayland compositors with xdg-toplevel-icon).
@@ -478,13 +564,19 @@ pub fn run() {
         // setting (off by default, Tab there reaches only text fields and lists): the window is
         // driven by the keyboard throughout, as VS Code's and Chrome's are.
         .tab_visits_controls(true)
+        .wheel_glide(app::smooth_scroll())
+        // Before the window is made, so its titlebar opens in the appearance chosen.
+        .color_scheme(appearance::chosen())
+        // Standalone modifier key presses and releases reach `keymap::after` for lone-Alt menu
+        // activation, distinguishing real presses from focus-in sync and inferred releases (#734).
+        .modifier_keys()
         // Every key goes to the keymap first, before whatever has focus (keymap.rs).
         .on_key_capture(keymap::dispatch)
-        // ⌥ (Alt) held moves one pane of a synced split alone; a tap of Alt alone opens the ≡
-        // menu off macOS.
+        // ⌥ (Alt) held moves one pane of a synced split alone; other modifiers disarm a pending
+        // Alt tap.
         .on_modifiers(|s: &mut App, m: rune::Mods, tx: &mut Tx| {
-            let tapped = keymap::alt_tap(s, m);
-            if !split::alt(s, m.alt) && !tapped {
+            keymap::alt_mods(s, m, tx);
+            if !split::alt(s, m.alt) {
                 tx.live_only();
             }
         })
@@ -513,30 +605,31 @@ pub fn run() {
                 s.open_path(f.clone());
             }
             // D-Bus Open delivers files without a secondary process's arguments.
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             reopen();
         })
         .on_quit(|s: &mut App, _tx: &mut rune::Tx| {
             synctex::stop();
             s.plugins.entries.clear();
-            s.save_session(true);
+            recents::flush(s);
             recovery::flush(s);
             for t in s.tabs.iter().filter(|t| t.edit.untitled) {
                 edit::image_pages::forget(&t.path);
             }
             // A staged update goes in now, and Restart to update opens it once this process is gone.
-            updater::on_quit(s.updates.restarting);
+            quit_session_and_update(s, updater::on_quit);
             // The process may end inside Rune's quit (macOS): no GPU build may outlive it.
             gpu::settle();
             reader_log::flush();
         })
         .on_popup_menu(|s: &mut App, req: PopupMenuRequest, _tx: &mut Tx| s.popup = Some(req))
-        .on_focus(|s: &mut App, focused: bool, tx: &mut Tx| {
-            keymap::alt_focus(s, focused, tx);
+        .on_focus(|s: &mut App, focused: bool, _tx: &mut Tx| {
             if focused {
                 // The settings file again, if it was edited while the window was away.
                 app::reload_config(s);
                 default_app::focused(s);
+            } else {
+                link_preview::dismiss(s);
             }
         })
         .on_rest(rest::on_rest)
@@ -560,7 +653,7 @@ pub fn run() {
     // Minimised, the working set goes back to Windows (rest.rs).
     #[cfg(windows)]
     let app = app.on_visibility(rest::on_visibility);
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
     let app = app.on_open_args(|app, launch, _| {
         if boot::open_args(app, launch) {
             reopen();

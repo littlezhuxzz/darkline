@@ -40,6 +40,8 @@ export interface RuneNapiModule {
   start(): number;
   /** Set display density (physical px per logical point). */
   setDensity(density: number): void;
+  /** Report the device product model (used to pick the CPU renderer on emulators). */
+  setDeviceModel(model: string): void;
   /** Pause native vsync frame callbacks and invoke on_rest. */
   onBackground(): void;
   /** Resume native vsync frame callbacks. */

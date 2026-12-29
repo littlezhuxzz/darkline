@@ -75,16 +75,21 @@ impl RowState {
         match cmd {
             RenderCmd::PaintFill(cmd) => self.include_current_span(cmd.span),
             RenderCmd::LayerFill(cmd) => self.include_current_span(cmd.span),
-            RenderCmd::PushBuf(_) | RenderCmd::PopBuf => {}
+            RenderCmd::PushBuf(_) | RenderCmd::PushBackdropBuf(_) | RenderCmd::PopBuf => {}
         }
 
         self.render_cmds.push(cmd);
     }
 
     #[inline]
-    pub(super) fn push_buf(&mut self) {
+    pub(super) fn push_buf(&mut self, non_isolated: bool) {
         let push_cmd_idx = self.render_cmds.len();
-        self.render_cmds.push(RenderCmd::PushBuf(None));
+        let cmd = if non_isolated {
+            RenderCmd::PushBackdropBuf(None)
+        } else {
+            RenderCmd::PushBuf(None)
+        };
+        self.render_cmds.push(cmd);
         self.layer_stack.push(RowLayerState {
             push_cmd_idx,
             span: None,
@@ -96,7 +101,9 @@ impl RowState {
     pub(super) fn pop_buf(&mut self) {
         let layer = self.layer_stack.pop().unwrap();
         match &mut self.render_cmds[layer.push_cmd_idx] {
-            RenderCmd::PushBuf(push_span) => *push_span = layer.span,
+            RenderCmd::PushBuf(push_span) | RenderCmd::PushBackdropBuf(push_span) => {
+                *push_span = layer.span;
+            }
             _ => unreachable!("layer stack must point to a PushBuf command"),
         }
 
@@ -258,6 +265,32 @@ impl CommandBucketer {
         self.clip_bboxes[0] = clip_bbox;
     }
 
+    /// Patched: release oversized per-row and attribute capacities when pooling a context.
+    pub(crate) fn shrink_scratch(&mut self) {
+        self.rows.shrink_retained(512, |row| {
+            row.clear();
+            if row.render_cmds.capacity() > 128 {
+                row.render_cmds.shrink_to(128);
+            }
+            if row.depth_cmds.capacity() > 128 {
+                row.depth_cmds.shrink_to(128);
+            }
+            if row.layer_stack.capacity() > 16 {
+                row.layer_stack.shrink_to(16);
+            }
+        });
+        if self.paint_fill_attrs.capacity() > 4096 {
+            self.paint_fill_attrs.shrink_to(4096);
+        }
+        if self.layer_fill_attrs.capacity() > 1024 {
+            self.layer_fill_attrs.shrink_to(1024);
+        }
+        if self.filter_paints.capacity() > 256 {
+            self.filter_paints.shrink_to(256);
+        }
+        self.occupied_rows_pool = VecPool::default();
+    }
+
     fn next_draw_id(&mut self) -> u32 {
         let draw_id = self.next_draw_id;
         self.next_draw_id += 1;
@@ -273,7 +306,8 @@ impl CommandBucketer {
         }
 
         for layer_idx in layer_depth..self.active_layers.len() {
-            self.rows[row_idx].push_buf();
+            let non_isolated = self.active_layers[layer_idx].non_isolated;
+            self.rows[row_idx].push_buf(non_isolated);
             self.active_layers[layer_idx].occupied_rows.push(row_idx);
         }
     }
@@ -392,6 +426,7 @@ impl CommandBucketer {
             blend_mode: props.blend_mode,
             opacity: props.opacity,
             clip: props.clip_path.clone(),
+            non_isolated: props.non_isolated,
             span: Self::bbox_span(bbox),
             occupied_rows: self.occupied_rows_pool.take(),
         });
@@ -433,6 +468,7 @@ impl CommandBucketer {
                 mask: layer.mask.clone(),
                 draw_id,
                 thread_idx: clip.thread_idx,
+                non_isolated: layer.non_isolated,
             });
             self.clip_bboxes.pop();
 
@@ -494,6 +530,7 @@ impl CommandBucketer {
                 mask: layer.mask.clone(),
                 draw_id,
                 thread_idx: 0,
+                non_isolated: layer.non_isolated,
             });
 
             for row_idx in layer.occupied_rows.drain(..) {
@@ -747,6 +784,7 @@ pub(crate) struct ActiveLayer {
     pub(crate) blend_mode: BlendMode,
     pub(crate) opacity: f32,
     pub(crate) clip: Option<LayerClip>,
+    pub(crate) non_isolated: bool,
     pub(crate) span: TileAlignedSpan,
     /// Which rows have been drawn into and thus contain lazily-allocated `PushBuf` instructions.
     pub(crate) occupied_rows: Vec<usize>,
@@ -803,6 +841,7 @@ mod tests {
             opacity: 1.0,
             mask: None,
             clip_path: None,
+            non_isolated: false,
         }
     }
 
@@ -816,6 +855,7 @@ mod tests {
                 thread_idx: 0,
                 bbox,
             }),
+            non_isolated: false,
         }
     }
 
@@ -839,6 +879,7 @@ mod tests {
                 thread_idx: 0,
                 bbox,
             }),
+            non_isolated: false,
         }
     }
 

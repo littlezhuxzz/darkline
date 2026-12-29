@@ -10,7 +10,7 @@ use reader_i18n::t;
 use reader_ops::inspect::Inspector;
 use rune::time::Instant;
 use rune::{El, FileDialogOptions, TextEdit, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog, Field, IconButton, IconButtonVariant, Kit, SegmentedControl, Slider, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Field, IconButton, IconButtonVariant, Kit, SegmentedControl, Slider, TextInput};
 use rune_theme_opencode::icons as ic;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -455,8 +455,9 @@ fn choose(s: &mut App, tx: &mut Tx) {
         if let Some((name, ext)) = filter {
             options = options.filter(name, &[ext]);
         }
-        crate::files::ask_save(tx, options, move |s: &mut App, target, _tx: &mut Tx| {
-            start_job(s, input.clone(), make_file_sink(target), 1);
+        crate::files::ask_export(s, tx, options, move |s, result| match result {
+            Ok(target) => start_job(s, input, make_file_sink(target), 1),
+            Err(e) => s.image_export.error = Some(e),
         });
         return;
     }
@@ -899,8 +900,7 @@ pub fn layers(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .justify_end()
             .child(Button::new(t::cancel()).variant(ButtonVariant::Ghost).on_press(replace_cancel).build(k).key("img-export-replace-cancel"))
             .child(Button::new(t::img_export_replace_btn()).variant(ButtonVariant::Submit).shortcut("↩").on_press(replace_confirm).build(k).key("img-export-replace-ok"));
-        Dialog::new("img-export-replace", title)
-            .close_button(false)
+        crate::chrome::dialog("img-export-replace", title, None, k)
             .width(480.0)
             .fit()
             .open(true)
@@ -1111,9 +1111,7 @@ pub fn layers(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .child(Button::new(t::cancel()).variant(ButtonVariant::Ghost).on_press(close).build(k).key("img-export-cancel"))
             .children(show_primary.then_some(primary))
     };
-    Dialog::new("img-export", title)
-        .close_button(false)
-        .description(name)
+    crate::chrome::dialog("img-export", title, Some(name), k)
         .width(480.0)
         .fit()
         .open(true)

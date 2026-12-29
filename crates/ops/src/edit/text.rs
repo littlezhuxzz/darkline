@@ -19,7 +19,7 @@ use super::chain::{self, Style};
 use super::content::{Operation, parse, parse_spans, splice};
 use super::redact::{FontInfo, font_info};
 use super::scripts::Setter;
-use super::stamp::{add_resource, new_stream, win_ansi};
+use super::stamp::{add_resource, new_stream, win_ansi_code};
 use super::{EditDoc, PageGeom};
 use crate::pdf::{Dict, Obj, Ref};
 use crate::util::invalid;
@@ -28,6 +28,7 @@ use kurbo::{Affine, Point};
 use reader_core::{Error, ErrorKind, Result};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[cfg(target_arch = "wasm32")]
@@ -64,6 +65,11 @@ pub struct Run {
     pub font: String,
     /// Why it can't be edited, when it can't.
     pub blocked: Option<String>,
+    /// Whether it draws anything (false in text rendering modes 3 and 7: invisible text such as an
+    /// OCR layer over a scan).
+    pub visible: bool,
+    /// Its fill colour RGB in `0.0..=1.0` (black for a colour space of the page's own).
+    pub color: [f32; 3],
 }
 
 /// What a run's font can set: the characters of its face (its program's, or for a font that
@@ -159,6 +165,59 @@ struct Show {
     line: Affine,
     /// The operator its fill colour was set by, where that can be set again ([`GState::fill_op`]).
     fill_op: Option<Operation>,
+    /// The exact operators that set its fill colour (device colour, or a named colour space's).
+    fill_ops: ColorOps,
+    /// The colour space its fill colour is in.
+    fill_cs: ColorSpace,
+    /// Clips cutting into the page in force at the showing operator.
+    clips: Vec<Clip>,
+    /// Whether its glyphs are drawn (its text rendering mode isn't 3 or 7).
+    visible: bool,
+    /// Its horizontal advance in text space (the text matrix's x translation added over its
+    /// glyphs and adjustments), as an edit deleting it preserves it.
+    adv: f64,
+}
+
+/// A fill or stroke colour space as the content stream sets it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ColorSpace {
+    DeviceGray,
+    DeviceRGB,
+    DeviceCMYK,
+    Pattern,
+    Named(Vec<u8>),
+}
+
+/// The exact operators that set a colour, so an edit can replay it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ColorOps {
+    /// A device colour operator (`g`/`rg`/`k`, or its stroke form).
+    Device(Operation),
+    /// A named colour space's activation and colour operators, in order (e.g. `/CS1 cs`, `1 scn`).
+    Raw(Vec<Operation>),
+    /// A colour in a pattern space: it can't be replayed safely.
+    Pattern,
+    /// A colour whose operators couldn't be read.
+    Unknown,
+}
+
+impl ColorOps {
+    /// The operators that set this colour again, where they can be replayed.
+    pub(crate) fn operations(&self) -> Option<Vec<Operation>> {
+        match self {
+            ColorOps::Device(o) => Some(vec![o.clone()]),
+            ColorOps::Raw(v) => Some(v.clone()),
+            ColorOps::Pattern | ColorOps::Unknown => None,
+        }
+    }
+}
+
+/// A clip cutting into the page, in page space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Clip {
+    /// Its area when it's a rectangle on the page, else its bounding box (None: unknown).
+    pub rect: Option<[f64; 4]>,
+    pub exact: bool,
 }
 
 /// A run's font: its widths, its program (when it loads), and the map back from characters.
@@ -177,7 +236,8 @@ pub(super) struct Face<'a> {
     /// its own with `/WMode 1`).
     vertical: bool,
     flags: i64,
-    italic: bool,
+    bold_weight: bool,
+    italic_angle: bool,
     inverse: OnceCell<HashMap<char, Vec<u8>>>,
     /// A font an edit wrote (a new object), read back from what was written.
     written: Option<Written>,
@@ -185,6 +245,8 @@ pub(super) struct Face<'a> {
     /// text never used: read when first asked for.
     full: Option<Obj>,
     program: OnceCell<Option<Vec<u8>>>,
+    /// Embedded `FontFile2` / `FontFile3` stream object for lazy style/name inspection.
+    font_file: Option<Obj>,
 }
 
 /// A font an edit wrote: its codes' text (its ToUnicode map), and its glyphs (a whole TrueType or
@@ -342,7 +404,7 @@ pub(crate) fn cmaps() -> hayro_font::CMapResolverFn {
 /// WinAnsi codes and their characters, for fonts whose program doesn't load.
 fn win_ansi_table() -> HashMap<u32, char> {
     let extra = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
-    (0x20u32..0x7f).chain(0xa0..=0xff).filter_map(char::from_u32).chain(extra.chars()).filter_map(|c| win_ansi(&c.to_string()).ok().filter(|b| b.len() == 1).map(|b| (b[0] as u32, c))).collect()
+    (0x20u32..0x7f).chain(0xa0..=0xff).filter_map(char::from_u32).chain(extra.chars()).filter_map(|c| win_ansi_code(c).map(|b| (b as u32, c))).collect()
 }
 
 /// A font's name without a subset's tag (`ABCDEF+`).
@@ -441,7 +503,8 @@ impl<'a> Face<'a> {
             .unwrap_or_default();
         let embedded = [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"].iter().any(|k| fd.has(k));
         let flags = d.dget(&fd, b"Flags").and_then(|x| x.as_f64()).unwrap_or(0.0) as i64;
-        let italic = d.dget(&fd, b"ItalicAngle").and_then(|x| x.as_f64()).is_some_and(|a| a.abs() > 0.5) || flags & 64 != 0;
+        let bold_weight = d.dget(&fd, b"FontWeight").and_then(|x| x.as_f64()).is_some_and(|w| w >= 600.0);
+        let italic_angle = d.dget(&fd, b"ItalicAngle").and_then(|x| x.as_f64()).is_some_and(|a| a.abs() > 0.5);
         let font = entry
             .as_ref()
             .filter(|r| (r.src as usize) < d.source_count())
@@ -461,10 +524,11 @@ impl<'a> Face<'a> {
         // subset's tag: a tagged program is one by its own say, ISO 32000 9.6.4): its other glyphs.
         let whole = dict.name(b"BaseFont").is_some_and(|b| b == name.as_bytes());
         let df = d.dget(&dict, b"DescendantFonts").and_then(|a| a.as_array().and_then(|a| a.first().cloned())).map(|x| d.resolve(&x)).and_then(|x| x.as_dict().cloned());
+        let font_file = fd.get(b"FontFile2").or_else(|| fd.get(b"FontFile3")).cloned();
         let full = df
             .filter(|df| whole && !new && info.two_byte && dict.name(b"Encoding") == Some(b"Identity-H") && df.name(b"Subtype") == Some(b"CIDFontType2") && d.dget(df, b"CIDToGIDMap").is_none_or(|m| m.as_name() == Some(b"Identity")))
             .and_then(|_| fd.get(b"FontFile2").cloned());
-        Face { info, key, own: entry.as_ref(), mapped, font, name, embedded, type3, vertical, flags, italic, inverse: OnceCell::new(), written, full, program: OnceCell::new() }
+        Face { info, key, own: entry.as_ref(), mapped, font, name, embedded, type3, vertical, flags, bold_weight, italic_angle, inverse: OnceCell::new(), written, full, program: OnceCell::new(), font_file }
     }
 
     /// Glyph `c` of a fully embedded two-byte TrueType program that its text never used: its
@@ -580,10 +644,45 @@ impl<'a> Face<'a> {
         let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
         let mono = self.flags & 1 != 0 || has(&["courier", "mono", "cmtt", "sftt", "consol", "menlo", "code"]);
         let serif = self.flags & 2 != 0 || has(&["times", "roman", "serif", "cmr", "nimbusrom", "georgia", "garamond", "minion", "cambria", "palatino", "caslon", "baskerville", "sfrm", "lmroman", "libertine", "book"]);
-        let bold = self.flags & (1 << 18) != 0 || has(&["bold", "black", "heavy", "semibold", "demi", "medi", "cmbx", "sfbx"]);
-        let italic = self.italic || has(&["italic", "oblique", "ital", "cmti", "cmsl", "sfti", "sfsl"]);
+        let bold = self.bold_weight || self.flags & (1 << 18) != 0 || has(&["bold", "black", "heavy", "semibold", "demi", "medi", "cmbx", "sfbx"]);
+        let italic = self.italic_angle || self.flags & 64 != 0 || has(&["italic", "oblique", "ital", "cmti", "cmsl", "sfti", "sfsl"]);
         let sans = has(&["sans", "helvetica", "arial", "grotesk", "gothic"]);
         Style { mono, serif: serif && !sans, bold, italic }
+    }
+
+    /// Style refined with the embedded SFNT font's `name`, `OS/2`, `head` and `post` tables when
+    /// available (so opaque names like `CIDFont+F2` with bogus `/Flags 6` still report their real
+    /// sans/serif class, weight and slant).
+    fn sampled_style(&self, meta: Option<&super::annots::EmbeddedFontMeta>) -> Style {
+        let base = self.style();
+        let Some(meta) = meta else { return base };
+        let lower = self.name.to_ascii_lowercase();
+        let named = |words: &[&str], contains: &[&str]| {
+            super::annots::has_word(&self.name, words) || contains.iter().any(|w| lower.contains(w))
+        };
+        let mono = match meta.mono {
+            Some(true) => true,
+            Some(false) => super::annots::has_word(&self.name, &["courier", "mono", "cmtt", "sftt", "consolas", "menlo", "inconsolata"]),
+            None => base.mono,
+        };
+        let serif = meta.serif.unwrap_or(base.serif);
+        let bold = match meta.bold {
+            Some(true) => true,
+            Some(false) => {
+                self.bold_weight
+                    || named(
+                        &["bold", "black", "heavy", "semibold", "demibold", "demi", "extrabold", "ultrabold", "cmbx", "sfbx"],
+                        &["bold", "semibold", "demibold", "extrabold", "ultrabold"],
+                    )
+            }
+            None => base.bold,
+        };
+        let italic = match meta.italic {
+            Some(true) => true,
+            Some(false) => self.italic_angle || named(&["italic", "oblique", "cmti", "cmsl", "sfti", "sfsl"], &["italic", "oblique"]),
+            None => base.italic,
+        };
+        Style { mono, serif: serif && !mono, bold, italic }
     }
 }
 
@@ -597,10 +696,17 @@ struct GState {
     th: f64,
     tl: f64,
     rise: f64,
+    /// The text rendering mode (`Tr`), 0 by default; 3 and 7 draw nothing.
+    tr: i64,
     fill: [f32; 3],
     /// The operator that set the fill colour, where it's a device colour (to set it again); none
     /// after one in a colour space of the page's own.
     fill_op: Option<Operation>,
+    fill_cs: ColorSpace,
+    fill_cs_op: Option<Operation>,
+    fill_ops: ColorOps,
+    /// Clips cutting into the page in force.
+    clips: Vec<Clip>,
 }
 
 /// A fill colour from gray, RGB or CMYK components.
@@ -611,6 +717,120 @@ fn device_color(v: &[f64]) -> Option<[f32; 3]> {
         [r, g, b] => Some([c(*r), c(*g), c(*b)]),
         [cy, m, y, k] => Some([c((1.0 - cy) * (1.0 - k)), c((1.0 - m) * (1.0 - k)), c((1.0 - y) * (1.0 - k))]),
         _ => None,
+    }
+}
+
+fn cs_from_name(name: &[u8]) -> ColorSpace {
+    match name {
+        b"DeviceGray" => ColorSpace::DeviceGray,
+        b"DeviceRGB" => ColorSpace::DeviceRGB,
+        b"DeviceCMYK" => ColorSpace::DeviceCMYK,
+        b"Pattern" => ColorSpace::Pattern,
+        other => ColorSpace::Named(other.to_vec()),
+    }
+}
+
+pub(crate) fn is_fill_color_op(op: &str) -> bool {
+    matches!(op, "g" | "rg" | "k" | "cs" | "sc" | "scn")
+}
+
+pub(crate) fn is_stroke_color_op(op: &str) -> bool {
+    matches!(op, "G" | "RG" | "K" | "CS" | "SC" | "SCN")
+}
+
+/// Apply a non-stroking colour or colour-space operator to the state.
+pub(crate) fn apply_fill_color(op: &Operation, rgb: &mut [f32; 3], ops: &mut ColorOps, cs: &mut ColorSpace, cs_op: &mut Option<Operation>) {
+    apply_color(op, false, rgb, ops, cs, cs_op);
+}
+
+/// Apply a stroking colour or colour-space operator to the state.
+pub(crate) fn apply_stroke_color(op: &Operation, rgb: &mut [f32; 3], ops: &mut ColorOps, cs: &mut ColorSpace, cs_op: &mut Option<Operation>) {
+    apply_color(op, true, rgb, ops, cs, cs_op);
+}
+
+fn apply_color(op: &Operation, stroke: bool, rgb: &mut [f32; 3], ops: &mut ColorOps, cs: &mut ColorSpace, cs_op: &mut Option<Operation>) {
+    let o = op.operands.as_slice();
+    let nums: Vec<f64> = o.iter().filter_map(|x| x.as_f64()).collect();
+    let set_device = |r: &mut [f32; 3], p: &mut ColorOps, sp: &mut ColorSpace, sp_op: &mut Option<Operation>, space: ColorSpace| {
+        *sp = space;
+        *sp_op = None;
+        if let Some(c) = device_color(&nums) {
+            *r = c;
+        } else {
+            *r = [0.0; 3];
+        }
+        *p = ColorOps::Device(op.clone());
+    };
+    match op.operator.as_str() {
+        "g" | "G" => set_device(rgb, ops, cs, cs_op, ColorSpace::DeviceGray),
+        "rg" | "RG" => set_device(rgb, ops, cs, cs_op, ColorSpace::DeviceRGB),
+        "k" | "K" => set_device(rgb, ops, cs, cs_op, ColorSpace::DeviceCMYK),
+        "cs" | "CS" => {
+            let name = o.first().and_then(|x| x.as_name()).unwrap_or(b"");
+            *cs = cs_from_name(name);
+            *cs_op = matches!(*cs, ColorSpace::Named(_) | ColorSpace::Pattern).then(|| op.clone());
+            *rgb = [0.0; 3];
+            *ops = match *cs {
+                ColorSpace::Pattern => ColorOps::Pattern,
+                _ => ColorOps::Unknown,
+            };
+        }
+        "sc" | "scn" | "SC" | "SCN" => {
+            if o.iter().any(|x| x.as_name().is_some()) || *cs == ColorSpace::Pattern {
+                *rgb = [0.0; 3];
+                *ops = ColorOps::Pattern;
+                return;
+            }
+            match cs.clone() {
+                ColorSpace::DeviceGray => {
+                    if let (Some(first), Some(c)) = (o.first(), device_color(&nums))
+                        && nums.len() == 1
+                    {
+                        *rgb = c;
+                        *ops = ColorOps::Device(Operation::new(if stroke { "G" } else { "g" }, vec![first.clone()]));
+                    } else {
+                        *rgb = [0.0; 3];
+                        *ops = ColorOps::Unknown;
+                    }
+                }
+                ColorSpace::DeviceRGB => {
+                    let operands: Vec<Obj> = o.iter().filter(|x| x.as_f64().is_some()).take(3).cloned().collect();
+                    if operands.len() == 3
+                        && let Some(c) = device_color(&operands.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>())
+                    {
+                        *rgb = c;
+                        *ops = ColorOps::Device(Operation::new(if stroke { "RG" } else { "rg" }, operands));
+                    } else {
+                        *rgb = [0.0; 3];
+                        *ops = ColorOps::Unknown;
+                    }
+                }
+                ColorSpace::DeviceCMYK => {
+                    let operands: Vec<Obj> = o.iter().filter(|x| x.as_f64().is_some()).take(4).cloned().collect();
+                    if operands.len() == 4
+                        && let Some(c) = device_color(&operands.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>())
+                    {
+                        *rgb = c;
+                        *ops = ColorOps::Device(Operation::new(if stroke { "K" } else { "k" }, operands));
+                    } else {
+                        *rgb = [0.0; 3];
+                        *ops = ColorOps::Unknown;
+                    }
+                }
+                ColorSpace::Named(_) => {
+                    *rgb = [0.0; 3];
+                    *ops = match cs_op.clone() {
+                        Some(csop) => ColorOps::Raw(vec![csop, op.clone()]),
+                        None => ColorOps::Unknown,
+                    };
+                }
+                ColorSpace::Pattern => {
+                    *rgb = [0.0; 3];
+                    *ops = ColorOps::Pattern;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -659,10 +879,36 @@ fn walk<'a>(d: &'a EditDoc, page: usize, cache: &FontCache<'a>, faces: &mut Hash
     let res = d.inherited(pid, b"Resources").map(|o| d.resolve(&o)).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
     let fonts = d.dget(&res, b"Font").and_then(|f| f.as_dict().cloned()).unwrap_or_default();
     let (ops, spans, complete) = parse_spans(&content);
-    let mut gs = GState { ctm: Affine::IDENTITY, font: None, size: 0.0, tc: 0.0, tw: 0.0, th: 1.0, tl: 0.0, rise: 0.0, fill: [0.0; 3], fill_op: Some(Operation::new("g", vec![Obj::Int(0)])) };
+    let (page_w, page_h) = g.size();
+    let mut gs = GState {
+        ctm: Affine::IDENTITY,
+        font: None,
+        size: 0.0,
+        tc: 0.0,
+        tw: 0.0,
+        th: 1.0,
+        tl: 0.0,
+        rise: 0.0,
+        tr: 0,
+        fill: [0.0; 3],
+        fill_op: Some(Operation::new("g", vec![Obj::Int(0)])),
+        fill_cs: ColorSpace::DeviceGray,
+        fill_cs_op: None,
+        fill_ops: ColorOps::Device(Operation::new("g", vec![Obj::Int(0)])),
+        clips: Vec::new(),
+    };
     let mut stack: Vec<GState> = Vec::new();
     let (mut tm, mut tlm) = (Affine::IDENTITY, Affine::IDENTITY);
     let mut shows = Vec::new();
+    let mut path: Option<[f64; 4]> = None;
+    let mut path_clip = false;
+    let mut path_one_rect = false;
+    let union = |a: Option<[f64; 4]>, b: [f64; 4]| -> Option<[f64; 4]> {
+        Some(match a {
+            Some(a) => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])],
+            None => b,
+        })
+    };
     for (i, op) in ops.iter().enumerate() {
         let o = op.operands.as_slice();
         let n = |k: usize| o.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
@@ -678,23 +924,67 @@ fn walk<'a>(d: &'a EditDoc, page: usize, cache: &FontCache<'a>, faces: &mut Hash
                     gs.ctm *= m;
                 }
             }
+            "m" | "l" => {
+                let p = to_page * gs.ctm * Point::new(n(0), n(1));
+                path = union(path, [p.x, p.y, p.x, p.y]);
+                path_one_rect = false;
+            }
+            "c" => {
+                path_one_rect = false;
+                let m = to_page * gs.ctm;
+                for (x, y) in [(0, 1), (2, 3), (4, 5)] {
+                    let p = m * Point::new(n(x), n(y));
+                    path = union(path, [p.x, p.y, p.x, p.y]);
+                }
+            }
+            "v" | "y" => {
+                path_one_rect = false;
+                let m = to_page * gs.ctm;
+                for (x, y) in [(0, 1), (2, 3)] {
+                    let p = m * Point::new(n(x), n(y));
+                    path = union(path, [p.x, p.y, p.x, p.y]);
+                }
+            }
+            "re" => {
+                let m = to_page * gs.ctm;
+                let c = m.as_coeffs();
+                let upright = (c[1].abs() < 1e-9 && c[2].abs() < 1e-9) || (c[0].abs() < 1e-9 && c[3].abs() < 1e-9);
+                path_one_rect = path.is_none() && upright;
+                let (x, y, w, h) = (n(0), n(1), n(2), n(3));
+                for (px, py) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+                    let p = m * Point::new(px, py);
+                    path = union(path, [p.x, p.y, p.x, p.y]);
+                }
+            }
+            "W" | "W*" => path_clip = true,
+            "n" | "f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*" => {
+                if path_clip {
+                    let covers = path.is_some_and(|r| r[0] <= 1.0 && r[1] <= 1.0 && r[2] >= page_w - 1.0 && r[3] >= page_h - 1.0);
+                    if !covers {
+                        gs.clips.push(Clip { rect: path, exact: path_one_rect });
+                    }
+                }
+                path = None;
+                path_clip = false;
+                path_one_rect = false;
+            }
             "BT" => (tm, tlm) = (Affine::IDENTITY, Affine::IDENTITY),
             "Tf" => {
                 gs.font = o.first().and_then(|x| x.as_name()).map(|x| x.to_vec());
                 gs.size = n(1);
             }
-            "g" | "rg" | "k" | "sc" | "scn" => {
-                let v: Vec<f64> = o.iter().filter_map(|x| x.as_f64()).collect();
-                if let Some(c) = device_color(&v) {
-                    gs.fill = c;
-                }
-                gs.fill_op = matches!(op.operator.as_str(), "g" | "rg" | "k").then(|| op.clone());
+            name if is_fill_color_op(name) => {
+                apply_fill_color(op, &mut gs.fill, &mut gs.fill_ops, &mut gs.fill_cs, &mut gs.fill_cs_op);
+                gs.fill_op = match &gs.fill_ops {
+                    ColorOps::Device(o) => Some(o.clone()),
+                    _ => None,
+                };
             }
-            "cs" => gs.fill_op = None,
             "Tc" => gs.tc = n(0),
             "Tw" => gs.tw = n(0),
             "Tz" => gs.th = n(0) / 100.0,
             "TL" => gs.tl = n(0),
+            "Tr" => gs.tr = n(0) as i64,
             "Ts" => gs.rise = n(0),
             "Td" | "TD" => {
                 if op.operator == "TD" {
@@ -752,7 +1042,7 @@ fn walk<'a>(d: &'a EditDoc, page: usize, cache: &FontCache<'a>, faces: &mut Hash
                 } else if gs.size == 0.0 || m[1].abs() > 1e-3 * m[0].abs() || m[2].abs() > 1e-3 * m[3].abs() || m[0] <= 0.0 || m[3] >= 0.0 {
                     blocked = Some("Turned or slanted text can't be edited yet.".into());
                 }
-                let (mut pieces, mut pre, mut glyphs) = (Vec::new(), 0.0, Vec::new());
+                let (mut pieces, mut pre, mut glyphs, mut adv) = (Vec::new(), 0.0, Vec::new(), 0.0);
                 let x_at = |tm: Affine| (to_page * trm(tm) * Point::ZERO).x;
                 let origin = to_page * trm(tm) * Point::ZERO;
                 let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -773,7 +1063,9 @@ fn walk<'a>(d: &'a EditDoc, page: usize, cache: &FontCache<'a>, faces: &mut Hash
                                 let x = x_at(tm);
                                 glyphs.push((code, to_page * trm(tm) * Affine::scale(0.001)));
                                 let space = if step == 1 && code == 32 { gs.tw } else { 0.0 };
-                                tm *= Affine::translate(((w0 * gs.size + gs.tc + space) * gs.th, 0.0));
+                                let step_tx = (w0 * gs.size + gs.tc + space) * gs.th;
+                                tm *= Affine::translate((step_tx, 0.0));
+                                adv += step_tx;
                                 let ch = f.decode(code).unwrap_or_else(|| {
                                     if blocked.is_none() {
                                         blocked = Some("This text's font doesn't say which characters its glyphs are, so it can't be read to edit.".into());
@@ -786,7 +1078,9 @@ fn walk<'a>(d: &'a EditDoc, page: usize, cache: &FontCache<'a>, faces: &mut Hash
                         other => {
                             let Some(v) = other.as_f64() else { continue };
                             let x = x_at(tm);
-                            tm *= Affine::translate((-v / 1000.0 * gs.size * gs.th, 0.0));
+                            let step_tx = -v / 1000.0 * gs.size * gs.th;
+                            tm *= Affine::translate((step_tx, 0.0));
+                            adv += step_tx;
                             if v + pre <= WORD && !pieces.is_empty() {
                                 pieces.push(Piece { ch: " ".into(), kind: Kind::Gap(v + pre), pre: 0.0, x, kept_font: None });
                                 pre = 0.0;
@@ -808,7 +1102,10 @@ fn walk<'a>(d: &'a EditDoc, page: usize, cache: &FontCache<'a>, faces: &mut Hash
                     bb = [0.0; 4];
                 }
                 let end = x_at(tm);
-                shows.push(Show { op: i, op_end: i + 1, start_font: fname.clone(), end_font: fname.clone(), extra_fonts: Vec::new(), font: fname, size: gs.size, pieces, trailing: pre, rect: bb, page_size, blocked, glyphs, end, color: gs.fill, origin, tc: gs.tc, tw: gs.tw, th: gs.th, rise: gs.rise, line: to_page * gs.ctm * tlm, fill_op: gs.fill_op.clone() });
+                // An adjustment-only TJ draws nothing: it isn't a text run.
+                if !pieces.is_empty() {
+                    shows.push(Show { op: i, op_end: i + 1, start_font: fname.clone(), end_font: fname.clone(), extra_fonts: Vec::new(), font: fname, size: gs.size, pieces, trailing: pre, rect: bb, page_size, blocked, glyphs, end, color: gs.fill, origin, tc: gs.tc, tw: gs.tw, th: gs.th, rise: gs.rise, line: to_page * gs.ctm * tlm, fill_op: gs.fill_op.clone(), fill_ops: gs.fill_ops.clone(), fill_cs: gs.fill_cs.clone(), clips: gs.clips.clone(), visible: !matches!(gs.tr, 3 | 7), adv });
+                }
             }
             _ => {}
         }
@@ -845,6 +1142,10 @@ fn coalesce_inline(w: &mut Walk, faces: &HashMap<Vec<u8>, Face>) {
                 && (next.tc - cur.tc).abs() <= 1e-4
                 && (next.tw - cur.tw).abs() <= 1e-4
                 && next.color == cur.color
+                && next.fill_ops == cur.fill_ops
+                && next.fill_cs == cur.fill_cs
+                && next.clips == cur.clips
+                && next.visible == cur.visible
                 && next.op >= cur.op_end
                 && w.ops[cur.op_end..next.op].iter().all(|o| o.operator == "Tf" && o.operands.get(1).and_then(|x| x.as_f64()).is_some_and(|sz| (sz - cur.size).abs() <= tol))
         });
@@ -897,6 +1198,7 @@ fn coalesce_inline(w: &mut Walk, faces: &HashMap<Vec<u8>, Face>) {
         cur.op_end = next.op_end;
         cur.end_font = next.end_font;
         cur.end = next.end;
+        cur.adv += next.adv;
         if next.rect[2] > next.rect[0] {
             if cur.rect[2] > cur.rect[0] {
                 cur.rect = [cur.rect[0].min(next.rect[0]), cur.rect[1].min(next.rect[1]), cur.rect[2].max(next.rect[2]), cur.rect[3].max(next.rect[3])];
@@ -918,16 +1220,619 @@ fn walk_runs<'a>(d: &'a EditDoc, page: usize, cache: &FontCache<'a>, faces: &mut
     Ok(w)
 }
 
-/// The page's text runs, in content order.
-pub fn runs(d: &EditDoc, page: usize) -> Result<Vec<Run>> {
+/// A text style sampled from a page text run or a text box annotation: font (including weight
+/// and slant), size in page-space points, and RGB fill colour (`0..=1`) when resolvable.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TextStyle {
+    /// Text-box / add-text font (`None` means standard Helvetica).
+    pub font: Option<super::fonts::FontSpec>,
+    /// Font size in page-space points.
+    pub size: f64,
+    /// RGB fill colour, `0.0..=1.0`, or `None` when the source colour space cannot be resolved
+    /// (such as a pattern or an unsupported tint function), so callers keep the target's colour.
+    pub color: Option<[f64; 3]>,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// One text area on a page with its page-space bounds and sampled style (a text box annotation
+/// or a page text run).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyledSpan {
+    /// Page-space rectangle `[x0, y0, x1, y1]`.
+    pub rect: [f64; 4],
+    pub style: TextStyle,
+}
+
+fn round_style_size(size: f64) -> f64 {
+    ((size * 10.0).round() / 10.0).clamp(super::annots::FIT_MIN, 144.0)
+}
+
+fn color_space_components(d: &EditDoc, cs: &Obj, depth: usize) -> Option<usize> {
+    if depth > 4 {
+        return None;
+    }
+    match d.resolve(cs) {
+        Obj::Name(n) => match n.as_slice() {
+            b"DeviceGray" | b"G" | b"CalGray" => Some(1),
+            b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(3),
+            b"DeviceCMYK" | b"CMYK" => Some(4),
+            _ => None,
+        },
+        Obj::Array(a) => match a.first().and_then(Obj::as_name)? {
+            b"DeviceGray" | b"G" | b"CalGray" | b"Separation" | b"Indexed" | b"I" => Some(1),
+            b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(3),
+            b"DeviceCMYK" | b"CMYK" => Some(4),
+            b"ICCBased" => {
+                let Obj::Stream(st) = d.resolve(a.get(1)?) else { return None };
+                let n = d.dget(&st.dict, b"N").and_then(|v| v.as_f64())? as usize;
+                matches!(n, 1 | 3 | 4).then_some(n)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Evaluate a PDF Type 2 (exponential interpolation) 1-input tint transform function.
+fn eval_tint_type2(d: &EditDoc, func: &Obj, tint: f64) -> Option<Vec<f64>> {
+    let resolved = d.resolve(func);
+    let dict = resolved.as_dict()?;
+    if d.dget(dict, b"FunctionType").and_then(|v| v.as_f64()) != Some(2.0) {
+        return None;
+    }
+    let n = d.dget(dict, b"N").and_then(|v| v.as_f64())?;
+    if !n.is_finite() {
+        return None;
+    }
+    let c0: Vec<f64> = d
+        .dget(dict, b"C0")
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Obj::as_f64).collect()))
+        .unwrap_or_else(|| vec![0.0]);
+    let c1: Vec<f64> = d
+        .dget(dict, b"C1")
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Obj::as_f64).collect()))
+        .unwrap_or_else(|| vec![1.0]);
+    if c0.is_empty() || c0.len() != c1.len() {
+        return None;
+    }
+    let t = tint.clamp(0.0, 1.0).powf(n);
+    if !t.is_finite() {
+        return None;
+    }
+    Some(c0.iter().zip(&c1).map(|(&a, &b)| a + t * (b - a)).collect())
+}
+
+fn eval_color_space(d: &EditDoc, cs: &Obj, nums: &[f64], depth: usize) -> Option<[f64; 3]> {
+    if depth > 4 || nums.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let to_f64 = |c: [f32; 3]| c.map(|v| (v as f64).clamp(0.0, 1.0));
+    match d.resolve(cs) {
+        Obj::Name(n) => match (n.as_slice(), nums.len()) {
+            (b"DeviceGray" | b"G", 1) | (b"DeviceRGB" | b"RGB", 3) | (b"DeviceCMYK" | b"CMYK", 4) => device_color(nums).map(to_f64),
+            _ => None,
+        },
+        Obj::Array(a) => match a.first().and_then(Obj::as_name)? {
+            b"DeviceGray" | b"G" | b"CalGray" if nums.len() == 1 => device_color(nums).map(to_f64),
+            b"DeviceRGB" | b"RGB" | b"CalRGB" if nums.len() == 3 => device_color(nums).map(to_f64),
+            b"DeviceCMYK" | b"CMYK" if nums.len() == 4 => device_color(nums).map(to_f64),
+            b"ICCBased" => {
+                let Obj::Stream(st) = d.resolve(a.get(1)?) else { return None };
+                if let Some(alt) = st.dict.get(b"Alternate") {
+                    return eval_color_space(d, alt, nums, depth + 1);
+                }
+                let n = d.dget(&st.dict, b"N").and_then(|v| v.as_f64())? as usize;
+                (matches!(n, 1 | 3 | 4) && nums.len() == n).then(|| device_color(nums).map(to_f64)).flatten()
+            }
+            b"Indexed" | b"I" if nums.len() == 1 => {
+                let base = a.get(1)?;
+                let hival = d.resolve(a.get(2)?).as_f64()?;
+                if !(0.0..=255.0).contains(&hival) {
+                    return None;
+                }
+                let m = color_space_components(d, base, depth + 1)?;
+                let idx = nums[0].round().clamp(0.0, hival) as usize;
+                let table = match d.resolve(a.get(3)?) {
+                    Obj::Str(bytes) => bytes,
+                    Obj::Stream(st) => d.stream_decoded(&st)?,
+                    _ => return None,
+                };
+                let slice = table.get(idx * m..(idx + 1) * m)?;
+                let vals: Vec<f64> = slice.iter().map(|&b| b as f64 / 255.0).collect();
+                eval_color_space(d, base, &vals, depth + 1)
+            }
+            b"Separation" if nums.len() == 1 => {
+                if d.resolve(a.get(1)?).as_name() == Some(b"None") {
+                    return None;
+                }
+                let alt = a.get(2)?;
+                let vals = eval_tint_type2(d, a.get(3)?, nums[0])?;
+                eval_color_space(d, alt, &vals, depth + 1)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Resolve a sampled fill colour to RGB, consulting `res`'s `/ColorSpace` for named spaces
+/// (such as ICCBased, CalRGB/CalGray, Indexed and Type 2 Separation). Returns `None` when the
+/// colour cannot be resolved rather than silently reporting black.
+fn resolve_sampled_color(d: &EditDoc, res: &Dict, fill: [f32; 3], fill_cs: &ColorSpace, fill_ops: &ColorOps) -> Option<[f64; 3]> {
+    match (fill_ops, fill_cs) {
+        (ColorOps::Device(_), _) => Some(fill.map(|v| (v as f64).clamp(0.0, 1.0))),
+        (ColorOps::Raw(ops), ColorSpace::Named(name)) => {
+            let nums: Vec<f64> = ops.last()?.operands.iter().filter_map(Obj::as_f64).collect();
+            let spaces = d.dget(res, b"ColorSpace")?;
+            let entry = spaces.as_dict()?.get(name)?;
+            eval_color_space(d, entry, &nums, 0)
+        }
+        _ => None,
+    }
+}
+
+fn span_from_show<'a>(
+    d: &'a EditDoc,
+    res: &Dict,
+    fonts: &Dict,
+    faces: &HashMap<Vec<u8>, Face<'a>>,
+    embedded_cache: &mut super::annots::EmbeddedFontCache,
+    s: &Show,
+) -> Option<StyledSpan> {
+    if !s.visible || !(s.page_size.is_finite() && s.page_size > 0.0) || !(s.rect[2] > s.rect[0] && s.rect[3] > s.rect[1]) {
+        return None;
+    }
+    if s.pieces.iter().all(|p| p.ch.trim().is_empty()) {
+        return None;
+    }
+    let face = faces.get(&s.font)?;
+    let dict = fonts.get(&s.font).and_then(|entry| d.resolve(entry).as_dict().cloned());
+    let meta = face.font_file.as_ref().and_then(|f| embedded_cache.meta_for_obj(d, f));
+    let st = face.sampled_style(meta.as_deref());
+    let resolved = super::annots::resolve_styled_font(d, dict.as_ref(), &face.name, st, meta.as_deref());
+    let font = super::annots::normalize_text_box_font(Some(resolved));
+    let color = resolve_sampled_color(d, res, s.color, &s.fill_cs, &s.fill_ops);
+    Some(StyledSpan { rect: s.rect, style: TextStyle { font, size: round_style_size(s.page_size), color, bold: st.bold, italic: st.italic } })
+}
+
+/// Collect styled text spans drawn inside nested Form XObjects (`/Subtype /Form`) invoked by `Do`.
+/// Iterative: breaks indirect and resource-dictionary cycles while still sampling a form invoked
+/// multiple times at different placements on the page. Bounded by an operation budget, form-visit
+/// cap and span cap (with parsed streams cached by `Ref`) so a diamond DAG of reused forms cannot
+/// freeze the UI thread on hover.
+fn collect_form_styles<'a>(
+    d: &'a EditDoc,
+    g: &PageGeom,
+    page_ops: Vec<Operation>,
+    page_res: (Dict, Option<Ref>),
+    cache: &FontCache<'a>,
+    embedded_cache: &mut super::annots::EmbeddedFontCache,
+    out: &mut Vec<StyledSpan>,
+) {
+    const OP_BUDGET: usize = 500_000;
+    const MAX_FORM_VISITS: usize = 4_096;
+    const MAX_FORM_SPANS: usize = 8_192;
+
+    struct FormFrame<'a> {
+        ops: Rc<Vec<Operation>>,
+        idx: usize,
+        res: Dict,
+        res_ref: Option<Ref>,
+        fonts: Dict,
+        xobjs: Dict,
+        faces: HashMap<Vec<u8>, Face<'a>>,
+        gs: GState,
+        fill_rgb: Option<[f64; 3]>,
+        gs_stack: Vec<(GState, Option<[f64; 3]>)>,
+        tm: Affine,
+        tlm: Affine,
+        form_ref: Option<Ref>,
+        direct_key: Option<(Option<Ref>, Vec<u8>)>,
+        direct_res: Option<Ref>,
+        is_form: bool,
+    }
+
+    let make_frame = |ops: Rc<Vec<Operation>>,
+                      res: Dict,
+                      res_ref: Option<Ref>,
+                      ctm: Affine,
+                      tr: i64,
+                      fill: [f32; 3],
+                      fill_rgb: Option<[f64; 3]>,
+                      fill_cs: ColorSpace,
+                      fill_cs_op: Option<Operation>,
+                      fill_ops: ColorOps,
+                      form_ref: Option<Ref>,
+                      direct_key: Option<(Option<Ref>, Vec<u8>)>,
+                      direct_res: Option<Ref>,
+                      is_form: bool| {
+        let fonts = d.dget(&res, b"Font").and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+        let xobjs = d.dget(&res, b"XObject").and_then(|x| x.as_dict().cloned()).unwrap_or_default();
+        FormFrame {
+            ops,
+            idx: 0,
+            res,
+            res_ref,
+            fonts,
+            xobjs,
+            faces: HashMap::new(),
+            gs: GState { ctm, font: None, size: 0.0, tc: 0.0, tw: 0.0, th: 1.0, tl: 0.0, rise: 0.0, tr, fill, fill_op: None, fill_cs, fill_cs_op, fill_ops, clips: Vec::new() },
+            fill_rgb,
+            gs_stack: Vec::new(),
+            tm: Affine::IDENTITY,
+            tlm: Affine::IDENTITY,
+            form_ref,
+            direct_key,
+            direct_res,
+            is_form,
+        }
+    };
+
+    let to_page = g.to_page();
+    let to_text = g.to_text();
+    let default_fill = ColorOps::Device(Operation::new("g", vec![Obj::Int(0)]));
+    let (page_res, page_res_ref) = page_res;
+    let mut frames = vec![make_frame(Rc::new(page_ops), page_res, page_res_ref, Affine::IDENTITY, 0, [0.0; 3], Some([0.0; 3]), ColorSpace::DeviceGray, None, default_fill, None, None, None, false)];
+    let mut active_forms: HashSet<Ref> = HashSet::new();
+    let mut active_direct: HashSet<(Option<Ref>, Vec<u8>)> = HashSet::new();
+    let mut active_direct_res: HashSet<Ref> = HashSet::new();
+    let mut parsed: HashMap<Ref, Rc<Vec<Operation>>> = HashMap::new();
+    let mut budget = OP_BUDGET;
+    let mut form_visits = 0usize;
+    let mut form_spans = 0usize;
+
+    while !frames.is_empty() && budget > 0 && form_spans < MAX_FORM_SPANS {
+        let mut push_child = None;
+        let finished = {
+            let frame = frames.last_mut().unwrap();
+            if frame.idx >= frame.ops.len() {
+                true
+            } else {
+                budget -= 1;
+                let op = &frame.ops[frame.idx];
+                frame.idx += 1;
+                let o = op.operands.as_slice();
+                let n = |k: usize| o.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                match op.operator.as_str() {
+                    "q" => frame.gs_stack.push((frame.gs.clone(), frame.fill_rgb)),
+                    "Q" => {
+                        if let Some((s, rgb)) = frame.gs_stack.pop() {
+                            frame.gs = s;
+                            frame.fill_rgb = rgb;
+                        }
+                    }
+                    "cm" => {
+                        if let Some(m) = affine_of(o) {
+                            frame.gs.ctm *= m;
+                        }
+                    }
+                    "BT" => (frame.tm, frame.tlm) = (Affine::IDENTITY, Affine::IDENTITY),
+                    "Tf" => {
+                        frame.gs.font = o.first().and_then(|x| x.as_name()).map(|x| x.to_vec());
+                        frame.gs.size = n(1);
+                    }
+                    name if is_fill_color_op(name) => {
+                        apply_fill_color(op, &mut frame.gs.fill, &mut frame.gs.fill_ops, &mut frame.gs.fill_cs, &mut frame.gs.fill_cs_op);
+                        frame.fill_rgb = resolve_sampled_color(d, &frame.res, frame.gs.fill, &frame.gs.fill_cs, &frame.gs.fill_ops);
+                    }
+                    "Tc" => frame.gs.tc = n(0),
+                    "Tw" => frame.gs.tw = n(0),
+                    "Tz" => frame.gs.th = n(0) / 100.0,
+                    "TL" => frame.gs.tl = n(0),
+                    "Tr" => frame.gs.tr = n(0).round() as i64,
+                    "Ts" => frame.gs.rise = n(0),
+                    "Td" | "TD" => {
+                        if op.operator == "TD" {
+                            frame.gs.tl = -n(1);
+                        }
+                        frame.tlm *= Affine::translate((n(0), n(1)));
+                        frame.tm = frame.tlm;
+                    }
+                    "Tm" => {
+                        if let Some(m) = affine_of(o) {
+                            (frame.tm, frame.tlm) = (m, m);
+                        }
+                    }
+                    "T*" => {
+                        frame.tlm *= Affine::translate((0.0, -frame.gs.tl));
+                        frame.tm = frame.tlm;
+                    }
+                    "Do" if form_visits < MAX_FORM_VISITS => {
+                        if let Some(name) = o.first().and_then(|x| x.as_name())
+                            && let Some(entry) = frame.xobjs.get(name)
+                        {
+                            let r = entry.as_ref();
+                            let dk = r.is_none().then(|| (frame.res_ref, name.to_vec()));
+                            let blocked = r.is_some_and(|rf| active_forms.contains(&rf)) || dk.as_ref().is_some_and(|k| active_direct.contains(k));
+                            if !blocked
+                                && let Obj::Stream(st) = d.resolve(entry)
+                                && st.dict.name(b"Subtype") == Some(b"Form")
+                            {
+                                let explicit_res_ref = st.dict.get(b"Resources").and_then(Obj::as_ref);
+                                let form_res_ref = explicit_res_ref.or(frame.res_ref);
+                                let direct_res_blocked = r.is_none() && form_res_ref.is_some_and(|rr| active_direct_res.contains(&rr));
+                                let child_ops = if direct_res_blocked {
+                                    None
+                                } else if let Some(rf) = r {
+                                    if let Some(cached) = parsed.get(&rf) {
+                                        Some(cached.clone())
+                                    } else {
+                                        d.stream_decoded(&st).map(|bytes| {
+                                            let ops = Rc::new(parse(&bytes));
+                                            parsed.insert(rf, ops.clone());
+                                            ops
+                                        })
+                                    }
+                                } else {
+                                    d.stream_decoded(&st).map(|bytes| Rc::new(parse(&bytes)))
+                                };
+                                if let Some(child_ops) = child_ops {
+                                    form_visits += 1;
+                                    let form_m = d.dget(&st.dict, b"Matrix").and_then(|m| m.as_array().and_then(|a| affine_of(a))).unwrap_or(Affine::IDENTITY);
+                                    let form_res = d.dget(&st.dict, b"Resources").and_then(|r| r.as_dict().cloned()).unwrap_or_else(|| frame.res.clone());
+                                    if let Some(rf) = r {
+                                        active_forms.insert(rf);
+                                    }
+                                    if let Some(ref k) = dk {
+                                        active_direct.insert(k.clone());
+                                    }
+                                    let direct_res = if r.is_none() { form_res_ref.filter(|rr| active_direct_res.insert(*rr)) } else { None };
+                                    push_child = Some(make_frame(
+                                        child_ops,
+                                        form_res,
+                                        form_res_ref,
+                                        frame.gs.ctm * form_m,
+                                        frame.gs.tr,
+                                        frame.gs.fill,
+                                        frame.fill_rgb,
+                                        frame.gs.fill_cs.clone(),
+                                        frame.gs.fill_cs_op.clone(),
+                                        frame.gs.fill_ops.clone(),
+                                        r,
+                                        dk,
+                                        direct_res,
+                                        true,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    "Tj" | "TJ" | "'" | "\"" if frame.is_form => {
+                        let items: Vec<Obj> = match op.operator.as_str() {
+                            "TJ" => o.first().and_then(|a| a.as_array().cloned()).unwrap_or_default(),
+                            "Tj" => o.first().cloned().into_iter().collect(),
+                            "'" => {
+                                frame.tlm *= Affine::translate((0.0, -frame.gs.tl));
+                                frame.tm = frame.tlm;
+                                o.first().cloned().into_iter().collect()
+                            }
+                            _ => {
+                                (frame.gs.tw, frame.gs.tc) = (n(0), n(1));
+                                frame.tlm *= Affine::translate((0.0, -frame.gs.tl));
+                                frame.tm = frame.tlm;
+                                o.get(2).cloned().into_iter().collect()
+                            }
+                        };
+                        let fname = frame.gs.font.clone().unwrap_or_default();
+                        if !frame.faces.contains_key(&fname) {
+                            let face = match frame.fonts.get(&fname) {
+                                Some(entry) => Face::load(d, cache, entry),
+                                None => Face::load(d, cache, &Obj::Null),
+                            };
+                            frame.faces.insert(fname.clone(), face);
+                        }
+                        let f = &frame.faces[&fname];
+                        let gs = &frame.gs;
+                        let trm = |tm: Affine| gs.ctm * tm * Affine::new([gs.size * gs.th, 0.0, 0.0, gs.size, 0.0, gs.rise]);
+                        let m = (to_text * trm(frame.tm)).as_coeffs();
+                        let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                        let mut has_ink = false;
+                        for it in &items {
+                            match it {
+                                Obj::Str(bytes) => {
+                                    let step = if f.info.two_byte { 2 } else { 1 };
+                                    for cb in bytes.chunks(step) {
+                                        let code = cb.iter().fold(0u32, |a, &b| a << 8 | b as u32);
+                                        let w0 = f.info.widths.get(&code).copied().unwrap_or(f.info.default) * f.info.scale;
+                                        let t = trm(frame.tm);
+                                        for (x, y) in [(0.0, f.info.descent), (w0, f.info.descent), (0.0, f.info.ascent), (w0, f.info.ascent)] {
+                                            let p = to_page * t * Point::new(x, y);
+                                            bb = [bb[0].min(p.x), bb[1].min(p.y), bb[2].max(p.x), bb[3].max(p.y)];
+                                        }
+                                        if f.decode(code).is_none_or(|s| !s.trim().is_empty()) {
+                                            has_ink = true;
+                                        }
+                                        let space = if step == 1 && code == 32 { gs.tw } else { 0.0 };
+                                        frame.tm *= Affine::translate(((w0 * gs.size + gs.tc + space) * gs.th, 0.0));
+                                    }
+                                }
+                                other => {
+                                    if let Some(v) = other.as_f64() {
+                                        frame.tm *= Affine::translate((-v / 1000.0 * gs.size * gs.th, 0.0));
+                                    }
+                                }
+                            }
+                        }
+                        let page_size = (m[2] * m[2] + m[3] * m[3]).sqrt();
+                        if !matches!(gs.tr, 3 | 7) && has_ink && page_size.is_finite() && page_size > 0.0 && bb[2] > bb[0] && bb[3] > bb[1] {
+                            let dict = frame.fonts.get(&fname).and_then(|entry| d.resolve(entry).as_dict().cloned());
+                            let meta = f.font_file.as_ref().and_then(|file| embedded_cache.meta_for_obj(d, file));
+                            let st = f.sampled_style(meta.as_deref());
+                            let resolved = super::annots::resolve_styled_font(d, dict.as_ref(), &f.name, st, meta.as_deref());
+                            let font = super::annots::normalize_text_box_font(Some(resolved));
+                            out.push(StyledSpan { rect: bb, style: TextStyle { font, size: round_style_size(page_size), color: frame.fill_rgb, bold: st.bold, italic: st.italic } });
+                            form_spans += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                false
+            }
+        };
+        if finished {
+            let done = frames.pop().unwrap();
+            if let Some(rf) = done.form_ref {
+                active_forms.remove(&rf);
+            }
+            if let Some(dk) = done.direct_key {
+                active_direct.remove(&dk);
+            }
+            if let Some(rr) = done.direct_res {
+                active_direct_res.remove(&rr);
+            }
+        } else if let Some(child) = push_child {
+            frames.push(child);
+        }
+    }
+}
+
+/// Every visible text area on `page` with its sampled font, weight, slant, size and colour, in
+/// hit-test order (topmost text box annotations first, then topmost page text runs).
+pub fn page_styles(d: &EditDoc, page: usize) -> Result<Vec<StyledSpan>> {
+    let mut out = Vec::new();
+    for a in super::annots::list(d, page)?.into_iter().rev() {
+        let Some(m) = a.markup else { continue };
+        let super::annots::Shape::FreeText { rect, size, font, fit, .. } = m.shape else { continue };
+        let font = super::annots::normalize_text_box_font(font);
+        let text = m.contents.as_deref().unwrap_or("");
+        let eff = if fit { super::annots::text_box_fit_with_font(text, rect, size, font.as_ref()).unwrap_or(size) } else { size };
+        let (bold, italic) = super::fonts::font_style(font.as_ref());
+        out.push(StyledSpan {
+            rect,
+            style: TextStyle { font, size: round_style_size(eff), color: Some(m.color.map(|v| v.clamp(0.0, 1.0))), bold, italic },
+        });
+    }
+    let cache = FontCache::new();
+    let mut faces = HashMap::new();
+    let w = walk(d, page, &cache, &mut faces)?;
+    let res_obj = d.inherited(w.pid, b"Resources");
+    let res_ref = res_obj.as_ref().and_then(Obj::as_ref);
+    let res = res_obj.map(|o| d.resolve(&o)).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
+    let mut embedded_cache = super::annots::EmbeddedFontCache::default();
+    let mut content_spans: Vec<StyledSpan> = w.shows.iter().filter_map(|s| span_from_show(d, &res, &w.fonts, &faces, &mut embedded_cache, s)).collect();
+    if w.ops.iter().any(|o| o.operator == "Do") {
+        let g = PageGeom::of(d, w.pid);
+        collect_form_styles(d, &g, w.ops, (res, res_ref), &cache, &mut embedded_cache, &mut content_spans);
+    }
+    content_spans.reverse();
+    out.extend(content_spans);
+    Ok(out)
+}
+
+/// Pick the styled span under page point `pt` (exact hit first, then nearest within 2.5 pt).
+pub fn hit_style(spans: &[StyledSpan], pt: [f64; 2]) -> Option<&StyledSpan> {
+    if let Some(exact) = spans.iter().find(|s| pt[0] >= s.rect[0] && pt[0] <= s.rect[2] && pt[1] >= s.rect[1] && pt[1] <= s.rect[3]) {
+        return Some(exact);
+    }
+    const PAD: f64 = 2.5;
+    let dist2 = |r: &[f64; 4]| {
+        let dx = (r[0] - pt[0]).max(0.0).max(pt[0] - r[2]);
+        let dy = (r[1] - pt[1]).max(0.0).max(pt[1] - r[3]);
+        dx * dx + dy * dy
+    };
+    spans
+        .iter()
+        .filter(|s| pt[0] >= s.rect[0] - PAD && pt[0] <= s.rect[2] + PAD && pt[1] >= s.rect[1] - PAD && pt[1] <= s.rect[3] + PAD)
+        .min_by(|a, b| dist2(&a.rect).total_cmp(&dist2(&b.rect)))
+}
+
+/// Sample the text style at page point `pt` of `page` (checking text boxes over page text).
+pub fn sample_style_at(d: &EditDoc, page: usize, pt: [f64; 2]) -> Result<Option<StyledSpan>> {
+    let spans = page_styles(d, page)?;
+    Ok(hit_style(&spans, pt).cloned())
+}
+
+/// Sample the dominant text style intersecting `rect` on `page` (e.g. for a text selection).
+pub fn sample_style_in_rect(d: &EditDoc, page: usize, rect: [f64; 4]) -> Result<Option<StyledSpan>> {
+    let spans = page_styles(d, page)?;
+    let overlap = |r: &[f64; 4]| {
+        let w = (r[2].min(rect[2]) - r[0].max(rect[0])).max(0.0);
+        let h = (r[3].min(rect[3]) - r[1].max(rect[1])).max(0.0);
+        w * h
+    };
+    let best = spans.iter().filter(|s| overlap(&s.rect) > 0.0).max_by(|a, b| overlap(&a.rect).total_cmp(&overlap(&b.rect)));
+    Ok(best.or_else(|| hit_style(&spans, [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0])).cloned())
+}
+
+/// Sample the style of single-font run `index` on `page`, returning `None` for missing, invisible,
+/// blank or mixed-font coalesced runs.
+pub fn run_style(d: &EditDoc, page: usize, index: usize) -> Result<Option<TextStyle>> {
     let cache = FontCache::new();
     let mut faces = HashMap::new();
     let w = walk_runs(d, page, &cache, &mut faces)?;
-    Ok(w.shows
-        .iter()
-        .enumerate()
-        .map(|(index, s)| Run { index, text: s.pieces.iter().map(|p| p.ch.as_str()).collect(), rect: s.rect, size: s.page_size, font: faces[&s.font].name.clone(), blocked: s.blocked.clone() })
-        .collect())
+    let Some(s) = w.shows.get(index).filter(|s| s.extra_fonts.is_empty()) else { return Ok(None) };
+    let res = d.inherited(w.pid, b"Resources").map(|o| d.resolve(&o)).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
+    let mut embedded_cache = super::annots::EmbeddedFontCache::default();
+    Ok(span_from_show(d, &res, &w.fonts, &faces, &mut embedded_cache, s).map(|sp| sp.style))
+}
+
+/// A run's source details for edits that rewrite the content stream around it (tables).
+#[derive(Clone)]
+pub(crate) struct RunTrace {
+    /// Its first operator (what [`edit`] takes as a run's place in the content).
+    pub op: usize,
+    /// Its exclusive end operator index.
+    pub op_end: usize,
+    /// Text line space to page space, as its operator found it.
+    pub line: Affine,
+    /// Its box on the page.
+    pub rect: [f64; 4],
+    /// Its first glyph's baseline in page space.
+    pub baseline: f64,
+    /// The exact operators that set its fill colour.
+    pub fill_ops: ColorOps,
+    pub fill_cs: ColorSpace,
+    pub embedded: bool,
+    pub font_known: bool,
+    /// Its horizontal advance in text space.
+    pub adv: f64,
+    /// Its font size and horizontal scaling as set.
+    pub size: f64,
+    pub th: f64,
+}
+
+/// The page's text runs, in content order.
+pub fn runs(d: &EditDoc, page: usize) -> Result<Vec<Run>> {
+    Ok(runs_detailed(d, page)?.0)
+}
+
+/// The page's text runs and their source details, from one walk of its content.
+pub(crate) fn runs_detailed(d: &EditDoc, page: usize) -> Result<(Vec<Run>, Vec<RunTrace>)> {
+    let cache = FontCache::new();
+    let mut faces = HashMap::new();
+    let w = walk_runs(d, page, &cache, &mut faces)?;
+    let mut runs = Vec::with_capacity(w.shows.len());
+    let mut traces = Vec::with_capacity(w.shows.len());
+    for (index, s) in w.shows.iter().enumerate() {
+        let face = &faces[&s.font];
+        let baseline = s.glyphs.first().map_or(s.rect[3], |g| (g.1 * Point::ZERO).y);
+        runs.push(Run {
+            index,
+            text: s.pieces.iter().map(|p| p.ch.as_str()).collect(),
+            rect: s.rect,
+            size: s.page_size,
+            font: face.name.clone(),
+            blocked: s.blocked.clone(),
+            visible: s.visible,
+            color: s.color,
+        });
+        traces.push(RunTrace {
+            op: s.op,
+            op_end: s.op_end,
+            line: s.line,
+            rect: s.rect,
+            baseline,
+            fill_ops: s.fill_ops.clone(),
+            fill_cs: s.fill_cs.clone(),
+            embedded: face.embedded,
+            font_known: face.info.known,
+            adv: s.adv,
+            size: s.size,
+            th: s.th,
+        });
+    }
+    Ok((runs, traces))
 }
 
 /// What run `index` of page `page` can be set in.
@@ -1120,6 +2025,9 @@ pub struct PageBlock {
     pub size: f64,
     pub font: String,
     pub why: Option<String>,
+    /// Why it can't be moved, if it can't: unlike `why`, it doesn't depend on how its lines are
+    /// set (it keeps its own show operators, so uneven leading, alignment or turning don't stop it).
+    pub move_why: Option<String>,
 }
 
 /// A block told wrong, split or joined by hand: split before its line whose top-left is the point
@@ -1161,16 +2069,29 @@ pub fn page_blocks(d: &EditDoc, page: usize, mut found: Vec<(Vec<[f64; 4]>, Opti
         }
     }
     let lines: Vec<Vec<[f64; 4]>> = found.iter().map(|g| g.0.clone()).collect();
-    let checked = blocks(d, page, &lines)?;
-    Ok(found
-        .into_iter()
-        .zip(checked)
-        .map(|((lines, why), b)| {
-            let rect = lines.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, l| [r[0].min(l[0]), r[1].min(l[1]), r[2].max(l[2]), r[3].max(l[3])]);
-            let why = why.or(b.line_only).or_else(|| b.align.is_none().then(|| "It can't be told how its lines are set.".to_string()));
-            PageBlock { lines, rect, size: b.size, font: b.font, why }
-        })
-        .collect())
+    let pt = PageText::new(d, page)?;
+    let checked = pt.blocks(&lines);
+    let mut out = Vec::new();
+    for ((lines, why), b) in found.into_iter().zip(checked) {
+        // A block drawn only in invisible text (an OCR layer's) isn't an editor outline: no box to
+        // drag, click or change.
+        let matches = |i: usize, r: &[f64; 4]| {
+            let by_extent = pt.extents[i].as_ref().is_some_and(|e| e.baseline >= r[1] && e.baseline <= r[3] && e.right.min(r[2]) - e.left.max(r[0]) > 0.5 * (e.right - e.left).max(0.1));
+            let s = &pt.w.shows[i];
+            let (cx, cy) = ((s.rect[0] + s.rect[2]) / 2.0, (s.rect[1] + s.rect[3]) / 2.0);
+            by_extent || (cx >= r[0] && cx <= r[2] && cy >= r[1] && cy <= r[3])
+        };
+        let any = |visible_only: bool| (0..pt.w.shows.len()).any(|i| (pt.w.shows[i].visible || !visible_only) && lines.iter().any(|r| matches(i, r)));
+        if any(false) && !any(true) {
+            continue;
+        }
+        let rect = lines.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, l| [r[0].min(l[0]), r[1].min(l[1]), r[2].max(l[2]), r[3].max(l[3])]);
+        let why = why.or(b.line_only).or_else(|| b.align.is_none().then(|| "It can't be told how its lines are set.".to_string()));
+        let selected: Vec<&Show> = block::block_runs(&pt, &lines).into_iter().filter_map(|i| pt.w.shows.get(i)).collect();
+        let move_why = block::move_refusal(&pt.w, &selected);
+        out.push(PageBlock { lines, rect, size: b.size, font: b.font, why, move_why });
+    }
+    Ok(out)
 }
 
 /// The blocks of page `page` the caller found (`candidates`: each block's lines' boxes, page
@@ -1229,7 +2150,7 @@ fn check_blocks(page: &PageText, candidates: &[Vec<[f64; 4]>]) -> Vec<Block> {
         let mut why: Option<String> = turned.then(|| "The page is turned: its text is edited a line at a time.".into());
         for r in lines {
             let mut runs: Vec<usize> = (0..w.shows.len())
-                .filter(|&i| !taken[i])
+                .filter(|&i| !taken[i] && w.shows[i].visible)
                 .filter(|&i| extents[i].as_ref().is_some_and(|e| e.baseline >= r[1] && e.baseline <= r[3] && e.right.min(r[2]) - e.left.max(r[0]) > 0.5 * (e.right - e.left).max(0.1)))
                 .collect();
             runs.sort_by(|&a, &b| extents[a].as_ref().map_or(0.0, |e| e.left).total_cmp(&extents[b].as_ref().map_or(0.0, |e| e.left)));
@@ -1288,7 +2209,7 @@ fn check_blocks(page: &PageText, candidates: &[Vec<[f64; 4]>]) -> Vec<Block> {
         if why.is_none() {
             let b = lines.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, r| [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])]);
             let over = (0..w.shows.len()).any(|i| {
-                !all.contains(&i) && extents[i].is_some() && {
+                !all.contains(&i) && w.shows[i].visible && extents[i].is_some() && {
                     let r = w.shows[i].rect;
                     r[2].min(b[2]) - r[0].max(b[0]) > 1.0 && r[3].min(b[3]) - r[1].max(b[1]) > 1.0
                 }
@@ -1423,8 +2344,18 @@ const BASE: &str = "RdrTBase";
 
 mod block;
 mod editing;
-pub use block::{block_text, close_up, edit_block};
+pub use block::{block_text, close_up, delete_text, edit_block, move_text, reflow_text};
+pub(crate) use block::{delete_for_lift, isolate_for_lift};
 pub use editing::Editing;
+
+/// What [`move_text`] and [`delete_text`] act on.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum TextTarget {
+    /// A run, by its index among the page's runs (as [`runs`] and the inline editor number them).
+    Run(usize),
+    /// A paragraph/block, by its lines' boxes (page space, as [`edit_block`] takes them).
+    Block(Vec<[f64; 4]>),
+}
 
 /// What a segment of an edited run is set in.
 #[derive(Clone, Copy, PartialEq)]
@@ -1453,13 +2384,32 @@ pub fn edit(d: &mut EditDoc, page: usize, index: usize, text: &str) -> Result<Se
     Ok(setting)
 }
 
-/// [`edit`], setting the run in `face` instead: the run's own glyphs are emptied (they're drawn
-/// in a font the caller doesn't want), and the text is set at the run's left edge and baseline,
-/// at its size, in the face. For changing a document's typeface, an accent, or a script the run's
-/// font has no glyphs for.
+/// [`edit`], setting the run in `face` in place so its page rotation, rendering mode, clipping,
+/// optional content layer, marked-content tags and content order stay intact. For changing a
+/// document's typeface, an accent, or a script the run's font has no glyphs for.
 pub fn edit_in(d: &mut EditDoc, page: usize, index: usize, text: &str, face: &super::fonts::FontSpec) -> Result<Setting> {
+    edit_in_styled(d, page, index, text, Some(face), None, None)
+}
+
+/// [`edit`], optionally overriding the run's font, size (`0.5..=2000` points) and RGB fill colour
+/// (`0..=1`) in place. When `face` is `None`, the run's own font and kept glyph codes stay as they
+/// are (with any missing characters resolved through the normal fallback chain); when
+/// `color_override` is `None`, the run's existing fill colour and colour space stay untouched.
+pub fn edit_in_styled(
+    d: &mut EditDoc,
+    page: usize,
+    index: usize,
+    text: &str,
+    face: Option<&super::fonts::FontSpec>,
+    size_override: Option<f64>,
+    color_override: Option<[f64; 3]>,
+) -> Result<Setting> {
     let before = d.clone();
-    match edit_in_with(d, page, index, text, face) {
+    let res = edit_in_with(d, page, index, text, face, size_override, color_override).and_then(|(setting, verify_readback)| {
+        check_with(&before, d, page, index, text, verify_readback)?;
+        Ok(setting)
+    });
+    match res {
         Ok(s) => Ok(s),
         Err(e) => {
             *d = before;
@@ -1468,39 +2418,252 @@ pub fn edit_in(d: &mut EditDoc, page: usize, index: usize, text: &str, face: &su
     }
 }
 
-fn edit_in_with(d: &mut EditDoc, page: usize, index: usize, text: &str, face: &super::fonts::FontSpec) -> Result<Setting> {
-    let run = runs(d, page)?.into_iter().find(|r| r.index == index).ok_or_else(|| invalid("there's no such text on the page"))?;
-    if !(run.size.is_finite() && run.size > 0.0) {
-        return Err(invalid("that text has no size to set the new font at"));
-    }
-    // Where it starts and its baseline, and the colour it's drawn in, as the line is now.
-    let (x, baseline, color) = match preview(d, page, index, &run.text, 1.0, Search::Full) {
-        Ok(p) if !p.carets.is_empty() && !p.baselines.is_empty() => ([p.carets[0], p.baselines[0]], p.baselines[0], [p.color[0] as f64, p.color[1] as f64, p.color[2] as f64]),
-        _ => {
-            let ascent = super::fonts::vertical_metrics(face, run.size).0;
-            ([run.rect[0], run.rect[1] + ascent], run.rect[1] + ascent, [0.0, 0.0, 0.0])
+/// Keep the line-move side effect of `'` and `"` before replacing a showing operator in place.
+fn push_line_move(op: &Operation, out: &mut Vec<Operation>) {
+    match op.operator.as_str() {
+        "'" => out.push(Operation::new("T*", vec![])),
+        "\"" => {
+            out.push(Operation::new("Tw", vec![op.operands.first().cloned().unwrap_or(Obj::Int(0))]));
+            out.push(Operation::new("Tc", vec![op.operands.get(1).cloned().unwrap_or(Obj::Int(0))]));
+            out.push(Operation::new("T*", vec![]));
         }
+        _ => {}
+    }
+}
+
+fn edit_in_with(
+    d: &mut EditDoc,
+    page: usize,
+    index: usize,
+    text: &str,
+    face_override: Option<&super::fonts::FontSpec>,
+    size_override: Option<f64>,
+    color_override: Option<[f64; 3]>,
+) -> Result<(Setting, bool)> {
+    const MIN_SIZE: f64 = 0.5;
+    const MAX_SIZE: f64 = 2000.0;
+    if let Some(sz) = size_override
+        && !(sz.is_finite() && (MIN_SIZE..=MAX_SIZE).contains(&sz))
+    {
+        return Err(invalid("the font size must be between 0.5 and 2000 points"));
+    }
+    if let Some(c) = color_override
+        && !c.iter().all(|v| v.is_finite())
+    {
+        return Err(invalid("text colour components must be finite"));
+    }
+    if face_override.is_some() && text.chars().count() > super::fonts::MAX_CHARS {
+        return Err(invalid(format!("a text box sets at most {} characters", super::fonts::MAX_CHARS)));
+    }
+    let has_text = text.split('\n').any(|l| !l.strip_suffix('\r').unwrap_or(l).is_empty());
+    if !has_text {
+        return edit_with(d, page, index, "", Search::Full).map(|s| (s, true));
+    }
+
+    let Some(face) = face_override else {
+        // Keep the run's own font, glyph codes and kerning; switch only size/spacing/colour around
+        // its operators and restore them afterwards so later operators in the stream stay put.
+        let (content, pid, taken, edit) = {
+            let cache = FontCache::new();
+            let mut faces = HashMap::new();
+            let w = walk_runs(d, page, &cache, &mut faces)?;
+            let s = w.shows.get(index).ok_or_else(|| invalid("there's no such text on the page"))?;
+            if let Some(b) = &s.blocked {
+                return Err(invalid(b.clone()));
+            }
+            if !w.complete {
+                return Err(invalid("This page's content can't be read to its end, so its text can't be changed without losing what follows."));
+            }
+            if !(s.page_size.is_finite() && s.page_size > 0.0) {
+                return Err(invalid("that text has no size to set the new font at"));
+            }
+            let (mut set, mut reset) = style_color_ops(s, color_override)?;
+            let mut styled = s.clone();
+            if let Some(target_size) = size_override {
+                let ratio = target_size / s.page_size;
+                let tf_size = s.size * ratio;
+                // `write_real` emits 6 decimal places; keep `Tf` safely above zero after rounding.
+                if !(tf_size.is_finite() && tf_size.abs() >= 1e-5) {
+                    return Err(invalid("that font size is too small for this text's transform"));
+                }
+                styled.size = tf_size;
+                // Keep a leading TJ offset pinned to the same horizontal start at the new size.
+                if let Some(first) = styled.pieces.first_mut() {
+                    first.pre /= ratio;
+                }
+                set.push(Operation::new("Tf", vec![Obj::Name(s.start_font.clone()), Obj::from(tf_size)]));
+                reset.push(Operation::new("Tf", vec![Obj::Name(s.end_font.clone()), Obj::from(s.size)]));
+                if s.tc.abs() > 1e-6 {
+                    set.push(Operation::new("Tc", vec![Obj::from(s.tc * ratio)]));
+                    reset.push(Operation::new("Tc", vec![Obj::from(s.tc)]));
+                }
+                if s.tw.abs() > 1e-6 {
+                    set.push(Operation::new("Tw", vec![Obj::from(s.tw * ratio)]));
+                    reset.push(Operation::new("Tw", vec![Obj::from(s.tw)]));
+                }
+            }
+            let f = &faces[&s.font];
+            let (lines, kept, lack) = split_run_lines(&styled, text);
+            let font = w.fonts.get(&s.font).map(|e| d.resolve(e)).and_then(|o| o.as_dict().cloned());
+            let mut sources = Sources::new(d, page, &cache, font, word_gap(&styled), styled.tw, f, text, &lack, Search::Full);
+            let mut segs_per_line = Vec::with_capacity(lines.len());
+            for (line, k) in lines.iter().zip(kept) {
+                segs_per_line.push(run_segs(d, f, &mut sources, &styled, line, k)?);
+            }
+            let new_ops = sources.emit_lines(&styled, &w.ops[s.op], &segs_per_line, s.trailing, &set, &reset)?;
+            ((w.content, w.spans, w.parts), w.pid, sources.taken(), (s.op..s.op_end, new_ops))
+        };
+        return write_set(d, content, pid, vec![taken], vec![edit]).map(|s| (s, true));
     };
-    // The old glyphs go (its own font can't set the new text), then the new face sets it there.
-    edit(d, page, index, "")?;
-    let ascent = super::fonts::vertical_metrics(face, run.size).0;
-    let item = super::fonts::TextBox {
-        text: text.to_string(),
-        rect: [x[0], baseline - ascent, x[0], 0.0],
-        font: face.clone(),
-        size: run.size,
-        line_height: 1.2,
-        color,
-        opacity: 1.0,
-        align: super::fonts::Align::Left,
-        rotate_deg: 0.0,
-        under: false,
-        ocg: None,
-        invisible: false,
-        letter_spacing: 0.0,
+
+    // Replace the run's showing operators in place with `face`, keeping the enclosing `BT`/`ET`,
+    // `CTM`/`Tm` (including page `/Rotate`), rendering mode (`Tr`), clips, OCG layers and MCID tags.
+    let (content, spans, parts, pid, range, first_op, end_font, orig_size, tf_size, lead_pre, rise, origin_off, set, reset) = {
+        let cache = FontCache::new();
+        let mut faces = HashMap::new();
+        let w = walk_runs(d, page, &cache, &mut faces)?;
+        let s = w.shows.get(index).ok_or_else(|| invalid("there's no such text on the page"))?;
+        if let Some(b) = &s.blocked {
+            return Err(invalid(b.clone()));
+        }
+        if !w.complete {
+            return Err(invalid("This page's content can't be read to its end, so its text can't be changed without losing what follows."));
+        }
+        if !(s.page_size.is_finite() && s.page_size > 0.0) {
+            return Err(invalid("that text has no size to set the new font at"));
+        }
+        let target_size = size_override.unwrap_or(s.page_size);
+        if target_size > MAX_SIZE {
+            return Err(invalid("the font size must be between 0.5 and 2000 points"));
+        }
+        let tf_size = if size_override.is_some() { s.size * (target_size / s.page_size) } else { s.size };
+        if !(tf_size.is_finite() && tf_size.abs() >= 1e-5) {
+            return Err(invalid("that font size is too small for this text's transform"));
+        }
+        let (mut set, mut reset) = style_color_ops(s, color_override)?;
+        if s.tc.abs() > 1e-6 {
+            set.push(Operation::new("Tc", vec![Obj::Int(0)]));
+            reset.push(Operation::new("Tc", vec![Obj::from(s.tc)]));
+        }
+        if s.tw.abs() > 1e-6 {
+            set.push(Operation::new("Tw", vec![Obj::Int(0)]));
+            reset.push(Operation::new("Tw", vec![Obj::from(s.tw)]));
+        }
+        if (s.th - 1.0).abs() > 1e-4 {
+            set.push(Operation::new("Tz", vec![Obj::Int(100)]));
+            reset.push(Operation::new("Tz", vec![Obj::from(s.th * 100.0)]));
+        }
+        let lead_pre = s.pieces.first().map_or(0.0, |p| p.pre);
+        (w.content, w.spans, w.parts, w.pid, s.op..s.op_end, w.ops[s.op].clone(), s.end_font.clone(), s.size, tf_size, lead_pre, s.rise, run_origin_offset(s), set, reset)
     };
-    super::fonts::add_text(d, page, &item)?;
-    Ok(Setting::default())
+
+    let is_standard = matches!(face, super::fonts::FontSpec::Standard(_));
+    let base = super::fonts::standard_base(face);
+    let encode = super::fonts::encoder(face, base);
+    let width = |b: u8| base.width(b);
+    let mut setter = Setter::new(text, &encode, &width, None);
+    setter.opentype = true;
+    super::fonts::seed(&mut setter, face)?;
+
+    let mut shaped = Vec::new();
+    for (k, raw) in text.split('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let laid = setter.line(line).map_err(|c| super::fonts::unreadable(face, c))?;
+        shaped.push((k, line, setter.show(&laid, BASE, tf_size)));
+    }
+
+    let mut setting = Setting::default();
+    let first_fallback = usize::from(!is_standard);
+    for &(_, line, _) in &shaped {
+        for c in line.chars().filter(|&c| c != ' ') {
+            if let Some(i) = setter.face_of(c).filter(|&i| i >= first_fallback) {
+                let name = setter.face(i).map_or_else(|| "a system font".to_string(), |f| {
+                    let (data, idx) = f.data();
+                    chain::family_name(data, idx)
+                });
+                add_fallback(&mut setting.fallbacks, name, FallbackKind::Script, c);
+            }
+        }
+    }
+
+    let mut pd = d.get_dict(pid).ok_or_else(|| invalid("page object missing"))?;
+    let base_name = is_standard.then(|| {
+        let r = super::fonts::write_standard_font(d, base);
+        add_resource(d, pid, &mut pd, b"Font", "RdrF", r).into_bytes()
+    });
+    let mut names: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for (name, r) in setter.fonts(d) {
+        names.insert(name, add_resource(d, pid, &mut pd, b"Font", "RdrU", r).into_bytes());
+    }
+
+    let mut new_ops = Vec::new();
+    push_line_move(&first_op, &mut new_ops);
+    // Apply any leading TJ offset in the run's original `Tf`/`Tz` so the first glyph stays pinned.
+    if lead_pre != 0.0 {
+        new_ops.push(Operation::new("TJ", vec![Obj::Array(vec![Obj::Real(lead_pre)])]));
+    }
+    new_ops.extend(set);
+    if let Some(bn) = &base_name {
+        new_ops.push(Operation::new("Tf", vec![Obj::Name(bn.clone()), Obj::from(tf_size)]));
+    }
+    let leading = 1.2 * tf_size;
+    let (dx0, dy0) = origin_off;
+    let mut cur_line = 0usize;
+    let mut has_ts = false;
+    for (k, _, shown) in shaped {
+        if k > 0 {
+            let (tx, ty) = if cur_line == 0 { (dx0, dy0 - k as f64 * leading) } else { (0.0, -((k - cur_line) as f64 * leading)) };
+            new_ops.push(Operation::new("Td", vec![Obj::from(tx), Obj::from(ty)]));
+            cur_line = k;
+        }
+        // Rename only the setter's own `Tf` operands here so a restored `end_font` already named
+        // `RdrU0` on the page is never overwritten.
+        for mut o in parse(shown.as_bytes()) {
+            if o.operator == "Tf" && o.operands.len() == 2 {
+                o.operands[1] = Obj::from(tf_size);
+                if let Some(n) = o.operands[0].as_name() {
+                    if n == BASE.as_bytes() {
+                        let Some(bn) = &base_name else { continue };
+                        o.operands[0] = Obj::Name(bn.clone());
+                    } else if let Some(mapped) = names.get(n) {
+                        o.operands[0] = Obj::Name(mapped.clone());
+                    }
+                }
+            } else if o.operator == "Ts" {
+                has_ts = true;
+                if rise != 0.0
+                    && let Some(v) = o.operands.first().and_then(Obj::as_f64)
+                {
+                    o.operands[0] = Obj::from(v + rise);
+                }
+            }
+            new_ops.push(o);
+        }
+    }
+    if cur_line > 0 {
+        new_ops.push(Operation::new("Td", vec![Obj::from(-dx0), Obj::from(cur_line as f64 * leading - dy0)]));
+    }
+    new_ops.push(Operation::new("Tf", vec![Obj::Name(end_font), Obj::from(orig_size)]));
+    new_ops.extend(reset);
+
+    write_content(d, &mut pd, &content, &spans, &parts, &[(range, new_ops)]);
+    d.set(pid, Obj::Dict(pd));
+    let own_encoding = is_standard && base.own_encoding();
+    let has_rtl = text.chars().any(|c| matches!(c as u32, 0x0590..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefe));
+    Ok((setting, !own_encoding && !has_rtl && !has_ts))
+}
+
+/// Colour operators to switch a run to `color_override` and restore its prior fill colour after.
+/// `q`/`Q` are disallowed inside `BT`/`ET`, so unreplayable colour spaces (e.g. patterns) are
+/// refused rather than leaking the new colour into subsequent content.
+fn style_color_ops(s: &Show, color_override: Option<[f64; 3]>) -> Result<(Vec<Operation>, Vec<Operation>)> {
+    let Some(c) = color_override else { return Ok((Vec::new(), Vec::new())) };
+    let restore = s.fill_ops.operations().ok_or_else(|| invalid("This text's fill colour space can't be changed safely."))?;
+    let c = c.map(|v| v.clamp(0.0, 1.0));
+    Ok((vec![Operation::new("rg", vec![super::real(c[0]), super::real(c[1]), super::real(c[2])])], restore))
 }
 
 /// Spaces in a row as one: an edit sets them as one word space, as PDF text has them.
@@ -1516,6 +2679,10 @@ fn spaced(s: &str) -> String {
 
 /// [`edit`]'s check of what it wrote over run `index` of page `page`.
 fn check(before: &EditDoc, after: &EditDoc, page: usize, index: usize, text: &str) -> Result<()> {
+    check_with(before, after, page, index, text, true)
+}
+
+fn check_with(before: &EditDoc, after: &EditDoc, page: usize, index: usize, text: &str, verify_readback: bool) -> Result<()> {
     let undone = |why: String| Error::new(ErrorKind::Unsupported, format!("the edit was undone: {why}"));
     let (ca, cb) = (FontCache::new(), FontCache::new());
     let (mut fa, mut fb) = (HashMap::new(), HashMap::new());
@@ -1526,21 +2693,23 @@ fn check(before: &EditDoc, after: &EditDoc, page: usize, index: usize, text: &st
     // one per non-empty line for a multiline edit, or none when emptied.
     let n = (wb.shows.len() + 1).checked_sub(wa.shows.len()).ok_or_else(|| undone("runs of text went missing".into()))?;
     let new = wb.shows.get(index..index + n).ok_or_else(|| undone("runs of text went missing".into()))?;
-    let want: Vec<String> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).filter(|l| !l.is_empty()).map(spaced).collect();
-    let got: Vec<String> = new.iter().map(|s| spaced(&s.pieces.iter().map(|p| p.ch.as_str()).collect::<String>())).collect();
-    if got != want {
-        return Err(undone(format!("it would read “{}”, not “{}”", got.join("\n"), want.join("\n"))));
-    }
-    // Each glyph the edit put there (not the run's own it kept) drawn by its font.
-    let kept: HashSet<(&[u8], &[u8])> = old.pieces.iter().filter_map(|p| if let Kind::Code(b) = &p.kind { Some((old.piece_font(p), b.as_slice())) } else { None }).collect();
-    for s in new {
-        for p in &s.pieces {
-            let Kind::Code(b) = &p.kind else { continue };
-            let pf = s.piece_font(p);
-            let f = &fb[pf];
-            let code = b.iter().fold(0u32, |a, &x| a << 8 | x as u32);
-            if !kept.contains(&(pf, b.as_slice())) && !f.draws(code, p.ch.chars().next().unwrap_or(' ')) {
-                return Err(undone(format!("“{}” would be drawn as nothing", p.ch)));
+    if verify_readback {
+        let want: Vec<String> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).filter(|l| !l.is_empty()).map(spaced).collect();
+        let got: Vec<String> = new.iter().map(|s| spaced(&s.pieces.iter().map(|p| p.ch.as_str()).collect::<String>())).collect();
+        if got != want {
+            return Err(undone(format!("it would read “{}”, not “{}”", got.join("\n"), want.join("\n"))));
+        }
+        // Each glyph the edit put there (not the run's own it kept) drawn by its font.
+        let kept: HashSet<(&[u8], &[u8])> = old.pieces.iter().filter_map(|p| if let Kind::Code(b) = &p.kind { Some((old.piece_font(p), b.as_slice())) } else { None }).collect();
+        for s in new {
+            for p in &s.pieces {
+                let Kind::Code(b) = &p.kind else { continue };
+                let pf = s.piece_font(p);
+                let f = &fb[pf];
+                let code = b.iter().fold(0u32, |a, &x| a << 8 | x as u32);
+                if !kept.contains(&(pf, b.as_slice())) && !f.draws(code, p.ch.chars().next().unwrap_or(' ')) {
+                    return Err(undone(format!("“{}” would be drawn as nothing", p.ch)));
+                }
             }
         }
     }
@@ -1548,12 +2717,13 @@ fn check(before: &EditDoc, after: &EditDoc, page: usize, index: usize, text: &st
         return Err(undone("the page's marked content (what its tags point at) would change".into()));
     }
     // Drawn the same outside the line, as it was and as it is (a glyph's ink past its box: a
-    // quarter of the line's height up and down, half of it each side).
+    // quarter of the line's height up and down, half of it each side; on quarter-turned pages a
+    // short run's `r[3] - r[1]` is its advance, so keep at least its font size).
     let mut r = old.rect;
     for s in new {
         r = [r[0].min(s.rect[0]), r[1].min(s.rect[1]), r[2].max(s.rect[2]), r[3].max(s.rect[3])];
     }
-    let h = r[3] - r[1];
+    let h = (r[3] - r[1]).max(new.iter().map(|s| s.page_size).fold(old.page_size, f64::max));
     let area = [r[0] - h / 2.0, r[1] - h / 4.0, r[2] + h / 2.0, r[3] + h / 4.0];
     if let Some(px) = super::verify::changed_outside(before, after, page, area)?
         && px > 0
@@ -1800,15 +2970,7 @@ impl<'a> Sources<'a> {
     fn emit_lines(&mut self, s: &Show, op: &Operation, lines: &[Vec<(Set, Vec<Piece>)>], trailing: f64, set: &[Operation], reset: &[Operation]) -> Result<Vec<Operation>> {
         // The operator's own line moves (' and ") stay, as their operators.
         let mut new_ops = Vec::new();
-        match op.operator.as_str() {
-            "'" => new_ops.push(Operation::new("T*", vec![])),
-            "\"" => {
-                new_ops.push(Operation::new("Tw", vec![op.operands.first().cloned().unwrap_or(Obj::Int(0))]));
-                new_ops.push(Operation::new("Tc", vec![op.operands.get(1).cloned().unwrap_or(Obj::Int(0))]));
-                new_ops.push(Operation::new("T*", vec![]));
-            }
-            _ => {}
-        }
+        push_line_move(op, &mut new_ops);
         new_ops.extend(set.iter().cloned());
         let leading = run_leading(s);
         let (dx0, dy0) = run_origin_offset(s);

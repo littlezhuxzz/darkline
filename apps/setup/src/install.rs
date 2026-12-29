@@ -14,24 +14,37 @@ pub const VERSION: &str = env!("SETUP_VERSION");
 pub const MAKER: &str = env!("SETUP_MAKER");
 pub const WEBSITE: &str = env!("SETUP_WEBSITE");
 
-/// The app (see `build.rs`).
-static PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zst"));
-
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 /// How long a running copy has to close when asked.
 const GRACE: Duration = Duration::from_secs(10);
+/// How long an update waits for the previous app process to exit.
+const WAIT_PID_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The app's exe in the install folder (`<lower>-desktop.exe`, as releases name it).
 pub fn app_exe() -> String {
     format!("{}-desktop.exe", NAME.to_lowercase())
 }
 
+/// The Windows Explorer shell extension DLL in the install folder (`<lower>-shell.dll`).
+pub fn shell_dll() -> String {
+    format!("{}-shell.dll", NAME.to_lowercase())
+}
+
 pub struct Args {
     pub silent: bool,
     pub uninstall: bool,
     pub dir: Option<PathBuf>,
+    pub log: Option<PathBuf>,
+    pub wait_pid: Option<u32>,
+    pub relaunch: bool,
+    pub notify_error: bool,
+    pub language: Option<String>,
+    pub snap: Option<PathBuf>,
+    pub state: String,
+    pub dark: bool,
+    pub scale: f32,
 }
 
 static LOG: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -45,29 +58,15 @@ pub fn log(line: &str) {
 }
 
 pub fn main() -> i32 {
-    let mut args = Args { silent: false, uninstall: false, dir: None };
-    let mut log_file = None;
-    let (mut snap, mut state, mut dark, mut scale) = (None, String::from("idle"), false, 1.0f32);
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--silent" | "/S" => args.silent = true,
-            "--uninstall" => args.uninstall = true,
-            "--dir" => args.dir = it.next().map(PathBuf::from),
-            "--log" => log_file = it.next().map(PathBuf::from),
-            "--snap" => snap = it.next().map(PathBuf::from),
-            "--state" => state = it.next().unwrap_or_default(),
-            "--dark" => dark = true,
-            "--scale" => scale = it.next().and_then(|s| s.parse().ok()).filter(|s: &f32| (0.5..=4.0).contains(s)).unwrap_or(1.0),
-            _ => {}
-        }
-    }
-    let _ = LOG.set(log_file);
-    // READER_LANGUAGE=de chooses the language, as for the app (captures and checks).
+    let args = parse_args(std::env::args().skip(1));
+    let _ = LOG.set(args.log.clone());
+    // READER_LANGUAGE=de chooses the language, as for the app (captures and checks); the
+    // updater's --language comes next, then the system's languages.
     let forced = std::env::var("READER_LANGUAGE").ok().and_then(|tag| reader_i18n::Language::from_tag(&tag));
-    forced.unwrap_or_else(|| reader_i18n::pick(reader_i18n::system_languages().iter().map(String::as_str))).set();
-    if let Some(png) = snap {
-        return match crate::window::snap(&png, &state, dark, scale) {
+    let chosen = forced.or_else(|| args.language.as_deref().and_then(reader_i18n::Language::from_tag));
+    chosen.unwrap_or_else(|| reader_i18n::pick(reader_i18n::system_languages().iter().map(String::as_str))).set();
+    if let Some(png) = args.snap.as_deref() {
+        return match crate::window::snap(png, &args.state, args.dark, args.scale) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("{e}");
@@ -77,22 +76,91 @@ pub fn main() -> i32 {
     }
     let Some(root) = args.dir.clone().or_else(default_root) else {
         log("no folder to install in");
+        if args.silent && args.notify_error {
+            show_error(&Failure::Install("no folder to install in".into()).message());
+        }
         return 1;
     };
     if !args.silent {
         return crate::window::run(&root, args.uninstall);
+    }
+    if let Some(pid) = args.wait_pid {
+        let t = Instant::now();
+        if !crate::running::wait_pid(pid, &root.join(app_exe()), WAIT_PID_TIMEOUT) {
+            let msg = Failure::StillRunning.message();
+            log(&msg);
+            if args.notify_error {
+                show_error(&msg);
+            }
+            return 1;
+        }
+        log(&format!("waited for pid {pid} in {} ms", t.elapsed().as_millis()));
     }
     let r = if args.uninstall { uninstall(&root, &|_| {}) } else { install(&root, &|_| {}) };
     if args.uninstall && r.is_ok() {
         remove_later(&root);
     }
     match r {
-        Ok(()) => 0,
+        Ok(()) => {
+            if !args.uninstall && args.relaunch {
+                launch(&root);
+            }
+            0
+        }
         Err(e) => {
-            log(&e.message());
+            let msg = e.message();
+            log(&msg);
+            if args.notify_error {
+                show_error(&msg);
+            }
             1
         }
     }
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
+    let mut parsed = Args {
+        silent: false,
+        uninstall: false,
+        dir: None,
+        log: None,
+        wait_pid: None,
+        relaunch: false,
+        notify_error: false,
+        language: None,
+        snap: None,
+        state: String::from("idle"),
+        dark: false,
+        scale: 1.0,
+    };
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--silent" | "/S" => parsed.silent = true,
+            "--uninstall" => parsed.uninstall = true,
+            "--dir" => parsed.dir = it.next().map(PathBuf::from),
+            "--log" => parsed.log = it.next().map(PathBuf::from),
+            "--wait-pid" => parsed.wait_pid = it.next().and_then(|s| s.parse::<u32>().ok()).filter(|&p| p != 0),
+            "--relaunch" => parsed.relaunch = true,
+            "--notify-error" => parsed.notify_error = true,
+            "--language" => parsed.language = it.next().filter(|s| !s.is_empty()),
+            "--snap" => parsed.snap = it.next().map(PathBuf::from),
+            "--state" => parsed.state = it.next().unwrap_or_default(),
+            "--dark" => parsed.dark = true,
+            "--scale" => parsed.scale = it.next().and_then(|s| s.parse().ok()).filter(|s: &f32| (0.5..=4.0).contains(s)).unwrap_or(1.0),
+            _ => {}
+        }
+    }
+    parsed
+}
+
+/// Shows a failure in a native error box for --notify-error in silent runs.
+#[allow(unsafe_code)]
+fn show_error(message: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+    use windows::core::HSTRING;
+    // SAFETY: both strings live through the call and a null owner window is allowed.
+    let _ = unsafe { MessageBoxW(None, &HSTRING::from(message), &HSTRING::from(t::setup_title(NAME)), MB_ICONERROR) };
 }
 
 /// `%LOCALAPPDATA%\Programs\<Name>`: per user, where Windows puts programs installed for one user.
@@ -171,9 +239,11 @@ impl Failure {
 
 /// Installs the app at `root` and registers it, telling `step` how far it is.
 pub fn install(root: &Path, step: &dyn Fn(Step)) -> Result<(), Failure> {
-    if PAYLOAD.is_empty() {
+    let exe = std::env::current_exe().map_err(|e| Failure::Install(e.to_string()))?;
+    let mut file = std::fs::File::open(&exe).map_err(|e| Failure::Install(e.to_string()))?;
+    let Some(overlay) = crate::archive::find_overlay(&mut file).map_err(Failure::Install)? else {
         return Err(Failure::Empty);
-    }
+    };
     let started = Instant::now();
     log(&format!("installing {NAME} {VERSION} into {}", root.display()));
     let roots = [root.to_path_buf()];
@@ -190,15 +260,17 @@ pub fn install(root: &Path, step: &dyn Fn(Step)) -> Result<(), Failure> {
     std::fs::create_dir_all(parent).map_err(|e| fail(format!("{}: {e}", parent.display())))?;
     let staging = beside(root, &format!("setup-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
-    let total = env!("SETUP_PAYLOAD_BYTES").parse::<u64>().unwrap_or(1).max(1);
+    let total = overlay.uncompressed_len.max(1);
     let mut shown = u32::MAX;
     step(Step::Copying(0.0));
-    let unpacked = crate::archive::unpack(PAYLOAD, &staging, &mut |done| {
-        let percent = (done * 100 / total) as u32;
-        if percent != shown {
-            shown = percent;
-            step(Step::Copying(percent as f32 / 100.0));
-        }
+    let unpacked = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(overlay.offset)).map_err(|e| e.to_string()).and_then(|_| {
+        crate::archive::unpack(std::io::Read::take(file, overlay.len), &staging, &mut |done| {
+            let percent = (done.saturating_mul(100) / total).min(100) as u32;
+            if percent != shown {
+                shown = percent;
+                step(Step::Copying(percent as f32 / 100.0));
+            }
+        })
     });
     // Said of the install folder, not the hidden one beside it, and without Windows' error number.
     let plain = |e: String| {
@@ -221,11 +293,18 @@ pub fn install(root: &Path, step: &dyn Fn(Step)) -> Result<(), Failure> {
             Ok(()) => Ok(()),
             Err(e) => {
                 // Swap restored the previous install at `root`; put its OCR models back before
-                // `staging` is removed below.
+                // retrying per-file replacement or removing `staging`.
                 if moved_models && staged_models.is_dir() && root.is_dir() && !models.exists() {
                     let _ = rename(&staged_models, &models);
                 }
-                Err(plain(e))
+                // Explorer's dllhost.exe / prevhost.exe can keep the shell extension DLL mapped,
+                // which blocks renaming the parent folder while still allowing per-file renames.
+                if root.is_dir() && swap_programs(root, &staging).is_ok() {
+                    log("replaced installed files in place (a shell surrogate held the folder)");
+                    Ok(())
+                } else {
+                    Err(plain(e))
+                }
             }
         }
     });
@@ -256,32 +335,83 @@ pub fn uninstall(root: &Path, step: &dyn Fn(Step)) -> Result<(), Failure> {
     }
     let me = std::env::current_exe().ok();
     let mut last = None;
-    for _ in 0..40 {
+    for attempt in 0..40 {
         match remove_all_but(root, me.as_deref()) {
             Ok(()) => {
                 log(&format!("removed {}", root.display()));
                 return Ok(());
             }
-            Err(e) => last = Some(e),
+            Err(e) => {
+                // If Explorer's dllhost.exe / prevhost.exe still holds the shell extension DLL
+                // mapped after a few retries, move it aside to %TEMP% (same volume as
+                // %LOCALAPPDATA% on standard installs) so the install folder can be removed.
+                if attempt == 8 && park_in_use_shell_dlls(root) {
+                    continue;
+                }
+                last = Some(e);
+            }
         }
         std::thread::sleep(Duration::from_millis(250));
     }
     Err(Failure::Remove(format!("{}: {}", root.display(), last.map(|e| e.to_string()).unwrap_or_default())))
 }
 
+/// Moves any still-mapped shell extension DLL (at `root` or inside `.old-<pid>` backup folders
+/// left by an earlier in-place upgrade) into `%TEMP%` with a unique name so `root` can be removed.
+fn park_in_use_shell_dlls(root: &Path) -> bool {
+    let name = shell_dll();
+    let mut candidates = vec![root.join(&name)];
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if crate::running::backup(&p) && e.file_type().is_ok_and(|t| t.is_dir()) {
+                candidates.push(p.join(&name));
+            }
+        }
+    }
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut moved = false;
+    for (idx, dll) in candidates.into_iter().enumerate() {
+        if dll.is_file() {
+            let parked = tmp.join(format!("{name}-removed-{pid}-{idx}.old"));
+            if std::fs::rename(&dll, &parked).is_ok() {
+                log(&format!("parked in-use shell DLL at {}", parked.display()));
+                moved = true;
+            }
+        }
+    }
+    moved
+}
+
 /// Everything in `dir` but `keep` (the running uninstaller), and `dir` itself when it's empty.
+/// Continues past individual failures so one locked file does not strand unrelated files, then
+/// returns the first error encountered.
 fn remove_all_but(dir: &Path, keep: Option<&Path>) -> std::io::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    let mut first_err: Option<std::io::Error> = None;
     for e in entries.flatten() {
         let p = e.path();
         if keep.is_some_and(|k| k.eq(&p)) {
             continue;
         }
-        if e.file_type()?.is_dir() { remove_all_but(&p, keep)? } else { std::fs::remove_file(&p)? }
+        let res = match e.file_type() {
+            Ok(ft) if ft.is_dir() => remove_all_but(&p, keep),
+            Ok(_) => std::fs::remove_file(&p),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = res
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     if keep.is_none_or(|k| !k.starts_with(dir)) {
         std::fs::remove_dir(dir)?;
@@ -317,8 +447,7 @@ fn removal(root: &Path) -> Command {
 fn swap_programs(root: &Path, staging: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(root)?.flatten() {
         if crate::running::backup(&entry.path()) && entry.file_type().is_ok_and(|t| t.is_dir()) {
-            let _ = std::fs::remove_file(entry.path().join(app_exe()));
-            let _ = std::fs::remove_dir(entry.path());
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
     let old = root.join(format!(".old-{}", std::process::id()));
@@ -431,7 +560,7 @@ pub fn launch(root: &Path) {
         .map(PathBuf::from)
         .or_else(|| crate::register::known_folder(&windows::Win32::UI::Shell::FOLDERID_Profile, false))
         .unwrap_or_else(|| root.to_path_buf());
-    match Command::new(&exe).current_dir(home).env_remove("__COMPAT_LAYER").creation_flags(DETACHED_PROCESS).spawn() {
+    match Command::new(&exe).current_dir(home).env_remove("__COMPAT_LAYER").creation_flags(DETACHED_PROCESS).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         Ok(child) => log(&format!("started {} (pid {})", exe.display(), child.id())),
         Err(e) => log(&format!("couldn't start {}: {e}", exe.display())),
     }
@@ -475,5 +604,65 @@ mod tests {
         // Nothing available returns None.
         assert_eq!(resolve_local_app_data(None, || None, None), None);
         assert_eq!(resolve_local_app_data(Some(PathBuf::new()), || None, Some(PathBuf::new())), None);
+    }
+
+    #[test]
+    fn parse_args_handles_update_flags_and_defaults() {
+        let defaults = parse_args(std::iter::empty::<String>());
+        assert!(!defaults.silent);
+        assert!(!defaults.uninstall);
+        assert!(defaults.dir.is_none());
+        assert!(defaults.log.is_none());
+        assert!(defaults.wait_pid.is_none());
+        assert!(!defaults.relaunch);
+        assert!(!defaults.notify_error);
+        assert!(defaults.language.is_none());
+        assert!(defaults.snap.is_none());
+        assert_eq!(defaults.state, "idle");
+        assert!(!defaults.dark);
+        assert_eq!(defaults.scale, 1.0);
+
+        let flags = [
+            "--silent",
+            "--uninstall",
+            "--dir",
+            r"C:\Apps\Reader",
+            "--log",
+            r"C:\Temp\setup.log",
+            "--wait-pid",
+            "4321",
+            "--relaunch",
+            "--notify-error",
+            "--language",
+            "de",
+            "--snap",
+            r"C:\Temp\shot.png",
+            "--state",
+            "done",
+            "--dark",
+            "--scale",
+            "1.5",
+        ];
+        let parsed = parse_args(flags.map(String::from));
+        assert!(parsed.silent);
+        assert!(parsed.uninstall);
+        assert_eq!(parsed.dir.as_deref(), Some(Path::new(r"C:\Apps\Reader")));
+        assert_eq!(parsed.log.as_deref(), Some(Path::new(r"C:\Temp\setup.log")));
+        assert_eq!(parsed.wait_pid, Some(4321));
+        assert!(parsed.relaunch);
+        assert!(parsed.notify_error);
+        assert_eq!(parsed.language.as_deref(), Some("de"));
+        assert_eq!(parsed.snap.as_deref(), Some(Path::new(r"C:\Temp\shot.png")));
+        assert_eq!(parsed.state, "done");
+        assert!(parsed.dark);
+        assert_eq!(parsed.scale, 1.5);
+
+        let ignored = parse_args(["--wait-pid", "0", "--language", "", "--scale", "9"].map(String::from));
+        assert!(ignored.wait_pid.is_none());
+        assert!(ignored.language.is_none());
+        assert_eq!(ignored.scale, 1.0);
+
+        let short = parse_args(["/S"].map(String::from));
+        assert!(short.silent);
     }
 }

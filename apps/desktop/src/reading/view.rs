@@ -99,11 +99,15 @@ pub fn column(app: &App, k: &Kit, dark: bool) -> El {
         // Where the pages were, it sizes them as their viewport does (viewer.rs): a resize while
         // reading reaches the toolbar's fit and the pages to come back to.
         .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| {
-            if (r[2] - s.viewport[0]).abs() > 0.5 || (r[3] - s.viewport[1]).abs() > 0.5 {
+            let resized = (r[2] - s.viewport[0]).abs() > 0.5 || (r[3] - s.viewport[1]).abs() > 0.5;
+            if resized {
                 s.viewport = [r[2], r[3]];
                 s.canvas = s.viewport;
+            }
+            let scale_synced = s.sync_scale(tx.scale());
+            if resized && !scale_synced {
                 s.relayout();
-            } else {
+            } else if !resized && !scale_synced {
                 tx.live_only();
             }
             s.canvas_at = [r[0], r[1]];
@@ -842,7 +846,7 @@ pub static AA: rune::Icon = rune::Icon {
 
 /// The sidebar in reading mode: the outline, or the headings found when there is none; an
 /// entry goes to its place in the column.
-pub fn contents(s: &App, k: &Kit, dark: bool) -> Option<El> {
+pub fn contents(s: &App, k: &Kit, dark: bool, width: f32) -> Option<El> {
     let tab = s.tab()?;
     if !s.sidebar || !tab.reading.on || tab.doc.is_none() {
         return None;
@@ -872,7 +876,7 @@ pub fn contents(s: &App, k: &Kit, dark: bool) -> Option<El> {
         text(words).font(k.ty.small).color(k.c.text_muted).wrap().w_full().px(12.0).py(8.0)
     });
     let head = text(t::reading_contents()).font(k.ty.text_xsmall_medium).color(k.c.text_muted).w_full().px(12.0).pt(12.0).pb(4.0).role("heading");
-    Some(col().key("sidebar").w(crate::chrome::SIDEBAR_W).h_full().min_h(0.0).child(head).children(note).child(col().w_full().grow(1.0).min_h(0.0).child(list.build(k))))
+    Some(col().key("sidebar").w(width).h_full().min_h(0.0).child(head).children(note).child(col().w_full().grow(1.0).min_h(0.0).child(list.build(k))))
 }
 
 // ---- The page view ----

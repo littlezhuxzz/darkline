@@ -1048,3 +1048,443 @@ fn heavy_page_is_complete() {
         assert_eq!(count, 1000);
     }
 }
+
+#[test]
+fn jbig2_zero_length_export_runs_terminate() {
+    // ISO/IEC 14492 §6.5.10: a 1-symbol arithmetic-coded symbol dictionary whose IAEX
+    // export run-length stream yields repeated zero-length runs must fail cleanly instead
+    // of looping forever without advancing EXINDEX.
+    let seg = |num: u32, kind: u8, data: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(11 + data.len());
+        out.extend_from_slice(&num.to_be_bytes());
+        out.extend_from_slice(&[kind, 0, 1]);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    };
+    let mut page_info = Vec::new();
+    for v in [64u32, 64, 0, 0] {
+        page_info.extend_from_slice(&v.to_be_bytes());
+    }
+    page_info.extend_from_slice(&[0, 0, 0]);
+    let at = [3, 0xff, 0xfd, 0xff, 2, 0xfe, 0xfe, 0xfe];
+    let dict_data = [
+        &[0x00, 0x00][..],
+        &at,
+        &1u32.to_be_bytes(),
+        &1u32.to_be_bytes(),
+        &[0x94, 0xa8, 0xba, 0x7f, 0xff, 0x7f, 0xff, 0xac],
+    ]
+    .concat();
+    let jbig2 = [seg(0, 48, &page_info), seg(1, 0, &dict_data)].concat();
+    let decoded = within(2, move || {
+        let img_dict = "/Type /XObject /Subtype /Image /Width 64 /Height 64 /BitsPerComponent 1 /ColorSpace /DeviceGray /Filter /JBIG2Decode";
+        let doc = open(pdf("[0 0 100 100]", b"q 64 0 0 64 10 10 cm /Im Do Q", Some((img_dict, &jbig2))));
+        let _ = doc.render(&RenderRequest::page(0, 1.0), &CancelToken::new());
+        decode_image("/Filter /JBIG2Decode", &jbig2, 64, 64, None)
+    });
+    assert!(decoded.is_none(), "malformed zero-run JBIG2 export table must be rejected");
+}
+
+#[test]
+fn degenerate_page_boxes_fall_back_and_render() {
+    // ISO 32000-1 §7.7.3.3 / §14.11.2: a zero-area /MediaBox falls back to US Letter,
+    // and a zero-area or disjoint /CropBox falls back to the valid /MediaBox without
+    // clipping the page to an empty rectangle.
+    let objects = vec![
+        b"<</Type /Catalog /Pages 2 0 R>>".to_vec(),
+        b"<</Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3>>".to_vec(),
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 0 0] /Contents 6 0 R /Resources <<>>>>".to_vec(),
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] /CropBox [0 0 0 0] /Contents 7 0 R /Resources <<>>>>".to_vec(),
+        b"<</Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /CropBox [200 300 400 400] /Contents 7 0 R /Resources <<>>>>".to_vec(),
+        stream("", b"0 0 0 rg 50 700 100 50 re f"),
+        stream("", b"0 0 0 rg 20 20 80 80 re f"),
+    ];
+    let doc = open(with_xref(objects));
+    let expected = [(612.0, 792.0), (200.0, 150.0), (200.0, 300.0)];
+    for (page, (ew, eh)) in expected.into_iter().enumerate() {
+        let size = doc.page_size(page).unwrap();
+        assert_eq!((size.w, size.h), (ew, eh), "page {page} dimensions");
+        let bm = doc.render(&RenderRequest::page(page, 0.5), &CancelToken::new()).unwrap();
+        let inked = bm.data.as_chunks::<4>().0.iter().any(|px| px[0] < 200 || px[1] < 200 || px[2] < 200);
+        assert!(inked, "page {page} rendered blank");
+    }
+}
+
+#[test]
+fn repeated_form_with_oversized_indirect_bbox_terminates_quickly() {
+    for suffix in ["", "/X"] {
+        let mut bbox = String::from("[0 0 1 1 ");
+        bbox.push_str(&"0 ".repeat(8100));
+        bbox.push_str(suffix);
+        bbox.push(']');
+        let mut content = b"0 0 1 rg 10 10 40 40 re f\n".to_vec();
+        content.extend_from_slice(b"/X Do ".repeat(20_000).as_slice());
+        let form = stream("/Type /XObject /Subtype /Form /BBox 6 0 R /Resources <<>>", b"");
+        let bytes = pdf_with_resources(
+            "[0 0 100 100]",
+            &content,
+            "<</XObject <</X 5 0 R>>>>",
+            vec![form, bbox.into_bytes()],
+        );
+        let bm = within(3, move || {
+            let doc = open(bytes);
+            doc.render(&RenderRequest::page(0, 1.0), &CancelToken::new()).unwrap()
+        });
+        let idx = (70 * bm.width as usize + 30) * 4;
+        assert_eq!(&bm.data[idx..idx + 3], &[0, 0, 255], "suffix={suffix:?}");
+    }
+}
+
+#[test]
+fn type3_stitching_function_dag_terminates_quickly() {
+    // 4 levels of 32-way fanout sharing indirect Type 3 functions (32^4 = 1,048,576 paths,
+    // 5 distinct function objects), plus a self-referential Type 3 cycle.
+    let levels = 4usize;
+    let fanout = 32usize;
+    let bounds: String = (1..fanout)
+        .map(|i| format!("{:.4}", i as f64 / fanout as f64))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let encode = "0 1 ".repeat(fanout);
+    let mut objs = vec![
+        b"<</ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Function 6 0 R /Extend [true true]>>".to_vec(),
+    ];
+    for k in 0..levels {
+        let refs = format!("{} 0 R ", 7 + k).repeat(fanout);
+        objs.push(
+            format!("<</FunctionType 3 /Domain [0 1] /Functions [{refs}] /Bounds [{bounds}] /Encode [{encode}]>>")
+                .into_bytes(),
+        );
+    }
+    objs.push(b"<</FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1>>".to_vec());
+    let dag_bytes = pdf_with_resources("[0 0 100 100]", b"/S sh", "<</Shading <</S 5 0 R>>>>", objs);
+
+    let cycle_bytes = pdf_with_resources(
+        "[0 0 100 100]",
+        b"/S sh",
+        "<</Shading <</S 5 0 R>>>>",
+        vec![
+            b"<</ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Function 6 0 R>>".to_vec(),
+            b"<</FunctionType 3 /Domain [0 1] /Functions [6 0 R] /Bounds [] /Encode [0 1]>>".to_vec(),
+        ],
+    );
+
+    within(5, move || {
+        let doc = open(dag_bytes);
+        let bm = doc.render(&RenderRequest::page(0, 1.0), &CancelToken::new()).unwrap();
+        assert!(!bm.data.is_empty());
+        // The shading must actually paint the page (not silently return None and leave it white).
+        let painted = bm.data.as_chunks::<4>().0.iter().any(|px| px[0] < 200);
+        assert!(painted, "Type 3 DAG shading rendered blank");
+        let cyc = open(cycle_bytes);
+        let _ = cyc.render(&RenderRequest::page(0, 1.0), &CancelToken::new()).unwrap();
+    });
+}
+
+#[test]
+fn type3_stitching_function_with_inline_children_renders() {
+    // Inline child dictionaries inherit the enclosing indirect object's ID in hayro-syntax;
+    // memoization must key only on indirect references so inline children are never treated
+    // as a cycle.
+    let inline_fn = "<</FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] /Functions [\
+        <</FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 1 0] /N 1>> \
+        <</FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 0 1] /N 1>>\
+    ]>>";
+    let indirect_parent = pdf_with_resources(
+        "[0 0 100 20]",
+        b"/S sh",
+        "<</Shading <</S 5 0 R>>>>",
+        vec![
+            b"<</ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function 6 0 R /Extend [true true]>>".to_vec(),
+            inline_fn.as_bytes().to_vec(),
+        ],
+    );
+    let inline_parent = pdf_with_resources(
+        "[0 0 100 20]",
+        b"/S sh",
+        "<</Shading <</S 5 0 R>>>>",
+        vec![
+            format!("<</ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function {inline_fn} /Extend [true true]>>").into_bytes(),
+        ],
+    );
+    for (label, bytes) in [("indirect parent", indirect_parent), ("inline parent", inline_parent)] {
+        let doc = open(bytes);
+        let bm = doc.render(&RenderRequest::page(0, 1.0), &CancelToken::new()).unwrap();
+        let px = |x: usize| {
+            let i = (10 * bm.width as usize + x) * 4;
+            [bm.data[i], bm.data[i + 1], bm.data[i + 2]]
+        };
+        let (left, mid, right) = (px(2), px(50), px(97));
+        assert!(left[0] > 200 && left[1] < 50 && left[2] < 20, "{label}: left={left:?}");
+        assert!(mid[1] > 200 && mid[0] < 30 && mid[2] < 30, "{label}: mid={mid:?}");
+        assert!(right[2] > 200 && right[1] < 50 && right[0] < 20, "{label}: right={right:?}");
+    }
+}
+
+/// `/PageLabels` number trees are untrusted: direct inline `/Kids` must still resolve (never
+/// collide on the catalog's object id), cyclic and high-fanout `/Kids` must stop within the
+/// traversal budget, oversized `/P` prefixes (including UTF-16BE) must be capped before decoding,
+/// and intentional prefix spacing must be preserved while bidi/control characters are stripped.
+#[test]
+fn page_labels_handles_inline_kids_cycles_oversized_prefixes_and_spacing() {
+    // 1. Direct inline `/Kids` + intentional trailing space in `/P (Chapter )` + bidi/control filter.
+    let inline = open(with_xref(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /PageLabels << /Kids [<< /Nums [0 << /S /r >>] >> << /Nums [1 << /S /D /P (Chapter ) /St 1 >>] >> << /Nums [2 << /S /D /P <FEFF0041202E00420020> /St 5 >>] >>] >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_vec(),
+    ]));
+    assert_eq!(inline.page_label(0).as_deref(), Some("i"));
+    assert_eq!(inline.page_label(1).as_deref(), Some("Chapter 1"));
+    assert_eq!(inline.page_label(2).as_deref(), Some("AB 5"));
+
+    // 2. Cyclic `/Kids` + massive duplicate fan-out + oversized shared indirect `/P` prefix (64 KB UTF-16BE).
+    let mut big_utf16 = String::from("<FEFF");
+    for _ in 0..16_384 {
+        big_utf16.push_str("0058");
+    }
+    big_utf16.push('>');
+    let fanout: String = std::iter::repeat_n("4 0 R", 4096).collect::<Vec<_>>().join(" ");
+    let hostile = open(with_xref(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /PageLabels 4 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".to_vec(),
+        format!("<< /Kids [4 0 R {fanout} 5 0 R] >>").into_bytes(),
+        b"<< /Nums [0 << /S /D /P 6 0 R /St 999999999 >>] >>".to_vec(),
+        big_utf16.into_bytes(),
+    ]));
+    let label = hostile.page_label(0).expect("label resolves past cycle/fan-out within budget");
+    assert!(label.starts_with(&"X".repeat(64)) && label.ends_with("999999999") && label.len() <= 80, "{label:?}");
+}
+
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+/// Odd-dimension JPEG 2000 images exceeding the decode limit must step down one or more
+/// resolution levels (ISO/IEC 15444-1 B-14) instead of being silently dropped when
+/// `div_ceil(2)` or repeated halving fails to cross the next power-of-two ratio.
+#[test]
+fn odd_jpx_past_the_limit_steps_down_instead_of_vanishing() {
+    let image = fixture("jpx-2101x2103-odd.j2k");
+    let dict = "/Type /XObject /Subtype /Image /Width 2101 /Height 2103 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /JPXDecode";
+    let bytes = pdf("[0 0 2101 2103]", b"q 2101 0 0 2103 0 0 cm /Im Do Q", Some((dict, &image)));
+    // 16 MiB forces one step down (2101x2103 -> 1051x1052); 2 MiB forces two (2103 -> 1052 -> 526,
+    // where 2103 / 526 == 3 in integer division).
+    for cap in [LIMIT, 2 << 20] {
+        let doc = open(bytes.clone());
+        let (square, paper) = within(30, move || {
+            hayro_interpret::hayro_syntax::with_max_decoded_len(cap, || {
+                let render_mean = |x: u32, y: u32| {
+                    let mut req = RenderRequest::page(0, 1.0).region(PixelRect::new(x, y, 64, 64));
+                    req.display_list = false;
+                    let bm = doc.render(&req, &CancelToken::new()).unwrap();
+                    let px = bm.data.as_chunks::<4>().0;
+                    px.iter().map(|p| u32::from(p[0])).sum::<u32>() / px.len() as u32
+                };
+                (render_mean(760, 760), render_mean(100, 100))
+            })
+        });
+        assert!(square < 64 && paper > 192, "cap={cap}: square={square}, paper={paper}");
+    }
+}
+
+/// A tiled JPEG 2000 image rendered into a small region decodes only the intersecting tiles at
+/// full native resolution (matching the unconstrained full render across tile boundaries and
+/// preserving 1-pixel stripes) while keeping peak allocation well below a full-image decode.
+#[test]
+fn tiled_jpx_region_decodes_visible_tiles_at_full_resolution() {
+    let image = fixture("jpx-1025x1027-tiled.j2k");
+    let dict = "/Type /XObject /Subtype /Image /Width 1025 /Height 1027 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode";
+    let bytes = pdf("[0 0 1025 1027]", b"q 1025 0 0 1027 0 0 cm /Im Do Q", Some((dict, &image)));
+    let doc = open(bytes);
+    let full = doc.render(&RenderRequest::page(0, 1.0), &CancelToken::new()).unwrap();
+    let (rx, ry, rw, rh) = (480u32, 480u32, 64u32, 64u32);
+    let (tile, used) = within(30, move || {
+        hayro_interpret::hayro_syntax::with_max_decoded_len(2 << 20, || {
+            let mut req = RenderRequest::page(0, 1.0).region(PixelRect::new(rx, ry, rw, rh));
+            req.display_list = false;
+            let mut out = None;
+            let used = peak(|| {
+                out = Some(doc.render(&req, &CancelToken::new()).unwrap());
+            });
+            // Also verify an enlarged 4x region stays sharp across the 1-px stripe.
+            let mut zoom = RenderRequest::page(0, 4.0).region(PixelRect::new(500 * 4, 500 * 4, 32, 32));
+            zoom.display_list = false;
+            let z = doc.render(&zoom, &CancelToken::new()).unwrap();
+            let even = &z.data[(4 * 32 + 2) * 4..][..3];
+            let odd = &z.data[(4 * 32 + 6) * 4..][..3];
+            assert_eq!(even, &[10, 20, 230], "even stripe column at 4x");
+            assert_eq!(odd, &[230, 20, 10], "odd stripe column at 4x");
+            (out.unwrap(), used)
+        })
+    });
+    for y in 0..rh {
+        for x in 0..rw {
+            let fi = (((ry + y) * full.width + (rx + x)) * 4) as usize;
+            let ti = ((y * rw + x) * 4) as usize;
+            assert_eq!(&tile.data[ti..ti + 4], &full.data[fi..fi + 4], "mismatch at ({}, {})", rx + x, ry + y);
+        }
+    }
+    assert!(used < 4 << 20, "tiled JPX 64x64 region allocated {used} bytes");
+
+    // A single-tile 30000x30000 codestream must still be bounded by its tile buffer on a tiny region.
+    let mut huge = fixture("jpx-2101x2103-odd.j2k");
+    for at in [8, 12, 24, 28] {
+        huge[at..at + 4].copy_from_slice(&30_000_u32.to_be_bytes());
+    }
+    let huge_dict = "/Type /XObject /Subtype /Image /Width 30000 /Height 30000 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /JPXDecode";
+    let huge_doc = open(pdf("[0 0 30000 30000]", b"q 30000 0 0 30000 0 0 cm /Im Do Q", Some((huge_dict, &huge))));
+    within(30, move || {
+        hayro_interpret::hayro_syntax::with_max_decoded_len(2 << 20, || {
+            let mut req = RenderRequest::page(0, 1.0).region(PixelRect::new(0, 0, 64, 64));
+            req.display_list = false;
+            let _ = huge_doc.render(&req, &CancelToken::new());
+        });
+    });
+}
+
+/// A large FlateDecode RGB image paired with a matching FlateDecode `/SMask` rendered into a
+/// zoomed region streams only the visible window instead of materializing the full image and mask.
+#[test]
+fn large_flate_image_with_smask_region_streams_window() {
+    let (w, h) = (2048usize, 2048usize);
+    let mut rgb = vec![0u8; w * h * 3];
+    let mut alpha = vec![0u8; w * h];
+    for y in 200..300 {
+        for x in 200..300 {
+            let i = (y * w + x) * 3;
+            rgb[i] = 40;
+            rgb[i + 1] = 120;
+            rgb[i + 2] = 200;
+            alpha[y * w + x] = 128;
+        }
+    }
+    let rgb_z = zlib_compress(&rgb);
+    let alpha_z = zlib_compress(&alpha);
+    drop((rgb, alpha));
+    let bytes = pdf_with_resources(
+        "[0 0 2048 2048]",
+        b"q 2048 0 0 2048 0 0 cm /Im Do Q",
+        "<</XObject <</Im 5 0 R>>>>",
+        vec![
+            stream("/Type /XObject /Subtype /Image /Width 2048 /Height 2048 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /SMask 6 0 R", &rgb_z),
+            stream("/Type /XObject /Subtype /Image /Width 2048 /Height 2048 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode", &alpha_z),
+        ],
+    );
+    let doc = open(bytes);
+    let mut req = RenderRequest::page(0, 2.0).region(PixelRect::new(360, 360, 128, 128));
+    req.display_list = false;
+    let mut bm = None;
+    let used = peak(|| {
+        bm = Some(doc.render(&req, &CancelToken::new()).unwrap());
+    });
+    let bm = bm.unwrap();
+    // (180, 180) is outside the [200..300) masked square -> white paper; (220, 220) is blended 128/255.
+    assert_eq!(&bm.data[0..3], &[255, 255, 255]);
+    let inside = &bm.data[((80 * 128 + 80) * 4)..][..3];
+    assert!(inside[0] < 180 && inside[2] > 200 && inside[0] < inside[1] && inside[1] < inside[2], "inside={inside:?}");
+    // Full decode takes > 28 MiB (12 MiB RGB + 4 MiB alpha + 16 MiB RGBA); windowed stays tiny.
+    assert!(used < 6 << 20, "windowed Flate+SMask allocated {used} bytes");
+}
+
+/// Off-tile Form XObjects are skipped by their `/BBox` before decompressing their content stream.
+#[test]
+fn off_tile_form_xobject_is_culled_before_decoding() {
+    let mut form_body = Vec::with_capacity(4 << 20);
+    for _ in 0..300_000 {
+        form_body.extend_from_slice(b"0 0 1 1 re f\n");
+    }
+    let form_z = zlib_compress(&form_body);
+    drop(form_body);
+    let bytes = pdf_with_resources(
+        "[0 0 1000 1000]",
+        b"1 0 0 rg 10 910 80 80 re f q 1 0 0 1 800 0 cm /Fm Do Q",
+        "<</XObject <</Fm 5 0 R>>>>",
+        vec![stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Filter /FlateDecode", &form_z)],
+    );
+    let doc = open(bytes);
+    let mut req = RenderRequest::page(0, 1.0).region(PixelRect::new(0, 0, 100, 100));
+    req.display_list = false;
+    let mut bm = None;
+    let used = peak(|| {
+        bm = Some(doc.render(&req, &CancelToken::new()).unwrap());
+    });
+    let bm = bm.unwrap();
+    assert_eq!(&bm.data[((50 * 100 + 50) * 4)..][..3], &[255, 0, 0]);
+    assert!(used < 2 << 20, "off-tile form allocated {used} bytes");
+}
+
+/// Display-list recording honours `set_display_list_budget` (including a single list larger than
+/// the budget) instead of recording up to the hardcoded 192 MiB cap, and a floored 1-px-short
+/// whole-page region does not record a display list.
+#[test]
+fn display_list_recording_respects_budget_and_floored_whole_page() {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            reader_core::set_display_list_budget(self.0);
+        }
+    }
+    let mut content = String::new();
+    for i in 0..8000 {
+        let x = (i % 100) * 4;
+        let y = (i / 100) * 4;
+        content.push_str(&format!("{x} {y} m {} {y} l {} {} l S\n", x + 3, x + 3, y + 3));
+    }
+    let doc = open(pdf("[0 0 500 500]", content.as_bytes(), None));
+    let _restore = Restore(320 << 20);
+    // Warm the page's decoded content stream first, then measure this thread's retained bytes so
+    // sibling tests recording their own display lists in parallel cannot disturb the assertion.
+    let _ = doc.render(&RenderRequest::page(0, 1.0), &CancelToken::new()).unwrap();
+    // A 1-px-short region (like `floor(size * scale)` vs `ceil(size * scale)`) draws directly.
+    let scale = 1.001_f32; // ceil(500.5) = 501, floor = 500
+    LIVE.with(|l| l.set((0, 0)));
+    let _ = doc.render(&RenderRequest::page(0, scale).region(PixelRect::new(0, 0, 500, 500)), &CancelToken::new()).unwrap();
+    let kept_floor = LIVE.with(|l| l.get().0);
+    assert!(kept_floor < 512 * 1024, "floored whole page retained {kept_floor} bytes (recorded a list)");
+    // A true sub-region whose full-page list exceeds `budget` must not be kept past `budget`.
+    let budget = 128 * 1024;
+    reader_core::set_display_list_budget(budget);
+    LIVE.with(|l| l.set((0, 0)));
+    let _ = doc.render(&RenderRequest::page(0, 1.0).region(PixelRect::new(0, 0, 100, 100)), &CancelToken::new()).unwrap();
+    let kept_sub = LIVE.with(|l| l.get().0);
+    assert!(kept_sub < 512 * 1024, "sub-region retained {kept_sub} bytes above budget {budget}");
+    let (held, _) = reader_core::display_list_usage();
+    assert!(held <= budget, "display list cache held {held} bytes above budget {budget}");
+    // Raising the budget clears the prior size-based refusal so a subsequent render can record.
+    reader_core::set_display_list_budget(320 << 20);
+    LIVE.with(|l| l.set((0, 0)));
+    let _ = doc.render(&RenderRequest::page(0, 1.0).region(PixelRect::new(0, 0, 100, 100)), &CancelToken::new()).unwrap();
+    let kept_raised = LIVE.with(|l| l.get().0);
+    assert!(kept_raised > 512 * 1024, "raising budget did not retry refused recording: kept={kept_raised}");
+}
+
+/// `trim_caches(true)` immediately releases the calling thread's pooled multi-threaded render
+/// context and its retained scratch buffers.
+#[cfg(feature = "threads")]
+#[test]
+fn trim_caches_releases_pooled_render_context() {
+    let mut content = String::new();
+    for i in 0..10_000 {
+        let x = (i % 50) * 10;
+        let y = (i / 50) * 2;
+        content.push_str(&format!("{x} {y} m {} {y} l {} {} l f\n", x + 8, x + 4, y + 4));
+    }
+    let doc = open(pdf("[0 0 600 600]", content.as_bytes(), None));
+    let retained = std::thread::spawn(move || {
+        LIVE.with(|l| l.set((0, 0)));
+        let _ = doc.render(&RenderRequest::page(0, 2.0).threads(2), &CancelToken::new()).unwrap();
+        drop(doc);
+        reader_core::trim_caches(true);
+        LIVE.with(|l| l.get().0)
+    })
+    .join()
+    .unwrap();
+    assert!(retained < 128 * 1024, "pooled render context retained {retained} bytes after trim_caches(true)");
+}

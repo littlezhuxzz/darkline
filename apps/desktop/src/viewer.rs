@@ -4,7 +4,7 @@
 use reader_i18n::t;
 use crate::app::App;
 use crate::tab::{BAR_REVEAL, BAR_STRIP, Tab, View};
-use reader_core::{Granularity, PageTheme, Point, Rect, Selection};
+use reader_core::{Granularity, PageTheme, Point, Rect, Selection, contrast_ratio};
 use reader_rune_view::PdfViewTheme;
 use reader_rune_view::render::{PageLayer, PageLens, page_el_with_lens, scroll_bars_el};
 use rune::{Color, Cursor, Drag, El, GesturePhase, MagnifyEvent, Phase, PointerButton, PointerEvent, WheelEvent, el};
@@ -15,7 +15,24 @@ mod lens;
 
 /// The ground around the pages follows the window appearance.
 fn canvas(k: &Kit, dark: bool, theme: PageTheme) -> Color {
-    if dark && theme == PageTheme::Original { k.c.bg_base } else { k.c.layer_02 }
+    if dark && !theme.is_dark() { k.c.bg_base } else { k.c.layer_02 }
+}
+
+/// A Rune colour (linear sRGB) as 8-bit sRGB, for contrast against an sRGB paper colour.
+fn srgb_u8(c: Color) -> [u8; 3] {
+    let ch = |v: f32| (rune::color::srgb_encode(v.clamp(0.0, 1.0)) * 255.0).round().clamp(0.0, 255.0) as u8;
+    [ch(c.r), ch(c.g), ch(c.b)]
+}
+
+/// A hairline when a tinted or custom page's paper nearly matches the canvas, so its edge never
+/// vanishes.
+fn page_border(k: &Kit, theme: PageTheme, canvas_bg: Color) -> Option<Color> {
+    if theme.is_original() {
+        return None;
+    }
+    let paper = theme.paper();
+    let paper = [paper[0], paper[1], paper[2]];
+    (contrast_ratio(paper, srgb_u8(canvas_bg)) < 1.18).then_some(k.c.border_muted)
 }
 
 /// Search highlights on paper: hits in amber, the current hit in ember.
@@ -38,13 +55,14 @@ fn ink() -> &'static Ink {
 /// Build the `reader-rune-view` theme matching the desktop kit and active theme colour.
 fn view_theme(k: &Kit, dark: bool, page_theme: PageTheme) -> PdfViewTheme {
     let i = ink();
+    let canvas_bg = canvas(k, dark, page_theme);
     PdfViewTheme {
-        canvas_bg: canvas(k, dark, page_theme),
+        canvas_bg,
         empty_bg: k.c.bg_base,
         paper_bg: Color::WHITE,
-        page_border: None,
+        page_border: page_border(k, page_theme, canvas_bg),
         page_shadow: None,
-        selection: crate::chrome::kit(page_theme == PageTheme::Night).c.bg_accent.alpha(0.28),
+        selection: crate::chrome::kit(page_theme.is_dark()).c.bg_accent.alpha(0.28),
         search_hit: i.hit,
         search_current: i.current,
         scrollbar: k.c.text_faint.alpha(0.8),
@@ -107,7 +125,7 @@ fn page(app: &App, tab: &Tab, v: &View, i: usize, k: &Kit, theme: &PdfViewTheme,
         },
         |mut e| {
             if grid {
-                e = grid_marks(tab, v, i, r, k, e);
+                e = grid_marks(app, tab, v, i, r, k, e);
             }
             // Comparing: what changed (compare.rs).
             e = crate::compare::marks(app, tab, i, z, (r.width(), r.height()), k, e);
@@ -126,6 +144,7 @@ fn page(app: &App, tab: &Tab, v: &View, i: usize, k: &Kit, theme: &PdfViewTheme,
                 e = crate::scene3d::view::page(tab, i, z, r.width(), [top, top + app.viewport[1] / v.pinch.min(1.0)], k, e);
             }
             let e = crate::edit::markup::overlay(app, i, z, k, e);
+            let e = crate::edit::measure::overlay(app, i, z, k, e);
             let e = crate::synctex::overlay(app, i, z, k, e);
             let e = crate::edit::crop::overlay(app, i, z, k, e);
             let e = crate::snapshot::overlay(app, i, z, k, e);
@@ -134,29 +153,44 @@ fn page(app: &App, tab: &Tab, v: &View, i: usize, k: &Kit, theme: &PdfViewTheme,
     )
 }
 
-/// A grid page's number under it, and its ring: the page holding the current search hit in the
-/// accent, the current page in the focus colour (the thumbnails' look).
-fn grid_marks(tab: &Tab, v: &View, i: usize, r: Rect, k: &Kit, e: El) -> El {
+/// A grid page's number under it, and its highlight: every selected page gets an accent ring and
+/// subtle tint (turning grey when the window isn't active), the page holding the current search hit
+/// gets the accent ring, and the current page gets the focus ring when not selected. Drawn inside
+/// the page element so it paints above the page bitmap and rides layout moves.
+fn grid_marks(app: &App, tab: &Tab, v: &View, i: usize, r: Rect, k: &Kit, e: El) -> El {
     let c = &k.c;
     let current = v.vis.current == i;
+    let selected = tab.edit.selected.contains(&i);
     let hit = tab.search.current.is_some_and(|(p, _)| p == i);
     let label = rune::row().absolute(-6.0, r.height() + 3.0).w(r.width() + 12.0).justify_center().child(
-        rune::text((i + 1).to_string()).font(k.ty.small.features(crate::chrome::TNUM)).color(if current { c.text_base } else { c.text_muted }),
+        rune::text((i + 1).to_string()).font(k.ty.small.features(crate::chrome::TNUM)).color(if current || selected { c.text_base } else { c.text_muted }),
     );
     let mut e = e.child(label);
-    if hit || current {
-        e = e.child(el().absolute(-4.0, -4.0).size(r.width() + 8.0, r.height() + 8.0).radius(4.0).border(2.0, if hit { c.bg_accent } else { c.border_focus }));
+    if selected {
+        let accent = if app.window_focused { c.border_focus } else { c.icon_muted };
+        let tint = accent.alpha(if k.dark { 0.16 } else { 0.12 });
+        e = e.child(
+            el().key(format!("sel-{i}"))
+                .absolute(-4.0, -4.0)
+                .size(r.width() + 8.0, r.height() + 8.0)
+                .radius(4.0)
+                .fill(tint)
+                .border(2.0, if hit { c.bg_accent } else { accent })
+                .motion(rune::Spring::NONE)
+                .transition(rune::Transition::none()),
+        );
+    } else if hit || current {
+        e = e.child(
+            el().key(format!("ring-{i}"))
+                .absolute(-4.0, -4.0)
+                .size(r.width() + 8.0, r.height() + 8.0)
+                .radius(4.0)
+                .border(2.0, if hit { c.bg_accent } else { c.border_focus })
+                .motion(rune::Spring::NONE)
+                .transition(rune::Transition::none()),
+        );
     }
     e
-}
-
-/// Pages selected in the grid (shared with the thumbnails), behind them.
-fn grid_selection(tab: &Tab, v: &View, i: usize, k: &Kit) -> Option<El> {
-    if !tab.edit.selected.contains(&i) {
-        return None;
-    }
-    let r = v.layout.page_rect(i);
-    Some(el().key(format!("sel-{i}")).absolute(r.x0 - 8.0, r.y0 - v.origin_y - 8.0).size(r.width() + 16.0, r.height() + crate::layout::LABEL + 12.0).radius(6.0).fill(k.c.pressed))
 }
 
 
@@ -173,7 +207,16 @@ fn on_drag(s: &mut App, d: &mut Drag, tx: &mut rune::Tx) {
     }
     let mods = tx.mods();
     s.edit.sp.free = mods.shift;
-    if crate::snapshot::on_drag(s, d) || crate::edit::crop::on_drag(s, d) || crate::edit::markup::on_drag(s, d, mods.alt, mods.shift) {
+    if crate::edit::tool_palette::placing(s) {
+        if d.phase == Phase::Up && d.clicks <= 1 {
+            let at = s.tab().filter(|t| !t.view.layout.is_empty()).map(|tab| hit(tab, d.x, d.y));
+            if let Some((p, pt)) = at {
+                crate::edit::tool_palette::on_click(s, p, [pt.x as f64, pt.y as f64]);
+            }
+        }
+        return;
+    }
+    if crate::snapshot::on_drag(s, d) || crate::edit::crop::on_drag(s, d) || crate::edit::measure::on_drag(s, d, mods.shift) || crate::edit::markup::on_drag(s, d, mods.alt, mods.shift) {
         return;
     }
     let Some(tab) = s.tab() else { return };
@@ -722,7 +765,7 @@ fn side_has_bar(s: &App, side: Option<usize>, axis: usize) -> bool {
 /// Transparent edge strips covering the outer frame inset beside the right and bottom scroll bars
 /// so slamming the pointer to a maximized window's screen edge (Fitts's law, especially on Windows)
 /// still reveals, widens, drags and wheel-scrolls the pages instead of falling into a dead gutter.
-pub fn edge_bars(s: &App, window: (f32, f32), body_y: f32, notes: bool) -> Vec<El> {
+pub fn edge_bars(s: &App, window: (f32, f32), body_y: f32, notes: bool, sidebar_w: Option<f32>) -> Vec<El> {
     let mut out = Vec::new();
     let Some(tab) = s.tab() else { return out };
     if tab.doc.is_none() || tab.error.is_some() || tab.reading.shows() {
@@ -733,7 +776,7 @@ pub fn edge_bars(s: &App, window: (f32, f32), body_y: f32, notes: bool) -> Vec<E
         return out;
     }
     let inset = crate::chrome::INSET;
-    let cx = if s.sidebar { crate::chrome::SIDEBAR_W } else { inset };
+    let cx = sidebar_w.unwrap_or(inset);
     let cy = (s.canvas_at[1] - body_y).max(0.0);
     let right_w = (window.0 - (cx + cw)).max(inset);
     let below = window.1 - (s.canvas_at[1] + ch);
@@ -885,6 +928,9 @@ pub fn edge_bars(s: &App, window: (f32, f32), body_y: f32, notes: bool) -> Vec<E
 /// (split.rs).
 pub fn viewer(app: &App, k: &Kit, dark: bool) -> El {
     lens::sync(app);
+    if crate::overlay::active(app) {
+        return crate::overlay::view(app, k, dark);
+    }
     if crate::split::shown(app) {
         return crate::split::view(app, k, dark);
     }
@@ -904,17 +950,21 @@ pub fn pane(app: &App, k: &Kit, dark: bool, side: Option<usize>) -> El {
         }
         None => over.extend(app.tab().and_then(|t| scroll_bars(t, &t.view, k, dark))),
     }
+    #[cfg(target_arch = "wasm32")]
+    let bars = over.len();
     over.extend(crate::tools::grid_el(app, k));
     // Where the action happens: the pages selected in the sidebar get their strip; Drawing and
     // redaction their pill.
     over.extend(crate::edit::pages::strip(app, k));
     let drawing = crate::edit::markup::pill(app, k);
+    let measuring = if crate::edit::measure::active(app) { crate::edit::measure::pill(app, k) } else { None };
     // An agent's pill and the status pills stack over Drawing's or redaction's pill.
-    let foot = if drawing.is_some() { 76.0 } else { 12.0 };
+    let foot = if drawing.is_some() || measuring.is_some() { 76.0 } else { 12.0 };
     over.extend(drawing);
+    over.extend(measuring);
     over.extend(crate::chrome::find_bar(app, k));
     over.extend(crate::edit::replace::toast(app, k));
-    // The browser's text recognition asking, working or failed: its pill alone says so.
+    // Text recognition downloading, running a batch, saving or failed: its pill alone says so.
     let web_ocr = crate::ocr::web_prompt(app);
     if web_ocr.is_none()
         && let Some(tab) = app.tab()
@@ -942,8 +992,15 @@ pub fn pane(app: &App, k: &Kit, dark: bool, side: Option<usize>) -> El {
     notes.extend(crate::print::pill(app));
     notes.extend(crate::edit::picture::pill(app));
     notes.extend(crate::edit::crop::pill(app));
-    notes.extend(crate::edit::sign::hint(app));
-    notes.extend(crate::edit::stamping::hint(app));
+    notes.extend(crate::edit::measure::pill_note(app));
+    notes.extend(crate::edit::markups_list::pill_note(app));
+    notes.extend(crate::edit::tool_palette::pill_note(app));
+    notes.extend(crate::edit::replace_pages::pill_note(app));
+    notes.extend(crate::overlay::pill_note(app));
+    if crate::edit::placement::show_hint(app) {
+        notes.extend(crate::edit::sign::hint(app));
+        notes.extend(crate::edit::stamping::hint(app));
+    }
     notes.extend(crate::edit::text_edit::hint(app));
     notes.extend(crate::nav::pill(app));
     notes.extend(crate::compare::pill(app));
@@ -965,8 +1022,13 @@ pub fn pane(app: &App, k: &Kit, dark: bool, side: Option<usize>) -> El {
     let below: Vec<El> = [
         #[cfg(feature = "fs")]
         crate::edit::sign::certificate::error_pill(app, k),
-        crate::print::notice(app, k), crate::edit::replace::error_pill(app, k), crate::repair::error_pill(app, k), crate::edit::crop::error_pill(app, k), crate::edit::document::pill(app, k), crate::edit::document::error_pill(app, k), crate::edit::flatten::pill(app, k), crate::image_export::pill(app, k), crate::image_export::error_pill(app, k), crate::edit::split_merge::pill(app, k), crate::edit::split_merge::error_pill(app, k), crate::edit::impose::pill(app, k), crate::edit::impose::error_pill(app, k), crate::edit::watermarks::pill(app, k), crate::edit::watermarks::error_pill(app, k), crate::edit::stamps::pill(app, k), crate::edit::pdfa::pill(app, k), crate::edit::pdfa::error_pill(app, k), crate::edit::greyscale::pill(app, k), crate::edit::greyscale::error_pill(app, k), crate::edit::crop::done_pill(app, k), crate::snapshot::pill(app, k), crate::snapshot::error_pill(app, k), crate::media::error_pill(app, k), crate::reading::images::error_pill(app, k), crate::chrome::gotor_pill(app, k), crate::synctex::error_pill(app, k), crate::scan::notice(app, k), crate::js::pill(app, k), web_ocr.and_then(|p| crate::ocr_view::pill(p, k)), crate::edit::accessibility::pill(app, k), crate::edit::accessibility::error_pill(app, k)].into_iter().flatten().collect();
-    over.extend(crate::chrome::pills(&notes, below, foot, k));
+        crate::print::notice(app, k), crate::edit::replace::error_pill(app, k), crate::repair::error_pill(app, k), crate::edit::crop::error_pill(app, k), crate::edit::replace_pages::error_pill(app, k), crate::overlay::error_pill(app, k), crate::edit::markup::error_pill(app, k), crate::edit::measure::error_pill(app, k), crate::edit::markups_list::error_pill(app, k), crate::edit::tool_palette::error_pill(app, k), crate::edit::document::pill(app, k), crate::edit::document::error_pill(app, k), crate::edit::flatten::pill(app, k), crate::image_export::pill(app, k), crate::image_export::error_pill(app, k), crate::edit::split_merge::pill(app, k), crate::edit::split_merge::error_pill(app, k), crate::edit::impose::pill(app, k), crate::edit::impose::error_pill(app, k), crate::edit::watermarks::pill(app, k), crate::edit::watermarks::error_pill(app, k), crate::edit::stamps::pill(app, k), crate::edit::pdfa::pill(app, k), crate::edit::pdfa::error_pill(app, k), crate::edit::greyscale::pill(app, k), crate::edit::greyscale::error_pill(app, k), crate::edit::crop::done_pill(app, k), crate::snapshot::pill(app, k), crate::snapshot::error_pill(app, k), crate::media::error_pill(app, k), crate::reading::images::error_pill(app, k), crate::chrome::gotor_pill(app, k), crate::synctex::error_pill(app, k), crate::scan::notice(app, k), crate::js::pill(app, k), web_ocr.and_then(|p| crate::ocr_view::pill(p, k)), crate::ocr_view::done_pill(app, k), crate::edit::accessibility::pill(app, k), crate::edit::accessibility::error_pill(app, k)].into_iter().flatten().collect();
+    #[cfg(target_arch = "wasm32")]
+    let errors = !below.is_empty();
+    let pills = crate::chrome::pills(&notes, below, foot, k);
+    #[cfg(target_arch = "wasm32")]
+    let passive = bars + usize::from(pills.is_some());
+    over.extend(pills);
     over.extend(capsule);
     over.extend(crate::snapshot::bar(app, k));
     over.extend(panel);
@@ -975,9 +1037,12 @@ pub fn pane(app: &App, k: &Kit, dark: bool, side: Option<usize>) -> El {
     // once the one before is closed).
     over.extend(crate::repair::notice(app, k).or_else(|| crate::edit::signed_notice(app, k)).or_else(|| crate::js::notice(app, k)).or_else(|| crate::chrome::fullscreen_notice(app, k)));
     over.extend(agent);
+    over.extend(crate::link_preview::overlay(app, k, side));
     if side.is_none() {
         over.extend(crate::split::drop_tint(app, k));
     }
+    #[cfg(target_arch = "wasm32")]
+    crate::edit::placement::controls(app, errors || over.len() > passive);
     let shown = app.tab().map(|t| (t, &t.view));
     let key = side.map_or_else(|| "canvas".to_string(), |side| format!("pane-body-{side}"));
     // Reading mode: the column where the pages were (the page view stays up while the first
@@ -990,19 +1055,31 @@ pub fn pane(app: &App, k: &Kit, dark: bool, side: Option<usize>) -> El {
 /// moves it without focusing it, a click focuses it.
 pub fn other_pane(app: &App, k: &Kit, dark: bool, side: usize) -> El {
     let shown = crate::split::other_view(app);
-    let bars: Vec<El> = match shown {
+    let mut bars: Vec<El> = match shown {
         Some((t, v)) if crate::compare::is_new(app, t.id) => crate::compare::change_map(app, k, dark, v).into_iter().chain(crate::compare::change_card(app, k, v)).collect(),
         _ => shown.and_then(|(t, v)| scroll_bars(t, v, k, dark)).into_iter().collect(),
     };
+    bars.extend(crate::link_preview::overlay(app, k, Some(side)));
     rune::col().key(format!("pane-body-{side}")).grow(1.0).w_full().min_h(0.0).child(pages(app, k, dark, Some(side), shown, false).dir(rune::Direction::Ltr)).children(bars)
+}
+
+// A live scroll skips the post-input poll. Move or hide the impression in this frame too.
+fn live_scroll(s: &mut App, tx: &mut rune::Tx) {
+    if s.in_other.is_some() || !crate::edit::placement::poll(s, tx) {
+        tx.live_only();
+    }
 }
 
 /// The wheel over a pane: ⌘ zooms, else it scrolls.
 fn wheel(s: &mut App, e: WheelEvent, tx: &mut rune::Tx) -> bool {
+    s.alt_tap = None;
+    let dismissed = crate::link_preview::dismiss(s);
     if e.mods.cmd {
                 s.pinch(-e.dy / 200.0, [e.x, e.y]);
                 tx.wake_after(std::time::Duration::from_millis(60));
-                tx.live_only();
+                if !dismissed {
+                    live_scroll(s, tx);
+                }
                 return true;
             }
     // Shift turns a mouse wheel sideways (macOS has already made it dx itself); a tilt or
@@ -1011,26 +1088,36 @@ fn wheel(s: &mut App, e: WheelEvent, tx: &mut rune::Tx) -> bool {
     // `Tab::wheel` has them; a mouse wheel stops at the ends.
     let (dx, dy) = if e.mods.shift && e.dx == 0.0 { (e.dy, 0.0) } else { (e.dx, e.dy) };
     let moved = if View::glides(&e) {
-        tx.wake_after(std::time::Duration::ZERO);
-        s.notch(-dx, -dy, tx.clock())
+        let moved = s.notch(-dx, -dy, tx.clock());
+        if s.tab().is_some_and(|t| t.view.notching()) {
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+        moved
     } else if e.precise && !e.notch && !e.touch {
-        s.wheel(&e, -dx, -dy)
+        let moved = s.wheel(&e, -dx, -dy, tx.clock());
+        if s.tab().is_some_and(|t| t.view.coasting()) {
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+        moved
     } else {
         s.pan(-dx, -dy)
     };
-    if !moved {
-        tx.live_only();
+    if !moved && !dismissed {
+        live_scroll(s, tx);
     }
     true
 }
 
 fn magnify(s: &mut App, e: MagnifyEvent, tx: &mut rune::Tx) -> bool {
+    let dismissed = crate::link_preview::dismiss(s);
     s.pinch(e.delta, [e.x, e.y]);
     if e.phase == GesturePhase::Ended && !e.wheel {
         s.commit_pinch();
     } else {
         tx.wake_after(std::time::Duration::from_millis(60));
-        tx.live_only();
+        if !dismissed {
+            live_scroll(s, tx);
+        }
     }
     true
 }
@@ -1056,45 +1143,75 @@ fn pages(app: &App, k: &Kit, dark: bool, side: Option<usize>, shown: Option<(&Ta
         body = body.on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut rune::Tx| {
             let moved = (r[0] - s.canvas_at[0]).abs() > 0.5 || (r[1] - s.canvas_at[1]).abs() > 0.5;
             s.canvas_at = [r[0], r[1]];
-            if (r[2] - s.viewport[0]).abs() > 0.5 || (r[3] - s.viewport[1]).abs() > 0.5 {
+            let resized = (r[2] - s.viewport[0]).abs() > 0.5 || (r[3] - s.viewport[1]).abs() > 0.5;
+            if resized {
                 if s.viewport[0] == 0.0 {
                     crate::launch::mark("app.viewport");
                     crate::app::mark(s, "viewport laid out");
                 }
                 s.viewport = [r[2], r[3]];
                 s.canvas = s.viewport;
+            }
+            let scale_synced = s.sync_scale(tx.scale());
+            if resized && !scale_synced {
                 s.relayout();
-            } else if !moved {
+            } else if !resized && !scale_synced && !moved {
                 tx.live_only();
             }
         });
+    }
+    // Sampling a style from the page into an open text box must not blur the field on press,
+    // otherwise Rune's queued blur commits and closes the box right after `apply_sampled_style`
+    // clears `Tool::SampleStyle`.
+    if focused && shown.is_some_and(|(t, _)| crate::edit::markup::sampling_open_text_box(app, t.id)) {
+        body = body.preserve_focus_on_press(true);
     }
     body = body
         .on_wheel(move |s: &mut App, e: WheelEvent, tx: &mut rune::Tx| {
             crate::split::alt(s, e.mods.alt);
             crate::split::route(s, side, |s| wheel(s, e, tx))
         })
-        .on_magnify(move |s: &mut App, e: MagnifyEvent, tx: &mut rune::Tx| crate::split::route(s, side, |s| magnify(s, e, tx)))
+        .on_magnify(move |s: &mut App, e: MagnifyEvent, tx: &mut rune::Tx| {
+            s.alt_tap = None;
+            crate::split::route(s, side, |s| magnify(s, e, tx))
+        })
         .pointer_buttons([PointerButton::Primary, PointerButton::Middle])
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut rune::Tx| {
             // A press in the other pane focuses it, and still acts there.
             let dismissed_chooser = d.phase == Phase::Down && side == Some(0) && crate::split::choosing(s);
             if d.phase == Phase::Down {
+                crate::link_preview::dismiss(s);
                 crate::split::pressed(s, side);
             }
             if !dismissed_chooser && bar_drag(s, d, tx) {
                 return;
             }
             let button = tx.button();
-            if !pan_drag(s, d, button, tx) && button == PointerButton::Primary {
+            if pan_drag(s, d, button, tx) {
+                if d.phase != Phase::Move {
+                    let inside = d.x >= 0.0 && d.x < s.viewport[0] && d.y >= 0.0 && d.y < s.viewport[1];
+                    let at = (d.phase == Phase::Up && !d.cancelled() && inside).then(|| Point::new(d.x, d.y));
+                    crate::edit::placement::hover(s, at, tx);
+                }
+            } else if button == PointerButton::Primary {
                 edge_scroll(s, d, tx);
                 on_drag(s, d, tx);
             }
         })
         .on_secondary_press_local(move |s: &mut App, p: rune::PointerEvent, tx: &mut rune::Tx| {
+            let before = (s.active, s.split.as_ref().map(|sp| sp.focus));
+            let dismissed = crate::link_preview::dismiss(s);
             crate::split::pressed(s, side);
+            if !s.tab().is_some_and(|t| !t.start && t.error.is_none() && t.doc.is_some() && !t.view.layout.is_empty()) {
+                if !dismissed && (s.active, s.split.as_ref().map(|sp| sp.focus)) == before {
+                    tx.live_only();
+                }
+                return;
+            }
             if s.tab().is_some_and(|t| bars_on(s, t) && bar_at(&t.view, s.viewport, p.x, p.y, BAR_STRIP).is_some()) {
-                tx.live_only();
+                if !dismissed && (s.active, s.split.as_ref().map(|sp| sp.focus)) == before {
+                    tx.live_only();
+                }
                 return;
             }
             // On a stamp placed here: its own menu.
@@ -1105,16 +1222,37 @@ fn pages(app: &App, k: &Kit, dark: bool, side: Option<usize>, shown: Option<(&Ta
             if crate::edit::markup::context_menu(s, p.x, p.y, crate::own_menu::At::Point(p.window_x, p.window_y)) {
                 return;
             }
+            // On what the page draws, with the Edit tool on: its own.
+            if crate::edit::elements::context_menu(s, p.x, p.y, crate::own_menu::At::Point(p.window_x, p.window_y)) {
+                return;
+            }
             crate::chrome::page_menu_at(s, (p.x, p.y), p.window_x, p.window_y, tx)
         })
         .on_pointer_move_local(move |s: &mut App, p: PointerEvent, tx: &mut rune::Tx| {
+            let shifted = tx.mods().shift;
+            let (px, py, pressing) = (p.x, p.y, p.pressing);
             crate::split::route(s, side, |s| {
-                let lens_moved = lens::pointer(side, p.x, p.y);
-                if !bar_hover(s, 1, &p, tx) {
+                let lens_moved = lens::pointer(side, px, py);
+                if bar_hover(s, 1, &p, tx) {
+                    if crate::link_preview::dismiss(s) {
+                        tx.live_only = false;
+                    }
+                } else {
                     if focused {
                         crate::plugins::overlay::hover(s, &p, tx);
                     }
-                    crate::nav::hover(s, p, tx);
+                    crate::nav::hover(s, p, tx, side);
+                }
+                if crate::edit::measure::active(s) {
+                    let at = s.tab().filter(|t| !t.view.layout.is_empty()).map(|t| hit(t, px, py));
+                    if let Some((page, pt)) = at
+                        && crate::edit::measure::hover(s, page, [pt.x as f64, pt.y as f64], shifted)
+                    {
+                        tx.live_only = false;
+                    }
+                }
+                if focused && !pressing {
+                    crate::edit::placement::hover(s, Some(Point::new(px, py)), tx);
                 }
                 if lens_moved {
                     tx.live_only = false;
@@ -1122,7 +1260,19 @@ fn pages(app: &App, k: &Kit, dark: bool, side: Option<usize>, shown: Option<(&Ta
             })
         })
         .on_hover_change(move |s: &mut App, inside: bool, tx: &mut rune::Tx| {
-            crate::split::route(s, side, |s| bar_region(s, 1, inside, tx));
+            crate::split::route(s, side, |s| {
+                let dismissed = !inside && crate::link_preview::on_pane_leave(s, side, tx);
+                bar_region(s, 1, inside, tx);
+                if dismissed {
+                    tx.live_only = false;
+                }
+            });
+            if !inside && (crate::edit::elements::left(s) | crate::edit::markup::left(s)) {
+                tx.live_only = false;
+            }
+            if focused && !inside {
+                crate::edit::placement::hover(s, None, tx);
+            }
         });
     let Some((tab, v)) = shown.filter(|(tab, _)| !tab.start) else {
         return body.child(crate::start::view(app, k, None));
@@ -1139,13 +1289,15 @@ fn pages(app: &App, k: &Kit, dark: bool, side: Option<usize>, shown: Option<(&Ta
     }
     let snap_cursor = crate::snapshot::cursor(app, 0.0, 0.0);
     let crop_cursor = crate::edit::crop::cursor(app);
+    let measure_cursor = crate::edit::measure::cursor(app);
     let cursor = match () {
         _ if v.bar_press.is_some() || v.bar_hover.is_some() => Cursor::Default,
         _ if !focused => if v.nav.over_link.is_some() && app.space.is_none() && !crate::snapshot::active(app) { Cursor::Pointer } else { Cursor::Text },
         _ if app.panning.is_some() => Cursor::Grabbing,
-        _ if v.nav.over_link.is_some() && app.space.is_none() && !crate::snapshot::active(app) && snap_cursor.is_none() && crop_cursor.is_none() => Cursor::Pointer,
-        _ if crate::media::hovering(app) && app.space.is_none() && snap_cursor.is_none() && crate::edit::markup::cursor(app).is_none() => Cursor::Pointer,
-        _ => snap_cursor.or(crop_cursor).or_else(|| crate::edit::markup::cursor(app)).unwrap_or(if app.space.is_some() { Cursor::Grab } else { Cursor::Text }),
+        _ if let Some(c) = crate::edit::placement::cursor(app) => c,
+        _ if v.nav.over_link.is_some() && app.space.is_none() && !crate::snapshot::active(app) && snap_cursor.is_none() && crop_cursor.is_none() && measure_cursor.is_none() => Cursor::Pointer,
+        _ if crate::media::hovering(app) && app.space.is_none() && snap_cursor.is_none() && measure_cursor.is_none() && crate::edit::markup::cursor(app).is_none() => Cursor::Pointer,
+        _ => snap_cursor.or(crop_cursor).or(measure_cursor).or_else(|| crate::edit::markup::cursor(app)).unwrap_or(if app.space.is_some() { Cursor::Grab } else { Cursor::Text }),
     };
     body = body.cursor(cursor);
     let l = &v.layout;
@@ -1154,13 +1306,10 @@ fn pages(app: &App, k: &Kit, dark: bool, side: Option<usize>, shown: Option<(&Ta
     world = world.size(l.width, (l.height - v.origin_y).max(1.0)).live_offset(v.offset.smooth(crate::tab::RETURN)).live_scale(&v.scale);
     let height = if focused { app.viewport[1] } else { v.viewport[1] };
     let vis = l.range(v.scroll[1] - 1.0, v.scroll[1] + height / v.pinch.min(1.0) + 1.0);
-    if l.arrange.grid() {
-        world = world.children(vis.clone().filter_map(|i| grid_selection(tab, v, i, k)));
-    }
     // Pages coming into the view or leaving it pass under those that stay.
     let pages = v.with_flips(vis);
     let passing = |i: &usize| v.flip(*i).is_some_and(|f| f.passing);
-    let mut media = Vec::new();
+    let (mut media, mut pill) = (Vec::new(), None);
     let theme = view_theme(k, dark, v.page_theme);
     for i in pages.clone().filter(passing).chain(pages.filter(|i| !passing(i))) {
         world = world.child(page(app, tab, v, i, k, &theme, focused, side));
@@ -1172,13 +1321,18 @@ fn pages(app: &App, k: &Kit, dark: bool, side: Option<usize>, shown: Option<(&Ta
             && let Some(doc) = &tab.doc
         {
             world = world.children(crate::edit::notes::layer(app, v, doc, i, k, focused));
+            if focused {
+                pill = pill.or_else(|| crate::edit::table_edit::pill(app, v, i, k));
+            }
             crate::media::layer(app, v, doc, i, focused, &mut media);
         }
     }
     if !media.is_empty() {
         world = world.child(el().key("media").absolute(0.0, 0.0).size(l.width, (l.height - v.origin_y).max(1.0)).children(media));
     }
-    body = body.child(world);
+    // The picked table's pill over every page.
+    body = body.child(world.children(pill));
+    if focused { body = body.children(crate::edit::placement::resume(app)); }
     body
 }
 
@@ -1608,6 +1762,7 @@ mod tests {
     /// The pane alone in a headless runtime, as the scroll bar tests have it.
     fn pane_rt(app: App) -> rune::Runtime<App> {
         let mut rt = rune::Runtime::new(app, |s: &App, _: &mut rune::Cx<App>| rune::col().w_full().h_full().child(pane(s, crate::chrome::kit(false), false, None)), (800.0, 600.0), rune::Env::new(false, 1.0));
+        rt.set_trackpad_momentum(View::synth_trackpad_momentum());
         rt.frame(0.0);
         rt
     }
@@ -1664,6 +1819,58 @@ mod tests {
         assert_eq!(view(&rt.state).scroll[1], 140.0);
     }
 
+    /// #735: with `smooth-scroll` on (default) a wheel notch glides across frames; with it off,
+    /// vertical and horizontal wheel notches snap to their final offset on the first tick with no
+    /// remaining glide, and toggling it off mid-glide stops the active glide and syncs Rune.
+    #[test]
+    fn smooth_scroll_toggle_controls_wheel_glide() {
+        crate::config::with_test("version = 1\n", || {
+            assert!(crate::app::smooth_scroll());
+            let mut rt = pane_rt(app([800.0, 600.0]));
+            assert!(rt.wheel_glide());
+            notch(&mut rt, -100.0);
+            assert_eq!(view(&rt.state).scroll[1], 25.0);
+            assert!(view(&rt.state).notching());
+
+            // Toggling off mid-glide stops the active glide and disables Rune's wheel glide.
+            rt.update(|s, tx| crate::app::set_smooth_scroll(s, false, tx));
+            assert!(!view(&rt.state).notching());
+            assert!(!rt.wheel_glide());
+            let stopped = view(&rt.state).scroll;
+            for _ in 0..5 {
+                frame(&mut rt);
+            }
+            assert_eq!(view(&rt.state).scroll, stopped);
+
+            // Next vertical notch snaps immediately to the full offset with zero remaining glide.
+            notch(&mut rt, -100.0);
+            assert!(!view(&rt.state).notching());
+            assert_eq!(view(&rt.state).scroll[1], stopped[1] + 100.0);
+            let after_v = view(&rt.state).scroll;
+            for _ in 0..5 {
+                frame(&mut rt);
+            }
+            assert_eq!(view(&rt.state).scroll, after_v);
+
+            // Horizontal notch (when zoomed wider than the viewport) also snaps immediately.
+            rt.state.set_zoom(3.0, None);
+            rt.frame(0.0);
+            let before_x = view(&rt.state).scroll[0];
+            assert!(view(&rt.state).layout.width > 800.0 + 100.0);
+            wheel_at(&mut rt, WheelEvent::new(-80.0, 0.0).notch(true));
+            assert!(!view(&rt.state).notching());
+            assert_eq!(view(&rt.state).scroll[0], before_x + 80.0);
+
+            // Turning it back on restores gliding and Rune's wheel glide.
+            rt.update(|s, tx| crate::app::set_smooth_scroll(s, true, tx));
+            assert!(rt.wheel_glide());
+            let before_y = view(&rt.state).scroll[1];
+            notch(&mut rt, -100.0);
+            assert!(view(&rt.state).notching());
+            assert_eq!(view(&rt.state).scroll[1], before_y + 25.0);
+        });
+    }
+
     /// A jump to a page or a zoom while a notch glides: the view stays where they put it.
     #[test]
     fn a_jump_or_a_zoom_ends_a_glide() {
@@ -1708,5 +1915,844 @@ mod tests {
             assert!(frames < 60);
         }
         assert!(frames > 2 && view(&rt.state).scroll[1] == from + 100.0, "{frames} frames from {from} to {}", view(&rt.state).scroll[1]);
+    }
+
+    /// #707 repro: slow touchpad deltas smaller than half a device pixel must accumulate rather
+    /// than stalling at zero and jumping only when a larger delta arrives.
+    #[test]
+    fn subpixel_touchpad_deltas_accumulate_without_stalling() {
+        let mut rt = pane_rt(app([800.0, 600.0]));
+        for i in 0..40 {
+            let phase = if i == 0 { GesturePhase::Began } else { GesturePhase::Moved };
+            wheel_at(&mut rt, WheelEvent::new(0.0, -0.35).precise(true).phase(phase));
+        }
+        wheel_at(&mut rt, WheelEvent::new(0.0, 0.0).precise(true).phase(GesturePhase::Ended));
+        let y = view(&rt.state).scroll[1];
+        assert!((y - 14.0).abs() <= 1.0, "expected ~14.0 pt from 40 x 0.35 pt touchpad events, got {y}");
+    }
+
+    /// #707: a phased Linux/BSD Wayland touchpad flick (Began -> Moved -> Ended with
+    /// momentum == false) coasts smoothly after finger lift and lands cleanly.
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn linux_touchpad_flick_coasts_smoothly_after_finger_lift() {
+        let mut rt = pane_rt(app([800.0, 600.0]));
+        wheel_at(&mut rt, WheelEvent::new(0.0, -24.0).precise(true).phase(GesturePhase::Began));
+        wheel_at(&mut rt, WheelEvent::new(0.0, -28.0).precise(true).phase(GesturePhase::Moved));
+        wheel_at(&mut rt, WheelEvent::new(0.0, -30.0).precise(true).phase(GesturePhase::Moved));
+        wheel_at(&mut rt, WheelEvent::new(0.0, 0.0).precise(true).phase(GesturePhase::Ended));
+        assert!(view(&rt.state).coasting());
+        let at_lift = view(&rt.state).scroll[1];
+        let mut ys = Vec::new();
+        while view(&rt.state).coasting() {
+            frame(&mut rt);
+            ys.push(view(&rt.state).scroll[1]);
+            assert!(ys.len() < 400, "touchpad coast never landed");
+        }
+        let end = *ys.last().unwrap();
+        assert!(ys.len() > 20 && ys.windows(2).all(|w| w[0] <= w[1]), "{ys:?}");
+        assert!(end > at_lift + 100.0, "expected smooth post-lift coast beyond {at_lift}, got {end}");
+    }
+
+    /// #707: Linux/BSD touchpad coasting respects Reduce Motion and cancels immediately on new
+    /// touch (Began), press, jump, or zoom.
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn linux_touchpad_coast_respects_reduce_motion_and_cancels() {
+        // Reduce Motion prevents coasting from starting.
+        let mut rt = pane_rt(app([800.0, 600.0]));
+        rt.state.reduced_motion.set(true);
+        wheel_at(&mut rt, WheelEvent::new(0.0, -24.0).precise(true).phase(GesturePhase::Began));
+        wheel_at(&mut rt, WheelEvent::new(0.0, -28.0).precise(true).phase(GesturePhase::Moved));
+        wheel_at(&mut rt, WheelEvent::new(0.0, 0.0).precise(true).phase(GesturePhase::Ended));
+        assert!(!view(&rt.state).coasting());
+        let at = view(&rt.state).scroll[1];
+        for _ in 0..10 {
+            frame(&mut rt);
+        }
+        assert_eq!(view(&rt.state).scroll[1], at);
+
+        // Cancellation mid-coast: touch Began, press, jump, zoom.
+        for kind in ["began", "press", "jump", "zoom"] {
+            let mut rt = pane_rt(app([800.0, 600.0]));
+            wheel_at(&mut rt, WheelEvent::new(0.0, -30.0).precise(true).phase(GesturePhase::Began));
+            wheel_at(&mut rt, WheelEvent::new(0.0, -30.0).precise(true).phase(GesturePhase::Moved));
+            wheel_at(&mut rt, WheelEvent::new(0.0, 0.0).precise(true).phase(GesturePhase::Ended));
+            assert!(view(&rt.state).coasting(), "{kind}: should start coasting");
+            frame(&mut rt);
+            match kind {
+                "began" => wheel_at(&mut rt, WheelEvent::new(0.0, 0.0).precise(true).phase(GesturePhase::Began)),
+                "press" => crate::split::pressed(&mut rt.state, None),
+                "jump" => rt.state.go_to_page(9, None),
+                "zoom" => rt.state.zoom_step(true),
+                _ => unreachable!(),
+            }
+            let settled = view(&rt.state).scroll;
+            assert!(!view(&rt.state).coasting(), "{kind}: coast should have stopped");
+            for _ in 0..10 {
+                frame(&mut rt);
+            }
+            assert_eq!(view(&rt.state).scroll, settled, "{kind}: scroll moved after cancel");
+        }
+    }
+
+    /// #707: synced split panes follow every frame of Linux/BSD touchpad momentum coasting.
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn linux_touchpad_coast_syncs_split_pane_every_frame() {
+        let mut s = app([800.0, 600.0]);
+        let mut second = Tab::new(2, std::path::PathBuf::from("other.pdf"));
+        second.doc = s.tabs[0].doc.clone();
+        second.view.layout = s.tabs[0].view.layout.clone();
+        (second.view.placed, second.view.viewport) = (true, s.viewport);
+        s.tabs.push(second);
+        crate::split::open_with(&mut s, 2);
+        crate::split::arrange(&mut s);
+        crate::split::toggle_sync(&mut s);
+        assert!(crate::split::synced(&s) && crate::split::two(&s));
+        let other = |s: &App| crate::split::other_view(s).map(|(_, v)| v.scroll[1]);
+        let mut rt = rune::Runtime::new(s, crate::view, (800.0, 600.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        for (dy, phase) in [(-24.0, GesturePhase::Began), (-28.0, GesturePhase::Moved), (-30.0, GesturePhase::Moved), (0.0, GesturePhase::Ended)] {
+            rt.update(|s, tx| {
+                s.wheel(&WheelEvent::new(0.0, dy).precise(true).phase(phase).time(Some(tx.clock())), 0.0, -dy, tx.clock());
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(view(&rt.state).coasting());
+        let mut frames = 0;
+        while view(&rt.state).coasting() {
+            frame(&mut rt);
+            frames += 1;
+            assert_eq!(other(&rt.state), Some(view(&rt.state).scroll[1]), "coast frame {frames}");
+            assert!(frames < 400);
+        }
+        assert!(frames > 20, "expected multi-frame synced coast, got {frames}");
+    }
+
+    /// Native OS momentum streams (macOS AppKit / Windows DirectManipulation) pass through 1:1
+    /// and never trigger a second synthetic coast.
+    #[test]
+    fn native_momentum_events_never_trigger_double_coast() {
+        let mut rt = pane_rt(app([800.0, 600.0]));
+        wheel_at(&mut rt, WheelEvent::new(0.0, -24.0).precise(true).phase(GesturePhase::Began));
+        wheel_at(&mut rt, WheelEvent::new(0.0, -28.0).precise(true).phase(GesturePhase::Moved));
+        wheel_at(&mut rt, WheelEvent::new(0.0, -20.0).precise(true).phase(GesturePhase::Moved).momentum(true));
+        wheel_at(&mut rt, WheelEvent::new(0.0, 0.0).precise(true).phase(GesturePhase::Ended).momentum(true));
+        assert!(!view(&rt.state).coasting());
+        let at = view(&rt.state).scroll[1];
+        assert_eq!(at, 72.0);
+        for _ in 0..10 {
+            frame(&mut rt);
+        }
+        assert_eq!(view(&rt.state).scroll[1], at);
+    }
+
+    /// #793: multi-page selection in grid view renders a visible, non-overlapping selection ring
+    /// and tint over every selected page (not only the current page), across grid column counts,
+    /// light/dark appearances, and unfocused windows.
+    #[test]
+    fn grid_multi_page_selection_highlights_every_selected_page() {
+        for (dark, per_row) in [(true, 4u8), (false, 4), (true, 8), (false, 16)] {
+            let mut s = app([1180.0, 860.0]);
+            crate::arrange::set(&mut s, per_row);
+            s.tab_mut().unwrap().view.flips.clear();
+            let mut rt = rune::Runtime::new(
+                s,
+                |s: &App, cx: &mut rune::Cx<App>| {
+                    let dark = cx.system_dark();
+                    rune::col().w_full().h_full().child(pane(s, crate::chrome::kit(dark), dark, None))
+                },
+                (1180.0, 860.0),
+                rune::Env::new(dark, 1.0),
+            );
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+
+            let click_page = |rt: &mut rune::Runtime<App>, p: usize, mods: rune::Mods| {
+                let (x, y) = rt.find(&format!("page-{p}")).unwrap_or_else(|| panic!("page-{p} visible in {per_row}-up grid"));
+                rt.physical_with_fallback(rune::PhysicalInput::Modifiers(mods), None);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.physical_with_fallback(rune::PhysicalInput::Modifiers(rune::Mods::default()), None);
+                rt.frame(1.0 / 60.0);
+            };
+
+            // Click page 0, then Shift+click page 3 -> pages 0..=3 selected, current = 3.
+            click_page(&mut rt, 0, rune::Mods::default());
+            rt.frame(1.0);
+            click_page(&mut rt, 3, rune::Mods { shift: true, ..rune::Mods::default() });
+            let selected: Vec<usize> = rt.state.tab().unwrap().edit.selected.iter().copied().collect();
+            assert_eq!(selected, vec![0, 1, 2, 3], "multi-page selection registered");
+            assert_eq!(crate::edit::page_commands::count(&rt.state), 4);
+
+            let elems = rt.elements();
+            let mut sel_rects = Vec::new();
+            for p in 0..=3 {
+                let key = format!("sel-{p}");
+                let page_seg = format!("page-{p}");
+                let sel = elems
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key.as_str()))
+                    .unwrap_or_else(|| panic!("{key} missing in dark={dark} {per_row}-up grid"));
+                assert!(
+                    sel.path.split('/').any(|seg| seg == page_seg),
+                    "{key} must paint inside {page_seg} (above page paper/bitmap), got path {}",
+                    sel.path
+                );
+                let border = sel.border_color.unwrap_or_else(|| panic!("{key} missing visible border color"));
+                assert!(border.a > 0.5, "{key} border must be clearly visible, got {:?}", border);
+                let fill = sel.fill;
+                assert!(fill.a > 0.05, "{key} fill must be visible, got {:?}", fill);
+                sel_rects.push(sel.rect);
+            }
+            for w in sel_rects.windows(2) {
+                let right0 = w[0][0] + w[0][2];
+                let left1 = w[1][0];
+                assert!(right0 <= left1 + 0.5, "adjacent selection highlights overlap: {right0} > {left1} in {per_row}-up");
+            }
+            assert!(elems.iter().all(|e| e.key.as_deref() != Some("sel-4")), "unselected page 4 must not have sel-4");
+
+            // Cmd+click toggles page 1 off, leaving {0, 2, 3}.
+            click_page(&mut rt, 1, rune::Mods { cmd: true, ..rune::Mods::default() });
+            let selected: Vec<usize> = rt.state.tab().unwrap().edit.selected.iter().copied().collect();
+            assert_eq!(selected, vec![0, 2, 3]);
+            let elems = rt.elements();
+            if let Some(stale) = elems.iter().find(|e| e.key.as_deref() == Some("sel-1")) {
+                panic!("stale sel-1 after Cmd+click deselect: path={} visible={:?} exiting={} opacity={} rect={:?}", stale.path, stale.visible, stale.exiting, stale.opacity, stale.rect);
+            }
+            for p in [0, 2, 3] {
+                assert!(elems.iter().any(|e| e.key.as_deref() == Some(&format!("sel-{p}"))));
+            }
+
+            // Unfocused window turns selection grey, and regaining focus restores the active accent.
+            let active_border = elems.iter().find(|e| e.key.as_deref() == Some("sel-0")).unwrap().border_color.expect("active border");
+            rt.state.window_focused = false;
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            let inactive_border = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("sel-0")).unwrap().border_color.expect("inactive border");
+            assert!(inactive_border.a > 0.5);
+            assert_ne!(inactive_border, active_border, "inactive window selection should turn grey");
+        }
+
+        // Verify real window_focus(false -> true) through crate::view repaints sel-0 back to the
+        // active accent even when a routed modifier event precedes WindowFocus(true) in the frame.
+        let mut s = app([1180.0, 860.0]);
+        crate::arrange::set(&mut s, 4);
+        s.tab_mut().unwrap().view.flips.clear();
+        s.tab_mut().unwrap().edit.selected = [0, 1].into();
+        let mut rt = rune::Runtime::new(s, crate::view, (1180.0, 860.0), rune::Env::new(true, 1.0));
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let active = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("sel-0")).unwrap().border_color.expect("active");
+        rt.window_focus(false);
+        rt.frame(1.0 / 60.0);
+        let inactive = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("sel-0")).unwrap().border_color.expect("inactive");
+        assert_ne!(inactive, active, "window_focus(false) turns grid selection grey");
+        rt.physical_with_fallback(rune::PhysicalInput::Modifiers(rune::Mods::default()), None);
+        rt.window_focus(true);
+        rt.frame(1.0 / 60.0);
+        let restored = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("sel-0")).unwrap().border_color.expect("restored");
+        assert_eq!(restored, active, "window_focus(true) must restore active accent without stalling on live_only");
+    }
+
+    fn empty_start_app() -> App {
+        let mut s = crate::app::init_headless();
+        s.tabs.clear();
+        s.active = 0;
+        s.next_id = 1;
+        (s.viewport, s.canvas, s.scale) = ([800.0, 600.0], [800.0, 600.0], 1.0);
+        s.new_start_tab(None);
+        assert!(s.tab().is_some_and(|t| t.start && t.doc.is_none() && t.view.layout.is_empty()));
+        s
+    }
+
+    fn presented_center(rt: &rune::Runtime<App>, key: &str) -> (f32, f32) {
+        let (r, _) = rt.presented(key).unwrap_or_else(|| panic!("missing presented element {key}"));
+        (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+    }
+
+    fn secondary_click(rt: &mut rune::Runtime<App>, x: f32, y: f32) {
+        rt.button_down(x, y, PointerButton::Secondary);
+        rt.frame(1.0 / 60.0);
+        rt.button_up(x, y, PointerButton::Secondary);
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// #813: right-clicking an empty Start tab used to index the zero-page layout and panic.
+    #[test]
+    fn issue_813_right_click_empty_start_tab_does_not_panic() {
+        let mut rt = rune::Runtime::new(empty_start_app(), crate::view, (800.0, 600.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = presented_center(&rt, "canvas");
+        secondary_click(&mut rt, x, y);
+        assert!(rt.state.own_menu.is_none());
+
+        // A tab still loading its document has no layout either.
+        let mut s = empty_start_app();
+        s.tabs.push(Tab::new(2, std::path::PathBuf::from("loading.pdf")));
+        s.active = 1;
+        assert!(s.tab().is_some_and(|t| !t.start && t.doc.is_none() && t.view.layout.is_empty()));
+        let mut rt = rune::Runtime::new(s, crate::view, (800.0, 600.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = presented_center(&rt, "canvas");
+        secondary_click(&mut rt, x, y);
+        assert!(rt.state.own_menu.is_none());
+
+        // An error tab with its document still held must not open the page menu either.
+        let mut s = crate::app::init_headless();
+        s.tabs.clear();
+        s.sidebar = false;
+        s.split = None;
+        (s.viewport, s.canvas, s.scale) = ([800.0, 600.0], [800.0, 600.0], 1.0);
+        let doc = reader_core::Document::from_bytes(pdf(20), None).expect("open the 20-page pdf");
+        let sizes = std::sync::Arc::new(doc.page_sizes_quick(&[]).0);
+        let mut tab = Tab::new(1, std::path::PathBuf::from("broken.pdf"));
+        tab.doc = Some(doc);
+        tab.error = Some("broken".to_string());
+        tab.view.layout = crate::layout::Layout::new(sizes, 1.0, [800.0, 600.0], 1.0);
+        (tab.view.placed, tab.view.viewport) = (true, [800.0, 600.0]);
+        tab.view.apply_scroll([800.0, 600.0], 1.0);
+        s.tabs = vec![tab];
+        s.active = 0;
+        let mut rt = rune::Runtime::new(s, crate::view, (800.0, 600.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = presented_center(&rt, "canvas");
+        secondary_click(&mut rt, x, y);
+        assert!(rt.state.own_menu.is_none());
+    }
+
+    /// #813: in a split, an empty Start pane ignores the page menu while the PDF pane still
+    /// opens its usual one.
+    #[test]
+    fn issue_813_right_click_empty_split_pane_and_pdf_pane() {
+        let mut s = crate::app::init_headless();
+        s.tabs.clear();
+        s.sidebar = false;
+        s.split = None;
+        (s.viewport, s.canvas, s.scale) = ([800.0, 600.0], [800.0, 600.0], 1.0);
+        let doc = reader_core::Document::from_bytes(pdf(20), None).expect("open the 20-page pdf");
+        let sizes = std::sync::Arc::new(doc.page_sizes_quick(&[]).0);
+        let mut tab = Tab::new(1, std::path::PathBuf::from("test.pdf"));
+        tab.doc = Some(doc);
+        tab.view.layout = crate::layout::Layout::new(sizes, 1.0, [800.0, 600.0], 1.0);
+        (tab.view.placed, tab.view.viewport) = (true, [800.0, 600.0]);
+        tab.view.apply_scroll([800.0, 600.0], 1.0);
+        s.tabs = vec![tab];
+        s.active = 0;
+        s.next_id = 2;
+        s.new_start_tab(None);
+        s.activate(0);
+        let pdf = s.tab().expect("pdf tab").id;
+        crate::split::toggle(&mut s);
+        let start_i = s.tabs.iter().position(|t| t.start).expect("start tab");
+        crate::split::adopt(&mut s, start_i, false);
+        let start = s.tabs[start_i].id;
+        let sp = s.split.as_ref().expect("split");
+        assert_eq!(sp.sides, [Some(pdf), Some(start)]);
+        assert_eq!(sp.focus, 0);
+        assert!(crate::split::two(&s));
+        assert!(crate::split::other_view(&s).is_some_and(|(t, v)| t.start && t.doc.is_none() && v.layout.is_empty()));
+
+        let mut rt = rune::Runtime::new(s, crate::view, (800.0, 600.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (ex, ey) = presented_center(&rt, "pane-body-1");
+        secondary_click(&mut rt, ex, ey);
+        assert!(rt.state.own_menu.is_none());
+
+        let (px, py) = presented_center(&rt, "pane-body-0");
+        secondary_click(&mut rt, px, py);
+        let menu = rt.state.own_menu.as_ref().expect("pdf pane opens the page menu");
+        assert!(menu.has_item("take-snapshot") && menu.has_item("select-all"));
+    }
+
+    /// #813: moving the pointer over an empty Start tab with the Edit tool armed must not panic.
+    #[test]
+    fn issue_813_pointer_move_empty_tab_with_edit_text_armed_does_not_panic() {
+        let mut s = empty_start_app();
+        s.edit.mk.tool = crate::edit::markup::Tool::Text;
+        let mut rt = rune::Runtime::new(s, crate::view, (800.0, 600.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = presented_center(&rt, "canvas");
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.edit.mk.tool, crate::edit::markup::Tool::Text);
+    }
+
+    fn link_preview_pdf() -> Vec<u8> {
+        let mut bytes = b"%PDF-1.4\n".to_vec();
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >> 2 << /S /D /P (Ch-) /St 1 >>] >> >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [7 0 R 8 0 R 9 0 R 10 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            "<< /Type /Annot /Subtype /Link /Rect [80 650 280 680] /Dest [5 0 R /XYZ 0 500 0] >>",
+            "<< /Type /Annot /Subtype /Link /Rect [80 560 280 590] /Dest [6 0 R /Fit] >>",
+            "<< /Type /Annot /Subtype /Link /Rect [80 470 280 500] /A << /S /URI /URI (https://example.org) >> >>",
+            "<< /Type /Annot /Subtype /Link /Rect [80 380 280 410] /Dest [99 /Fit] >>",
+        ];
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(format!("{} 0 obj {object} endobj\n", i + 1).as_bytes());
+        }
+        let xref = bytes.len();
+        bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        bytes.extend_from_slice(format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+        bytes
+    }
+
+    fn link_preview_app() -> App {
+        let doc = reader_core::Document::from_bytes(link_preview_pdf(), None).expect("open link preview pdf");
+        assert_eq!(doc.page_label(0).as_deref(), Some("i"));
+        assert_eq!(doc.page_label(2).as_deref(), Some("Ch-1"));
+        assert_eq!(doc.page_size(2).unwrap(), reader_core::Size::new(792.0, 612.0));
+        let viewport = [800.0, 600.0];
+        let sizes = std::sync::Arc::new(doc.page_sizes_quick(&[]).0);
+        let mut app = crate::app::init_headless();
+        (app.viewport, app.canvas, app.scale) = (viewport, viewport, 1.0);
+        let mut tab = Tab::new(1, std::path::PathBuf::from("links.pdf"));
+        tab.doc = Some(doc);
+        tab.view.layout = crate::layout::Layout::new(sizes, 1.0, viewport, 1.0);
+        (tab.view.placed, tab.view.viewport) = (true, viewport);
+        tab.view.apply_scroll(viewport, 1.0);
+        app.tabs = vec![tab];
+        app.active = 0;
+        app
+    }
+
+    fn poll_link_preview(rt: &mut rune::Runtime<App>) {
+        rt.update(|s, tx| {
+            let now = tx.clock();
+            crate::link_preview::poll(s, now, tx);
+        });
+    }
+
+    fn dwell_link_preview(rt: &mut rune::Runtime<App>) {
+        rt.frame(0.0);
+        rt.frame(0.35);
+        poll_link_preview(rt);
+        rt.frame(0.0);
+    }
+
+    fn wait_link_preview(rt: &mut rune::Runtime<App>) {
+        if rt.state.link_preview.pending() {
+            dwell_link_preview(rt);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.state.link_preview.busy() {
+            assert!(std::time::Instant::now() < deadline, "link preview worker timed out");
+            poll_link_preview(rt);
+            std::thread::yield_now();
+        }
+        poll_link_preview(rt);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn internal_link_hover_preview_renders_caches_clicks_and_dismisses() {
+        let mut rt = pane_rt(link_preview_app());
+        let link_center = |rt: &rune::Runtime<App>, pdf_y0: f32, pdf_y1: f32| -> ([f32; 2], [f32; 4]) {
+            let v = view(&rt.state);
+            let r = v.layout.page_rect(0);
+            let z = v.layout.zoom;
+            let x0 = r.x0 + 80.0 * z - v.scroll[0];
+            let x1 = r.x0 + 280.0 * z - v.scroll[0];
+            let y0 = r.y0 + (792.0 - pdf_y1) * z - v.scroll[1];
+            let y1 = r.y0 + (792.0 - pdf_y0) * z - v.scroll[1];
+            ([(x0 + x1) * 0.5, (y0 + y1) * 0.5], [x0, y0, x1, y1])
+        };
+
+        // Brushing over a link and leaving before the 300 ms dwell delay never dispatches or shows.
+        let ([lx, ly], lrect) = link_center(&rt, 650.0, 680.0);
+        rt.pointer_move(lx, ly);
+        rt.frame(0.1);
+        poll_link_preview(&mut rt);
+        assert_eq!(rt.cursor(), Cursor::Pointer);
+        assert!(rt.state.link_preview.pending() && !rt.state.link_preview.busy(), "waits for hover delay");
+        assert!(rt.presented("link-preview").is_none());
+        rt.pointer_move(10.0, 10.0);
+        dwell_link_preview(&mut rt);
+        assert!(!rt.state.link_preview.pending() && !rt.state.link_preview.busy());
+        assert!(rt.presented("link-preview").is_none());
+
+        // Hover internal link to rotated page 3 (label "Ch-1"): no blank placeholder before ready.
+        rt.pointer_move(lx, ly);
+        rt.frame(0.0);
+        assert!(rt.presented("link-preview").is_none(), "no blank placeholder before dwell and bitmap");
+
+        // Once dwell elapses and async render finishes, the elevated preview card appears inside bounds without covering the link.
+        wait_link_preview(&mut rt);
+        let (card, _) = rt.presented("link-preview").expect("preview card shown once ready");
+        let (img, _) = rt.presented("link-preview-image").expect("preview image mounted");
+        let (footer, _) = rt.presented("link-preview-footer").expect("preview footer mounted");
+        assert_eq!((img[0] - card[0], img[1] - card[1]), (1.0, 1.0), "image inset inside 1 pt border: card={card:?} img={img:?}");
+        assert_eq!((card[2], card[3]), (img[2] + 2.0, img[3] + footer[3] + 2.0), "card wraps 1 pt border on all sides: card={card:?} img={img:?} footer={footer:?}");
+        assert_eq!(rt.state.link_preview.caption(), Some(t::mobile_go_to_page_number("Ch-1")));
+        assert!(card[0] >= 0.0 && card[1] >= 0.0 && card[0] + card[2] <= 800.0 && card[1] + card[3] <= 600.0, "clamped in pane: {card:?}");
+        let overlaps_link = card[0] < lrect[2] && card[0] + card[2] > lrect[0] && card[1] < lrect[3] && card[1] + card[3] > lrect[1];
+        assert!(!overlaps_link, "card {card:?} must not cover hovered link {lrect:?}");
+        assert_eq!(rt.state.link_preview.cached().0, 1);
+
+        // Leaving the link lets the card go once the pointer had time to reach it.
+        rt.pointer_move(10.0, 10.0);
+        rt.frame(0.0);
+        assert!(rt.presented("link-preview").is_some());
+        dwell_link_preview(&mut rt);
+        assert!(rt.presented("link-preview").is_none());
+
+        // Re-hovering hits the LRU cache right after the dwell delay with no async render.
+        rt.pointer_move(lx, ly);
+        dwell_link_preview(&mut rt);
+        assert!(!rt.state.link_preview.busy());
+        assert!(rt.presented("link-preview").is_some(), "cached preview shows after dwell without re-rendering");
+
+        // Opening overlays/tools dismisses immediately.
+        rt.update(|s, tx| {
+            s.palette.open = true;
+            let now = tx.clock();
+            crate::link_preview::poll(s, now, tx);
+        });
+        rt.frame(0.0);
+        assert!(rt.presented("link-preview").is_none());
+        rt.update(|s, _| {
+            s.palette.open = false;
+            s.window_focused = true;
+        });
+
+        // Re-hover, then zoom: zoom dismisses immediately.
+        rt.pointer_move(lx, ly);
+        dwell_link_preview(&mut rt);
+        assert!(rt.presented("link-preview").is_some());
+        rt.update(|s, _| s.set_zoom(1.25, None));
+        rt.frame(0.0);
+        assert!(rt.presented("link-preview").is_none(), "zoom dismisses preview");
+        rt.update(|s, _| s.set_zoom(1.0, None));
+        rt.frame(0.0);
+
+        // Re-hover, then scroll: scroll dismisses and the 250 ms wheel guard suppresses re-trigger.
+        rt.pointer_move(lx, ly);
+        dwell_link_preview(&mut rt);
+        assert!(rt.presented("link-preview").is_some());
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).precise(true).at(lx, ly));
+        rt.frame(0.0);
+        assert!(rt.presented("link-preview").is_none(), "scroll dismisses preview");
+        let ([lx2, ly2], _) = link_center(&rt, 650.0, 680.0);
+        rt.pointer_move(lx2, ly2);
+        dwell_link_preview(&mut rt);
+        assert!(rt.presented("link-preview").is_none(), "wheel guard holds off link preview");
+
+        // Clear scroll position & wheel guard, verify URI link keeps pill and shows no preview card.
+        rt.update(|s, _| {
+            let vp = s.viewport;
+            let sc = s.scale;
+            let t = s.tab_mut().unwrap();
+            t.view.wheel_at = None;
+            t.view.scroll = [0.0, 0.0];
+            t.view.apply_scroll(vp, sc);
+        });
+        let ([ux, uy], _) = link_center(&rt, 470.0, 500.0);
+        rt.pointer_move(ux, uy);
+        dwell_link_preview(&mut rt);
+        assert!(!rt.state.link_preview.pending() && !rt.state.link_preview.busy());
+        assert!(rt.presented("link-preview").is_none(), "URI links never show page preview");
+        assert!(crate::nav::pill(&rt.state).is_some(), "URI pill remains intact");
+
+        // Out-of-bounds page target is safely ignored.
+        let ([bx, by], _) = link_center(&rt, 380.0, 410.0);
+        rt.pointer_move(bx, by);
+        dwell_link_preview(&mut rt);
+        assert!(!rt.state.link_preview.pending() && !rt.state.link_preview.busy());
+        assert!(rt.presented("link-preview").is_none());
+
+        // Clicking an internal link while its preview is up dismisses preview and follows the link.
+        rt.pointer_move(lx, ly);
+        dwell_link_preview(&mut rt);
+        assert!(rt.presented("link-preview").is_some());
+        rt.pointer_down(lx, ly);
+        rt.frame(0.0);
+        assert!(rt.presented("link-preview").is_none(), "press dismisses preview");
+        rt.pointer_up(lx, ly);
+        rt.frame(0.0);
+        assert_eq!(view(&rt.state).current_page(rt.state.viewport), 2, "link click still navigates");
+        assert!(crate::nav::can_back(&rt.state), "navigation history preserved");
+    }
+
+    #[test]
+    fn internal_link_hover_preview_works_in_split_view_unfocused_pane() {
+        let mut s = link_preview_app();
+        s.viewport = [960.0, 600.0];
+        s.canvas = [960.0, 600.0];
+        let mut second = Tab::new(2, std::path::PathBuf::from("links-right.pdf"));
+        let doc = reader_core::Document::from_bytes(link_preview_pdf(), None).unwrap();
+        let sizes = std::sync::Arc::new(doc.page_sizes_quick(&[]).0);
+        second.doc = Some(doc);
+        second.view.layout = crate::layout::Layout::new(sizes, 1.0, [480.0, 600.0], 1.0);
+        (second.view.placed, second.view.viewport) = (true, [480.0, 600.0]);
+        s.tabs.push(second);
+        crate::split::open_with(&mut s, 2);
+        crate::split::arrange(&mut s);
+        assert!(crate::split::two(&s));
+
+        let mut rt = rune::Runtime::new(
+            s,
+            |s: &App, _: &mut rune::Cx<App>| rune::col().w_full().h_full().child(viewer(s, crate::chrome::kit(false), false)),
+            (960.0, 600.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // Hover Link 1 inside the unfocused right pane (side 1).
+        let (pane_rect, _) = rt.presented("pane-body-1").expect("right split pane mounted");
+        let (_, right_view) = crate::split::other_view(&rt.state).expect("other view");
+        let r = right_view.layout.page_rect(0);
+        let z = right_view.layout.zoom;
+        let px = pane_rect[0] + r.x0 + 180.0 * z - right_view.scroll[0];
+        let py = pane_rect[1] + r.y0 + (792.0 - 665.0) * z - right_view.scroll[1];
+        rt.pointer_move(px, py);
+        rt.frame(0.0);
+        wait_link_preview(&mut rt);
+
+        let (card, _) = rt.presented("link-preview").expect("preview card in unfocused split pane");
+        assert!(card[0] >= pane_rect[0] && card[0] + card[2] <= pane_rect[0] + pane_rect[2] + 1.0, "card {card:?} stays within right pane {pane_rect:?}");
+        assert_eq!(rt.state.link_preview.caption(), Some(t::mobile_go_to_page_number("Ch-1")));
+
+        // Leaving into the left pane lets the right pane's preview go.
+        rt.pointer_move(10.0, 40.0);
+        dwell_link_preview(&mut rt);
+        assert!(rt.presented("link-preview").is_none());
+    }
+
+    /// A page of 10 pt text inside its margins, and links to it on another: by corner (`/XYZ`), by
+    /// top (`/FitH`), by rectangle (`/FitR`), and to a figure's caption.
+    fn readable_preview_app() -> App {
+        let line = "The results of estimating equation one with and without controls are displayed here";
+        let mut content = String::from("BT /F 10 Tf 14 TL 108 700 Td\n");
+        for i in 0..40 {
+            match i {
+                // A figure's room, then its caption, 210 pt down the text.
+                4..15 => content.push_str("T*\n"),
+                15 => content.push_str("(Figure 1: What is drawn over this line) Tj T*\nT*\n"),
+                _ => content.push_str(&format!("({line}) Tj T*\n")),
+            }
+        }
+        content.push_str("ET");
+        let link = |i: usize, dest: &str| format!("<< /Type /Annot /Subtype /Link /Rect [80 {} 280 {}] /Dest [4 0 R {dest}] >>", 700 - 40 * i, 715 - 40 * i);
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /Annots [7 0 R 8 0 R 9 0 R 10 0 R] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F 6 0 R >> >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            link(0, "/XYZ 108 400 0"),
+            link(1, "/FitH 400"),
+            link(2, "/FitR 100 300 300 420"),
+            link(3, "/XYZ 108 501 0"),
+        ];
+        let mut bytes = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(format!("{} 0 obj {object} endobj\n", i + 1).as_bytes());
+        }
+        let xref = bytes.len();
+        bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        bytes.extend_from_slice(format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+        let doc = reader_core::Document::from_bytes(bytes, None).expect("open the pdf");
+        let mut app = link_preview_app();
+        let tab = &mut app.tabs[0];
+        let sizes = std::sync::Arc::new(doc.page_sizes_quick(&[]).0);
+        tab.doc = Some(doc);
+        tab.view.layout = crate::layout::Layout::new(sizes, 1.0, [800.0, 600.0], 1.0);
+        tab.view.apply_scroll([800.0, 600.0], 1.0);
+        app
+    }
+
+    /// The middle of link `i` of `readable_preview_app`, in the pane.
+    fn readable_link(rt: &rune::Runtime<App>, i: usize) -> [f32; 2] {
+        let v = view(&rt.state);
+        let r = v.layout.page_rect(0);
+        let z = v.layout.zoom;
+        [r.x0 + 180.0 * z - v.scroll[0], r.y0 + (792.0 - 707.0 + 40.0 * i as f32) * z - v.scroll[1]]
+    }
+
+    fn open_preview(rt: &mut rune::Runtime<App>, i: usize) -> [f32; 4] {
+        let [x, y] = readable_link(rt, i);
+        rt.pointer_move(x, y);
+        dwell_link_preview(rt);
+        wait_link_preview(rt);
+        rt.presented("link-preview").expect("the card").0
+    }
+
+    /// Frames and polls until what the card shows is rendered.
+    fn settle_preview(rt: &mut rune::Runtime<App>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        dwell_link_preview(rt);
+        while rt.state.link_preview.unsettled() {
+            assert!(std::time::Instant::now() < deadline, "link preview worker timed out");
+            poll_link_preview(rt);
+            std::thread::yield_now();
+        }
+        rt.frame(0.0);
+    }
+
+    /// #910: a preview shows the text's column at a size it can be read at, not the whole page's
+    /// width, from just above the place the link goes to.
+    #[test]
+    fn issue_910_a_link_preview_opens_readable_at_its_destination() {
+        let mut rt = pane_rt(readable_preview_app());
+        for (i, name) in ["XYZ", "FitH"].into_iter().enumerate() {
+            let card = open_preview(&mut rt, i);
+            let (zoom, at, _) = rt.state.link_preview.seen().unwrap();
+            assert!(zoom >= 1.0, "{name}: {zoom}");
+            assert!((80.0..=108.0).contains(&at[0]), "{name}: starts at its column, not {at:?}");
+            assert!((340.0..392.0).contains(&at[1]), "{name}: starts just over its top, not {at:?}");
+            assert!(card[2] >= 400.0 && card[0] >= 0.0 && card[0] + card[2] <= 800.0 && card[1] + card[3] <= 600.0, "{name}: {card:?}");
+            rt.pointer_move(10.0, 10.0);
+            dwell_link_preview(&mut rt);
+        }
+        // A rectangle is seen whole.
+        let card = open_preview(&mut rt, 2);
+        let (zoom, at, _) = rt.state.link_preview.seen().unwrap();
+        assert!(zoom >= 1.0 && at[0] <= 100.0 && (at[1] - 372.0).abs() < 1.0, "FitR: {zoom} {at:?}");
+        assert!(card[2] / zoom >= 200.0 && (card[3] - 34.0) / zoom >= 119.0, "FitR: {card:?}");
+        rt.pointer_move(10.0, 10.0);
+        dwell_link_preview(&mut rt);
+        // A link to a figure's caption shows the figure over it.
+        open_preview(&mut rt, 3);
+        let (_, at, _) = rt.state.link_preview.seen().unwrap();
+        assert!((130.0..180.0).contains(&at[1]), "the figure over its caption: {at:?}");
+    }
+
+    /// #910: the pointer can go into the card, which stays; the wheel there moves and zooms the
+    /// page in it and never the pages behind; it goes on Esc, on a click (to the destination) and
+    /// once the pointer has left.
+    #[test]
+    fn issue_910_a_link_preview_is_entered_moved_zoomed_and_left() {
+        let mut rt = pane_rt(readable_preview_app());
+        let card = open_preview(&mut rt, 0);
+        let mid = [card[0] + card[2] * 0.5, card[1] + card[3] * 0.4];
+        let behind = |rt: &rune::Runtime<App>| (view(&rt.state).scroll, view(&rt.state).layout.zoom);
+        let pages = behind(&rt);
+
+        // Across the gap, over nothing, then onto the card.
+        rt.pointer_move(mid[0], card[1] - 3.0);
+        rt.frame(0.1);
+        poll_link_preview(&mut rt);
+        rt.pointer_move(mid[0], mid[1]);
+        for _ in 0..3 {
+            dwell_link_preview(&mut rt);
+        }
+        assert!(rt.presented("link-preview").is_some(), "the card stays under the pointer");
+
+        let (zoom, at, _) = rt.state.link_preview.seen().unwrap();
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).precise(true).at(mid[0], mid[1]));
+        settle_preview(&mut rt);
+        let (_, moved, _) = rt.state.link_preview.seen().unwrap();
+        assert!((moved[1] - at[1] - 40.0 / zoom).abs() < 0.01, "{at:?} became {moved:?}");
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).notch(true).at(mid[0], mid[1]));
+        let mut last = moved[1];
+        for _ in 0..4 {
+            let (_, now, _) = rt.state.link_preview.seen().unwrap();
+            assert!(now[1] >= last, "a notch never steps back: {last} to {}", now[1]);
+            last = now[1];
+            rt.frame(1.0 / 60.0);
+            poll_link_preview(&mut rt);
+        }
+        settle_preview(&mut rt);
+        let (_, notched, _) = rt.state.link_preview.seen().unwrap();
+        assert!((notched[1] - moved[1] - 40.0 / zoom).abs() < 0.01, "a notch lands: {moved:?} became {notched:?}");
+
+        // Zoomed all the way in and out, its bitmap and what's kept stay bounded.
+        for (dy, limit) in [(-100.0, 8.0), (100.0, 1.0)] {
+            for _ in 0..12 {
+                let mut e = WheelEvent::new(0.0, dy).precise(true).at(mid[0], mid[1]);
+                e.mods.cmd = true;
+                rt.wheel_event(e);
+            }
+            settle_preview(&mut rt);
+            let (zoom, _, [w, h]) = rt.state.link_preview.seen().unwrap();
+            assert!(if dy < 0.0 { zoom == limit } else { zoom < limit }, "{zoom}");
+            assert!(w * h <= 3_010_000, "{w} x {h}");
+            assert!(rt.state.link_preview.cached().1 <= 24 << 20);
+        }
+        assert_eq!(behind(&rt), pages, "the pages behind stay as they were");
+
+        // The footer's buttons zoom too.
+        let before = rt.state.link_preview.seen().unwrap().0;
+        let (b, _) = rt.presented("link-preview-zoom-in").expect("zoom in");
+        rt.pointer_move(b[0] + b[2] * 0.5, b[1] + b[3] * 0.5);
+        rt.pointer_down(b[0] + b[2] * 0.5, b[1] + b[3] * 0.5);
+        rt.pointer_up(b[0] + b[2] * 0.5, b[1] + b[3] * 0.5);
+        settle_preview(&mut rt);
+        assert!(rt.state.link_preview.seen().unwrap().0 > before);
+
+        // A drag moves the page and isn't a click.
+        rt.pointer_move(mid[0], mid[1]);
+        rt.pointer_down(mid[0], mid[1]);
+        rt.pointer_move(mid[0], mid[1] - 30.0);
+        rt.pointer_up(mid[0], mid[1] - 30.0);
+        settle_preview(&mut rt);
+        assert!(rt.presented("link-preview").is_some());
+        assert_eq!(behind(&rt), pages);
+
+        // Straight back onto its link, it stays.
+        let [x, y] = readable_link(&rt, 0);
+        rt.pointer_move(x, y);
+        for _ in 0..2 {
+            dwell_link_preview(&mut rt);
+        }
+        assert!(rt.presented("link-preview").is_some(), "from the card back to its link");
+        // On to another link and out of the pane, neither's card is left behind.
+        let [x, y] = readable_link(&rt, 1);
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        rt.pointer_leave();
+        for _ in 0..3 {
+            dwell_link_preview(&mut rt);
+        }
+        assert!(rt.presented("link-preview").is_none(), "no card once the pointer is gone");
+        open_preview(&mut rt, 0);
+
+        // Out of the card, it goes.
+        rt.pointer_move(10.0, 10.0);
+        dwell_link_preview(&mut rt);
+        assert!(rt.presented("link-preview").is_none());
+
+        // Esc closes it, and it doesn't come back until the pointer has left the link.
+        open_preview(&mut rt, 0);
+        rt.update(|s, _| assert!(crate::link_preview::escape(s)));
+        rt.frame(0.0);
+        assert!(rt.presented("link-preview").is_none());
+        let [x, y] = readable_link(&rt, 0);
+        rt.pointer_move(x + 5.0, y);
+        dwell_link_preview(&mut rt);
+        assert!(rt.presented("link-preview").is_none());
+        rt.pointer_move(10.0, 10.0);
+        rt.frame(0.0);
+
+        // A click goes there.
+        let card = open_preview(&mut rt, 0);
+        let mid = [card[0] + card[2] * 0.5, card[1] + card[3] * 0.4];
+        rt.pointer_move(mid[0], mid[1]);
+        rt.frame(0.0);
+        rt.pointer_down(mid[0], mid[1]);
+        rt.pointer_up(mid[0], mid[1]);
+        rt.frame(0.0);
+        assert!(rt.presented("link-preview").is_none());
+        assert_eq!(view(&rt.state).current_page(rt.state.viewport), 1);
+        assert!(crate::nav::can_back(&rt.state));
     }
 }

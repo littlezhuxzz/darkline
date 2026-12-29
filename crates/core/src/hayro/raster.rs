@@ -3,7 +3,7 @@
 use super::HayroBackend;
 use super::render::canvas::{Canvas, Tracked};
 use super::render::record::{DisplayList, Recorder};
-use super::render::{Guard, RenderCache, RenderSettings, StopRender, render_into};
+use super::render::{Guard, RenderCache, RenderSettings, SequentialMode, StopRender, can_stream, render_into};
 use crate::error::{Error, ErrorKind, Result};
 use crate::geom::Transform;
 use crate::render::{Bitmap, CancelToken, RenderRequest};
@@ -14,8 +14,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use vello_cpu::color::AlphaColor;
-use vello_cpu::peniko::ImageAlphaType;
-use vello_cpu::{Pixmap, PixmapMut, RasterizerSettings, RenderContext, Resources, TargetInit};
+use vello_cpu::{PixmapMut, RasterizerSettings, RenderContext, Resources, TargetInit};
 
 type Cache<'a> = RenderCache<'a>;
 
@@ -158,6 +157,12 @@ thread_local! {
 /// kept until the thread renders again.
 pub fn trim_thread_caches() {
     super::render::trim_replayed_glyphs();
+    #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+    let _ = SPARE_CTX.try_with(|c| {
+        if let Ok(mut slot) = c.try_lock() {
+            drop(slot.take());
+        }
+    });
     let _ = CACHES.try_with(|c| {
         if let Some(mut slots) = c.try_slots() {
             slots.retain(|s| s.alive.strong_count() > 0);
@@ -165,11 +170,18 @@ pub fn trim_thread_caches() {
                 s.cached.with_dependent(|_, cache| {
                     cache.pages.borrow_mut().clear();
                     cache.interpreter_cache.clear_fonts();
+                    *cache.decoded_images.borrow_mut() = Default::default();
+                    *cache.outline_cache.borrow_mut() = Default::default();
                 });
             }
         }
     });
 }
+
+/// Threshold of freed cache/list bytes on document close that triggers returning allocator
+/// pages to the OS, avoiding per-close overhead on small documents while keeping long-lived
+/// multi-document workers from retaining tens of megabytes of freed arena memory.
+const RELEASE_ON_CLOSE_BYTES: usize = 16 << 20;
 
 /// Drop every thread's render cache of document `id`, whose backend is going: each holds the whole
 /// parsed document (and its file's mapping) and what its pages decoded. A thread rendering now
@@ -178,20 +190,35 @@ pub fn trim_thread_caches() {
 /// with it until the next render, and the recent files' thumbnailer never let go: 1.2 GB of a
 /// closed tab's caches stayed.
 pub(super) fn forget_caches(id: u64) {
+    let mut freed = 0usize;
     let threads: Vec<Arc<ThreadCaches>> = threads().lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
     for t in threads {
         if let Some(mut slots) = t.try_slots() {
-            slots.retain(|s| s.id != id);
+            slots.retain(|s| {
+                if s.id == id {
+                    s.cached.with_dependent(|_, cache| {
+                        freed = freed.saturating_add(cache.decoded_images.borrow().bytes());
+                        freed = freed.saturating_add(cache.outline_cache.borrow().bytes);
+                    });
+                    false
+                } else {
+                    true
+                }
+            });
         }
+    }
+    if freed >= RELEASE_ON_CLOSE_BYTES {
+        crate::text_index::release_memory();
     }
 }
 
 /// Let go of what rendering keeps between renders, for memory pressure (the mobile apps' trim),
 /// on every thread, not only this one: glyphs drawn for lists replayed at other scales, closed
-/// documents' caches, and display lists past the quarter of their budget used last. With `all`,
-/// every display list and every thread's render caches too (parsed fonts, glyph and image caches,
-/// the pages each drew last): an idle thread's go now, a busy one's as its next render starts.
-/// All are made again as pages are drawn. Then the freed memory goes back to the system.
+/// documents' caches, pooled multi-threaded render contexts, and display lists past the quarter
+/// of their budget used last. With `all`, every display list and every thread's render caches
+/// too (parsed fonts, glyph and image caches, the pages each drew last): an idle thread's go
+/// now, a busy one's as its next render starts. All are made again as pages are drawn. Then the
+/// freed memory goes back to the system.
 pub fn trim_caches(all: bool) {
     if all {
         TRIMS.fetch_add(1, Ordering::Relaxed);
@@ -208,6 +235,10 @@ pub fn trim_caches(all: bool) {
                 slots.retain(|s| s.alive.strong_count() > 0);
             }
         }
+    }
+    #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+    if all {
+        trim_all_spare_contexts();
     }
     super::render::trim_all_replayed_glyphs();
     if all {
@@ -251,7 +282,7 @@ struct ListKey {
     theme: crate::PageTheme,
     doc: u64,
     page: usize,
-    scale: u32,
+    scale: u64,
     annotations: bool,
     no_zoom: bool,
     /// Glyphs as outlines (lists for other rasterisers, `crate::display`).
@@ -283,10 +314,10 @@ struct Lists {
 enum Source {
     /// The page's list at the tile's scale.
     Exact(Arc<DisplayList>),
-    /// A list at another scale (`f32`), while the exact one records.
-    Nearest(Arc<DisplayList>, f32),
-    /// A list recorded at a smaller scale (`f32`) that draws this one exactly (`DisplayList::serves`).
-    Scaled(Arc<DisplayList>, f32),
+    /// A list at another scale, while the exact one records.
+    Nearest(Arc<DisplayList>, f64),
+    /// A list recorded at a smaller scale that draws this one exactly (`DisplayList::serves`).
+    Scaled(Arc<DisplayList>, f64),
     /// No list (the page can't be recorded): draw directly. `heavy`: it was too big to record.
     None { heavy: bool },
 }
@@ -300,8 +331,13 @@ fn lists() -> &'static Mutex<Lists> {
 
 /// Bytes of display lists kept across all documents (default 320 MB).
 pub fn set_display_list_budget(bytes: usize) {
-    LIST_BUDGET.store(bytes, Ordering::Relaxed);
-    evict(None, bytes);
+    let prev = LIST_BUDGET.swap(bytes, Ordering::Relaxed);
+    let mut l = lists().lock().unwrap();
+    if bytes > prev {
+        // Drop entries refused for size under the smaller budget so they can be retried.
+        l.map.retain(|_, e| !(e.heavy && e.cell.get().is_some_and(Option::is_none)));
+    }
+    evict_locked(&mut l, None, bytes);
 }
 
 /// Bytes of display lists held now, and how many.
@@ -313,6 +349,10 @@ pub fn display_list_usage() -> (usize, usize) {
 /// Drop the least recently used lists (not `keep`) until they hold `budget` bytes or fewer.
 fn evict(keep: Option<ListKey>, budget: usize) {
     let mut l = lists().lock().unwrap();
+    evict_locked(&mut l, keep, budget);
+}
+
+fn evict_locked(l: &mut Lists, keep: Option<ListKey>, budget: usize) {
     while l.bytes > budget {
         let Some(k) = l.map.iter().filter(|(k, _)| Some(**k) != keep).min_by_key(|(_, e)| e.tick).map(|(k, _)| *k) else { break };
         if let Some(e) = l.map.remove(&k) {
@@ -323,12 +363,19 @@ fn evict(keep: Option<ListKey>, budget: usize) {
 
 /// Forget a document's lists (it was closed).
 pub(crate) fn forget_lists(doc: u64) {
-    let mut l = lists().lock().unwrap();
-    let keys: Vec<ListKey> = l.map.keys().filter(|k| k.doc == doc).copied().collect();
-    for k in keys {
-        if let Some(e) = l.map.remove(&k) {
-            l.bytes -= e.bytes;
+    let mut freed = 0usize;
+    {
+        let mut l = lists().lock().unwrap();
+        let keys: Vec<ListKey> = l.map.keys().filter(|k| k.doc == doc).copied().collect();
+        for k in keys {
+            if let Some(e) = l.map.remove(&k) {
+                l.bytes -= e.bytes;
+                freed = freed.saturating_add(e.bytes);
+            }
         }
+    }
+    if freed >= RELEASE_ON_CLOSE_BYTES {
+        crate::text_index::release_memory();
     }
 }
 
@@ -372,12 +419,12 @@ pub(crate) fn page_list(b: &HayroBackend, page: usize, scale: f32, opts: crate::
 
 /// The list recorded at the largest scale below `scale` that draws the page at `scale` exactly
 /// (`DisplayList::serves`), marked used.
-fn serving(l: &mut Lists, key: ListKey, scale: f32) -> Option<(f32, Arc<DisplayList>)> {
+fn serving(l: &mut Lists, key: ListKey, scale: f64) -> Option<(f64, Arc<DisplayList>)> {
     let (k, from, list) = l
         .map
         .iter()
         .filter(|(k, _)| **k == ListKey { scale: k.scale, ..key })
-        .filter_map(|(k, e)| Some((*k, f32::from_bits(k.scale), e.cell.get()?.clone()?)))
+        .filter_map(|(k, e)| Some((*k, f64::from_bits(k.scale), e.cell.get()?.clone()?)))
         .filter(|(_, from, list)| list.serves(*from, scale))
         .max_by(|a, b| a.1.total_cmp(&b.1))?;
     l.tick += 1;
@@ -389,15 +436,18 @@ fn serving(l: &mut Lists, key: ListKey, scale: f32) -> Option<(f32, Arc<DisplayL
 }
 
 fn list_source(b: &HayroBackend, req: &RenderRequest, settings: &hayro_interpret::InterpreterSettings, vector: bool) -> Source {
+    if LIST_BUDGET.load(Ordering::Relaxed) == 0 {
+        return Source::None { heavy: false };
+    }
     let _tag = crate::memtag::scope(crate::memtag::Tag::Record);
     let layers = settings.ocg_visibility.as_ref().map_or(0, |v| v.fingerprint());
-    let key = ListKey { theme: req.theme, doc: b.id, page: req.page, scale: req.scale.to_bits(), annotations: req.annotations, no_zoom: req.no_zoom, vector, layers };
+    let key = ListKey { theme: req.theme, doc: b.id, page: req.page, scale: req.scale_f64().to_bits(), annotations: req.annotations, no_zoom: req.no_zoom, vector, layers };
     let cell = {
         let mut l = lists().lock().unwrap();
         // Zoomed in on a page whose list doesn't depend on its scale: that list, no new one.
         if !vector
             && !l.map.get(&key).is_some_and(|e| e.cell.get().is_some())
-            && let Some((from, list)) = serving(&mut l, key, req.scale)
+            && let Some((from, list)) = serving(&mut l, key, req.scale_f64())
         {
             if l.map.get(&key).is_some_and(|e| Arc::strong_count(&e.cell) == 1) {
                 l.map.remove(&key);
@@ -416,8 +466,8 @@ fn list_source(b: &HayroBackend, req: &RenderRequest, settings: &hayro_interpret
                 .map
                 .iter()
                 .filter(|(k, _)| k.scale != key.scale && **k == ListKey { scale: k.scale, ..key })
-                .filter_map(|(k, e)| e.cell.get().and_then(|v| v.clone()).map(|list| (f32::from_bits(k.scale), list)))
-                .min_by(|a, b| (a.0 / req.scale).ln().abs().total_cmp(&(b.0 / req.scale).ln().abs()));
+                .filter_map(|(k, e)| e.cell.get().and_then(|v| v.clone()).map(|list| (f64::from_bits(k.scale), list)))
+                .min_by(|a, b| (a.0 / req.scale_f64()).ln().abs().total_cmp(&(b.0 / req.scale_f64()).ln().abs()));
             if let Some((scale, list)) = nearest {
                 return Source::Nearest(list, scale);
             }
@@ -442,14 +492,17 @@ fn list_source(b: &HayroBackend, req: &RenderRequest, settings: &hayro_interpret
         .clone();
     if built {
         let bytes = list.as_ref().map_or(0, |l| l.bytes);
-        {
-            let mut l = lists().lock().unwrap();
-            if let Some(e) = l.map.get_mut(&key) {
+        let mut l = lists().lock().unwrap();
+        let budget = LIST_BUDGET.load(Ordering::Relaxed);
+        if l.map.get(&key).is_some_and(|e| Arc::ptr_eq(&e.cell, &cell)) {
+            if bytes > budget {
+                l.map.remove(&key);
+            } else if let Some(e) = l.map.get_mut(&key) {
                 e.bytes = bytes;
                 l.bytes += bytes;
             }
         }
-        evict(Some(key), LIST_BUDGET.load(Ordering::Relaxed));
+        evict_locked(&mut l, (bytes <= budget).then_some(key), budget);
     } else if list.is_none() {
         heavy = lists().lock().unwrap().map.get(&key).is_some_and(|e| e.heavy);
     }
@@ -467,20 +520,33 @@ fn page_transform(page: &hayro_interpret::hayro_syntax::page::Page<'_>, scale: f
 /// size or drawing budget) rather than for a feature lists don't have.
 fn record(b: &HayroBackend, req: &RenderRequest, settings: &hayro_interpret::InterpreterSettings, vector: bool) -> (Option<DisplayList>, bool) {
     let Ok(size) = crate::backend::Backend::page_size(b, req.page) else { return (None, false) };
-    let (w, h) = RenderRequest::full_pixels(size, req.scale);
-    if w > u16::MAX as u32 || h > u16::MAX as u32 {
+    let (w, h) = req.page_pixels(size);
+    if !RenderRequest::fits(w, h) {
         return (None, false);
     }
     if b.pdf.pages().get(req.page).is_none() {
         return (None, false);
     }
-    let mut rec = Recorder::new(w as u16, h as u16, LIST_MAX_BYTES);
+    let max_bytes = LIST_MAX_BYTES.min(LIST_BUDGET.load(Ordering::Relaxed));
+    if max_bytes == 0 {
+        return (None, false);
+    }
+    let mut rec = Recorder::new(w as u16, h as u16, max_bytes);
     let guard = Guard::new(None, DRAW_BUDGET, MAX_CALLS);
     let done = guarded(b, || {
         with_cache(b, |pdf, cache| {
             let Some(page) = page(pdf, cache, req.page) else { return };
             let render_settings = RenderSettings { theme: req.theme, glyph_caching: !vector, ..RenderSettings::default() };
-            render_into(&page, cache, settings, &render_settings, &mut rec, page_transform(&page, req.scale as f64), guard.clone());
+            // Catch `AbortRecord` inside `with_cache` so giving up a recording keeps the
+            // thread's already-decoded page stream warm for the immediate direct render.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render_into(&page, cache, settings, &render_settings, &mut rec, page_transform(&page, req.scale_f64()), guard.clone(), SequentialMode::Auto);
+            }));
+            if let Err(payload) = res
+                && !payload.is::<super::render::record::AbortRecord>()
+            {
+                std::panic::resume_unwind(payload);
+            }
         })
     });
     let too_big = !done || rec.truncated;
@@ -522,7 +588,7 @@ fn heavy_slot(cancel: &CancelToken) -> Option<HeavySlot> {
 fn heavy_note(what: &str, b: &HayroBackend, req: &RenderRequest) {
     let high = crate::memtag::watched_high();
     if crate::memtag::installed() && high > 50 << 20 {
-        eprintln!("heavy: {what} doc {} page {} at {:.2}: {:.0} MB net", b.id, req.page + 1, req.scale, high as f64 / 1048576.0);
+        eprintln!("heavy: {what} doc {} page {} at {:.2}: {:.0} MB net", b.id, req.page + 1, req.scale_f64(), high as f64 / 1048576.0);
     }
 }
 
@@ -536,7 +602,7 @@ fn raster_settings(threads: u16) -> vello_cpu::RenderSettings {
 /// so shapes drawn beside a page (a line being edited) look as the page's own would: `w` x `h`
 /// RGBA8 pixels.
 pub fn fill_paths(paths: &[kurbo::BezPath], color: [u8; 4], background: [u8; 4], w: u16, h: u16) -> Vec<u8> {
-    let mut ctx = RenderContext::new_with(w, h, raster_settings(1));
+    let mut ctx = RenderContext::new_with(w, h, raster_settings(0));
     let [r, g, b, a] = color;
     ctx.set_paint(AlphaColor::from_rgba8(r, g, b, a));
     for p in paths {
@@ -547,7 +613,7 @@ pub fn fill_paths(paths: &[kurbo::BezPath], color: [u8; 4], background: [u8; 4],
 
 /// [`fill_paths`] with each path in its own colour (a paragraph's words in theirs), in order.
 pub fn fill_paths_each(paths: &[(kurbo::BezPath, [u8; 4])], background: [u8; 4], w: u16, h: u16) -> Vec<u8> {
-    let mut ctx = RenderContext::new_with(w, h, raster_settings(1));
+    let mut ctx = RenderContext::new_with(w, h, raster_settings(0));
     for (p, [r, g, b, a]) in paths {
         ctx.set_paint(AlphaColor::from_rgba8(*r, *g, *b, *a));
         ctx.fill_path(p);
@@ -575,18 +641,204 @@ pub(crate) fn recycle(data: Vec<u8>) {
     }
 }
 
+// A single reusable multi-threaded `RenderContext` per rendering thread so
+// sequential page flips reuse the worker pool and scratch buffers instead of
+// spawning and tearing down OS threads on every page. Always reset (dropping
+// `encoded_paints`, bucketed `Arc` masks, and any `Arc<Pixmap>`s) before
+// returning to the slot. Dropped immediately by `trim_thread_caches()`, and
+// for every idle thread by `trim_caches(true)` (a thread busy inside a render
+// drops its own on its next eligible render or exit).
+#[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+const SPARE_CTX_MAX_PIXELS: usize = 4096 * 4096;
+
+#[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+type SpareSlot = Mutex<Option<(u16, u64, RenderContext)>>;
+
+#[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+fn spare_contexts() -> &'static Mutex<Vec<Weak<SpareSlot>>> {
+    static ALL: Mutex<Vec<Weak<SpareSlot>>> = Mutex::new(Vec::new());
+    &ALL
+}
+
+#[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+thread_local! {
+    static SPARE_CTX: Arc<SpareSlot> = {
+        let slot = Arc::new(Mutex::new(None));
+        let mut all = spare_contexts().lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|s| s.strong_count() > 0);
+        all.push(Arc::downgrade(&slot));
+        slot
+    };
+}
+
+#[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+fn trim_all_spare_contexts() {
+    let slots: Vec<Arc<SpareSlot>> = spare_contexts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for slot in slots {
+        if let Ok(mut guard) = slot.try_lock() {
+            drop(guard.take());
+        }
+    }
+}
+
+fn take_render_context(w: u16, h: u16, threads: u16) -> RenderContext {
+    #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+    if threads > 0 && usize::from(w) * usize::from(h) <= SPARE_CTX_MAX_PIXELS {
+        let trims = TRIMS.load(Ordering::Relaxed);
+        let taken = SPARE_CTX.with(|c| c.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Some((t, seen_trims, mut ctx)) = taken
+            && t == threads
+            && seen_trims == trims
+        {
+            ctx.reset_and_resize(w, h);
+            return ctx;
+        }
+    }
+    RenderContext::new_with(w, h, raster_settings(threads))
+}
+
+fn put_render_context(mut ctx: RenderContext, w: u16, h: u16, threads: u16) {
+    #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+    if threads > 0 && usize::from(w) * usize::from(h) <= SPARE_CTX_MAX_PIXELS {
+        ctx.reset();
+        let entry = Some((threads, TRIMS.load(Ordering::Relaxed), ctx));
+        SPARE_CTX.with(|c| *c.lock().unwrap_or_else(|e| e.into_inner()) = entry);
+        return;
+    }
+    let _ = (&mut ctx, w, h, threads);
+}
+
+/// Minimum output bitmap size (bytes) to allocate and pre-fill on a background
+/// thread while the page is being interpreted (e.g. high-DPI zooms, ~32-64 MB).
+/// Overlapping page faults and background clearing with interpretation also
+/// avoids heavy kernel VM-object lock contention when 8 rasterizer workers
+/// fault a fresh anonymous mapping simultaneously.
+#[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+const PREFILL_MIN_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+struct Prefill {
+    handle: std::thread::JoinHandle<Option<Vec<u8>>>,
+}
+
+#[cfg(not(all(feature = "threads", not(target_arch = "wasm32"))))]
+struct Prefill;
+
+
+#[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+fn fill_rgba_cancellable(buf: &mut [u8], paper: [u8; 4], cancel: &CancelToken) -> bool {
+    const CHUNK: usize = 4 * 1024 * 1024;
+    let uniform = paper[0] == paper[1] && paper[1] == paper[2] && paper[2] == paper[3];
+    for part in buf.chunks_mut(CHUNK) {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        if uniform {
+            part.fill(paper[0]);
+        } else {
+            for px in part.as_chunks_mut::<4>().0 {
+                *px = paper;
+            }
+        }
+    }
+    true
+}
+
+fn start_prefill(w: u16, h: u16, paper: [u8; 4], threads: u16, has_dest: bool, cancel: &CancelToken) -> Option<Prefill> {
+    #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+    {
+        if has_dest || threads < 2 || paper[3] != 255 {
+            return None;
+        }
+        let len = usize::from(w).checked_mul(usize::from(h))?.checked_mul(4)?;
+        if len < PREFILL_MIN_BYTES {
+            return None;
+        }
+        let cancel = cancel.clone();
+        let workers = if len >= 24 * 1024 * 1024 && threads >= 4 { 2usize } else { 1usize };
+        let handle = std::thread::Builder::new()
+            .name("reader-prefill".into())
+            .spawn(move || {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let mut data = {
+                    let _tag = crate::memtag::scope(crate::memtag::Tag::Pixels);
+                    vec![0u8; len]
+                };
+                let ok = if workers == 1 {
+                    fill_rgba_cancellable(&mut data, paper, &cancel)
+                } else {
+                    let mid = (len / 2) & !3;
+                    let (left, right) = data.split_at_mut(mid);
+                    std::thread::scope(|s| {
+                        let c2 = &cancel;
+                        let h = s.spawn(move || fill_rgba_cancellable(right, paper, c2));
+                        let ok_l = fill_rgba_cancellable(left, paper, &cancel);
+                        let ok_r = h.join().unwrap_or(false);
+                        ok_l && ok_r
+                    })
+                };
+                ok.then_some(data)
+            })
+            .ok()?;
+        Some(Prefill { handle })
+    }
+    #[cfg(not(all(feature = "threads", not(target_arch = "wasm32"))))]
+    {
+        let _ = (w, h, paper, threads, has_dest, cancel);
+        None
+    }
+}
+
+impl Prefill {
+    fn take(self) -> Option<Vec<u8>> {
+        #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+        {
+            self.handle.join().ok().flatten()
+        }
+        #[cfg(not(all(feature = "threads", not(target_arch = "wasm32"))))]
+        {
+            None
+        }
+    }
+}
+
 /// Rasterise `ctx` over `background`: into the caller's pixels (`dest`; nothing is returned), or
 /// a new bitmap's, straight alpha.
-fn finish(mut ctx: RenderContext, w: u16, h: u16, background: [u8; 4], dest: Dest<'_>) -> Vec<u8> {
+fn finish(ctx: RenderContext, w: u16, h: u16, background: [u8; 4], dest: Dest<'_>) -> Vec<u8> {
+    finish_with(ctx, w, h, background, dest, None, 0)
+}
+
+fn finish_with(
+    mut ctx: RenderContext,
+    w: u16,
+    h: u16,
+    background: [u8; 4],
+    dest: Dest<'_>,
+    prefill: Option<Prefill>,
+    reuse_threads: u16,
+) -> Vec<u8> {
     ctx.flush();
     let [r, g, b, a] = background;
-    let settings = RasterizerSettings { target_init: TargetInit::Clear(AlphaColor::from_rgba8(r, g, b, a)), ..Default::default() };
+    let mut settings = RasterizerSettings { target_init: TargetInit::Clear(AlphaColor::from_rgba8(r, g, b, a)), ..Default::default() };
     if let Some((px, stride)) = dest {
+        if let Some(p) = prefill {
+            let _ = p.take();
+        }
         // Checked by `render`: a stride of at least `w` and room for `h` such rows. The columns
         // past `w` are padding vello clears with the background.
         let n = stride as usize * h as usize * 4;
         if let Some(target) = PixmapMut::new(stride as u16, h, &mut px[..n]) {
             ctx.render_with(target, &mut Resources::default(), settings);
+        }
+        if reuse_threads > 0 {
+            put_render_context(ctx, w, h, reuse_threads);
         }
         return Vec::new();
     }
@@ -598,13 +850,29 @@ fn finish(mut ctx: RenderContext, w: u16, h: u16, background: [u8; 4], dest: Des
             return data;
         }
     }
-    let mut pixmap = {
-        let _tag = crate::memtag::scope(crate::memtag::Tag::Pixels);
-        Pixmap::new(w, h)
+    let len = usize::from(w)
+        .checked_mul(usize::from(h))
+        .and_then(|n| n.checked_mul(4))
+        .expect("pixmap byte size overflow");
+    let mut data = match prefill.and_then(Prefill::take) {
+        Some(buf) if buf.len() == len => {
+            settings.target_precleared = true;
+            buf
+        }
+        _ => {
+            // `vec![0u8; n]` uses `alloc_zeroed` (calloc), so large pages stay
+            // backed by OS zero pages until rasterizer workers write them in
+            // parallel instead of faulting the whole buffer on the calling thread.
+            let _tag = crate::memtag::scope(crate::memtag::Tag::Pixels);
+            vec![0u8; len]
+        }
     };
-    ctx.render_with(&mut pixmap, &mut Resources::default(), settings);
-    // The pixmap's own buffer, not a copy of it.
-    let mut data = pixmap.take_rgba8(ImageAlphaType::AlphaPremultiplied);
+    if let Some(target) = PixmapMut::new(w, h, &mut data) {
+        ctx.render_with(target, &mut Resources::default(), settings);
+    }
+    if reuse_threads > 0 {
+        put_render_context(ctx, w, h, reuse_threads);
+    }
     // Over an opaque background premultiplied equals straight alpha; otherwise unpremultiply.
     if a < 255 {
         for px in data.as_chunks_mut::<4>().0 {
@@ -691,9 +959,15 @@ fn render_once(b: &HayroBackend, req: &RenderRequest, cancel: &CancelToken, mut 
     }
     settings.hidden_annotations.extend(req.hidden_annot);
     let (w, h) = (region.w as u16, region.h as u16);
-    let (fw, fh) = RenderRequest::full_pixels(size, req.scale);
-    let whole = region.x == 0 && region.y == 0 && region.w == fw && region.h == fh;
-    let page_to_pixel = Transform::scale(req.scale).then(&Transform::translate(-(region.x as f32), -(region.y as f32)));
+    let (fw, fh) = req.page_pixels(size);
+    // Callers fitting a full page via `floor(size * scale)` or `round` can be 1 px short of
+    // `page_pixels` (which uses `ceil`); treat that as a whole-page render so it does not
+    // record a throwaway display list.
+    let whole = region.x == 0
+        && region.y == 0
+        && region.w.saturating_add(1) >= fw
+        && region.h.saturating_add(1) >= fh;
+    let page_to_pixel = Transform::scale(req.scale_f64() as f32).then(&Transform::translate(-(region.x as f32), -(region.y as f32)));
     let mut heavy_tile = false;
 
     // A tile: replay the page's display list, built once per page and scale (or from a smaller
@@ -701,14 +975,14 @@ fn render_once(b: &HayroBackend, req: &RenderRequest, cancel: &CancelToken, mut 
     // placeholder). A whole page uses a list only if one is there already.
     let reuse = whole && req.display_list && {
         let mut l = lists().lock().unwrap();
-        let key = ListKey { theme: req.theme, doc: b.id, page: req.page, scale: req.scale.to_bits(), annotations: req.annotations, no_zoom: req.no_zoom, vector: false, layers: layer_key };
-        l.map.get(&key).is_some_and(|e| e.cell.get().is_some_and(Option::is_some)) || serving(&mut l, key, req.scale).is_some()
+        let key = ListKey { theme: req.theme, doc: b.id, page: req.page, scale: req.scale_f64().to_bits(), annotations: req.annotations, no_zoom: req.no_zoom, vector: false, layers: layer_key };
+        l.map.get(&key).is_some_and(|e| e.cell.get().is_some_and(Option::is_some)) || serving(&mut l, key, req.scale_f64()).is_some()
     };
     if (!whole || reuse) && req.display_list && req.hidden_annot.is_none() {
         let (list, ratio, provisional) = match display_list(b, req, &settings) {
             Source::Exact(l) => (Some(l), None, false),
-            Source::Scaled(l, s) => (Some(l), Some(req.scale as f64 / s as f64), false),
-            Source::Nearest(l, s) => (Some(l), Some(req.scale as f64 / s as f64), true),
+            Source::Scaled(l, s) => (Some(l), Some(req.scale_f64() / s), false),
+            Source::Nearest(l, s) => (Some(l), Some(req.scale_f64() / s), true),
             Source::None { heavy } => {
                 heavy_tile = heavy;
                 (None, None, false)
@@ -720,7 +994,7 @@ fn render_once(b: &HayroBackend, req: &RenderRequest, cancel: &CancelToken, mut 
             }
             let mut ctx = RenderContext::new_with(w, h, raster_settings(req.threads));
             let tile = Rect::new(region.x as f64, region.y as f64, (region.x + region.w) as f64, (region.y + region.h) as f64);
-            list.replay_scaled(&mut ctx as &mut dyn Canvas, tile, ratio.unwrap_or(1.0));
+            list.replay_scaled(&mut ctx as &mut dyn Canvas, b.id, tile, ratio.unwrap_or(1.0));
             // Rasterising is the rest of the work: not for a tile no longer wanted.
             if cancel.is_cancelled() {
                 return Err(Error::cancelled());
@@ -745,15 +1019,52 @@ fn render_once(b: &HayroBackend, req: &RenderRequest, cancel: &CancelToken, mut 
     } else {
         None
     };
-    let mut ctx = RenderContext::new_with(w, h, raster_settings(req.threads));
     let guard = retry.cloned().unwrap_or_else(|| Guard::new(Some(cancel.clone()), DRAW_BUDGET, MAX_CALLS));
-    {
+    let render_settings = RenderSettings { theme: req.theme, paper, seq_threads: req.threads, ..RenderSettings::default() };
+    // Large file-backed pages usually stream through the sequential pass, which runs its
+    // own workers. Try it on a single-threaded context first so vello's thread pool is never
+    // spawned for a page it draws; only a page it declines builds the threaded context.
+    let sequential_first = req.threads > 0
+        && b.pdf.pages().get(req.page).is_some_and(|p| can_stream(p, w, h, DRAW_BUDGET, &settings, &render_settings));
+    let mut ctx_threads = if sequential_first { 0 } else { req.threads };
+    let mut ctx = take_render_context(w, h, ctx_threads);
+    let mut sequential_outcome = None;
+    if sequential_first {
+        {
+            let mut tracked = Tracked::new(&mut ctx);
+            let finished = guarded(b, || {
+                with_cache(b, |pdf, cache| {
+                    let Some(page) = page(pdf, cache, req.page) else { return };
+                    let transform = Affine::translate((-(region.x as f64), -(region.y as f64))) * page_transform(&page, req.scale_f64());
+                    sequential_outcome = Some(render_into(&page, cache, &settings, &render_settings, &mut tracked, transform, guard.clone(), SequentialMode::Only));
+                });
+            });
+            if !finished {
+                tracked.close_all();
+            }
+        }
+        if sequential_outcome == Some(false) {
+            // Sequential declined the page and left no drawing behind: drop the
+            // single-threaded context and render it normally with worker threads.
+            ctx_threads = req.threads;
+            ctx = take_render_context(w, h, ctx_threads);
+        }
+    }
+    let normal = !sequential_first || sequential_outcome == Some(false);
+    let prefill = if normal { start_prefill(w, h, paper, req.threads, dest.is_some(), cancel) } else { None };
+    if normal {
+        let mode = if req.threads > 0 { SequentialMode::Skip } else { SequentialMode::Auto };
         let mut tracked = Tracked::new(&mut ctx);
+        let color_workers = if cfg!(feature = "threads") { usize::from(req.threads.max(1)) } else { 1 };
         let finished = guarded(b, || {
-            with_cache(b, |pdf, cache| {
-                let Some(page) = page(pdf, cache, req.page) else { return };
-                let transform = Affine::translate((-(region.x as f64), -(region.y as f64))) * page_transform(&page, req.scale as f64);
-                render_into(&page, cache, &settings, &RenderSettings { theme: req.theme, paper, ..RenderSettings::default() }, &mut tracked, transform, guard.clone());
+            hayro_interpret::hayro_syntax::with_decode_workers(color_workers, || {
+                hayro_interpret::color::with_color_workers(color_workers, || {
+                    with_cache(b, |pdf, cache| {
+                        let Some(page) = page(pdf, cache, req.page) else { return };
+                        let transform = Affine::translate((-(region.x as f64), -(region.y as f64))) * page_transform(&page, req.scale_f64());
+                        render_into(&page, cache, &settings, &render_settings, &mut tracked, transform, guard.clone(), mode);
+                    })
+                })
             })
         });
         if !finished {
@@ -764,9 +1075,15 @@ fn render_once(b: &HayroBackend, req: &RenderRequest, cancel: &CancelToken, mut 
     // Also a cancel that came after the last drawing call: rasterising can take longer than
     // interpreting did.
     if guard.cancelled.get() || cancel.is_cancelled() {
+        if let Some(p) = prefill {
+            let _ = p.take();
+        }
         return Err(Error::cancelled());
     }
-    let mut data = finish(ctx, w, h, paper, dest.take());
+    // Drop the context after an unusually heavy page so its internal recorder
+    // and bucketer capacities do not stay pinned in the thread-local slot.
+    let reuse_threads = if guard.exceeded.get() || guard.calls.get() > 50_000 || guard.used().0 > 500_000 { 0 } else { ctx_threads };
+    let mut data = finish_with(ctx, w, h, paper, dest.take(), prefill, reuse_threads);
     if cancel.is_cancelled() {
         return Err(Error::cancelled());
     }
@@ -776,23 +1093,45 @@ fn render_once(b: &HayroBackend, req: &RenderRequest, cancel: &CancelToken, mut 
 // ---- Exact coverage of dense fills ----
 
 /// Subscanlines per pixel row where [`ExactFill`] samples a union, each with exact horizontal
-/// coverage. Only pixels with overlapping parts take it (elsewhere coverage is analytic). Two
-/// took half the time of four, for a mean error of 6.54 against 6.47 on 333,334 crossing
-/// triangles; one, 6.64 and a quarter less time again, but a horizontal edge in such a pixel
-/// could then be off by half its coverage.
-const SUBSCANLINES: u32 = 2;
+/// coverage. Only pixels with overlapping parts take it (elsewhere coverage is analytic).
+/// Sixteen subscanlines balance vertical quadrature accuracy on near-horizontal overlapping
+/// edges against sweep cost (exact union MAE drops from ~0.99 at 2 to ~0.37 at 16, vs ~0.29 at 32
+/// for half the runtime of 32), while keeping `u16::MAX * 16 < 2^31`.
+const SUBSCANLINES: u32 = 16;
 /// Fraction bits of the crossing positions [`ExactFill`] sorts (1/1024 px).
 const CROSSING_FRACTION: u32 = 10;
 
-/// An edge as the subscanlines it crosses, from `first` to before `end`: at `x` on the first,
-/// `step` further on each next; `up` its winding (1 up, 0 down).
+/// Bit 31 of [`Edge::end`]: its winding, set going up. The low 31 bits hold the end subscanline
+/// (at most `u16::MAX * SUBSCANLINES`).
+const EDGE_UP: u32 = 1 << 31;
+
+/// An edge as the subscanlines it crosses, from `first` to before `end` (its low 31 bits): at `x`
+/// on the first, `step` further on each next; the top bit of `end` its winding (1 up, 0 down).
 #[derive(Clone, Copy)]
 struct Edge {
     x: f64,
     step: f64,
     first: u32,
     end: u32,
-    up: u32,
+}
+
+const _: () = assert!(size_of::<Edge>() == 24);
+
+impl Edge {
+    const ZERO: Self = Self { x: 0.0, step: 0.0, first: 0, end: 0 };
+
+    /// The subscanline the edge ends before, without its winding bit.
+    fn end_line(self) -> u32 {
+        self.end & !EDGE_UP
+    }
+}
+
+/// Ceiling of a non-negative `f32` as an integer, without a library call where the target has no
+/// rounding instruction (x86-64's baseline).
+#[inline]
+fn ceil_usize(v: f32) -> usize {
+    let i = v as usize;
+    i + usize::from(v > i as f32)
 }
 
 /// An edge inside the target from `y0` down to `y1` for analytic coverage, at `x0` on top, `dxdy`
@@ -806,11 +1145,15 @@ struct Segment {
     dir: f32,
 }
 
+impl Segment {
+    const ZERO: Self = Self { x0: 0.0, y0: 0.0, y1: 0.0, dxdy: 0.0, dir: 0.0 };
+}
+
 /// The pieces of the edge from `(tx, ty)` down to `(bx, by)` inside a `width` x `height` target, for
 /// analytic coverage: what's left of it counts as on its left side, what's right of it is dropped
 /// (it covers nothing in it). Clipped in double precision, so a line far off the page leaves
 /// coordinates single precision holds.
-fn clip_segment(out: &mut Vec<Segment>, (tx, ty, bx, by): (f64, f64, f64, f64), dir: f32, width: f64, height: f64) {
+fn clip_segment((tx, ty, bx, by): (f64, f64, f64, f64), dir: f32, width: f64, height: f64, mut emit: impl FnMut(Segment)) {
     let dxdy = (bx - tx) / (by - ty);
     let x = |y: f64| tx + (y - ty) * dxdy;
     let (y0, y1) = (ty.max(0.0), by.min(height));
@@ -837,7 +1180,7 @@ fn clip_segment(out: &mut Vec<Segment>, (tx, ty, bx, by): (f64, f64, f64, f64), 
         let (xa, xb) = if mid < 0.0 { (0.0, 0.0) } else { (x(ya).clamp(0.0, width), x(yb).clamp(0.0, width)) };
         let (ya, yb) = (ya as f32, yb as f32);
         if yb > ya {
-            out.push(Segment { x0: xa as f32, y0: ya, y1: yb, dxdy: ((xb - xa) / f64::from(yb - ya)) as f32, dir });
+            emit(Segment { x0: xa as f32, y0: ya, y1: yb, dxdy: ((xb - xa) / f64::from(yb - ya)) as f32, dir });
         }
     }
 }
@@ -848,10 +1191,9 @@ fn clip_segment(out: &mut Vec<Segment>, (tx, ty, bx, by): (f64, f64, f64, f64), 
 /// where they do, and too light where parts winding opposite ways sit side by side. Here a sweep
 /// along [`SUBSCANLINES`] subscanlines a row, with exact horizontal extent, finds those pixels and
 /// gives them the union's coverage; the others keep the analytic one, so edges antialias as
-/// finely as before. 333,334 thin triangles crossing a page in one path came out with coverage
-/// `min(1, area)` where their union is nearer `1 - e^-area`: a mean error of 14.2 of 255 a channel
-/// against that statistical model of the union, 6.54 this way (6.37 with sixteen subscanlines
-/// everywhere; the rest is the model's, as the triangles aren't independent).
+/// finely as before. Because each subscanline measures exact horizontal union intervals,
+/// overlapping subpaths are neither double-counted nor cancelled against adjacent opposite-wound
+/// regions; [`SUBSCANLINES`] controls vertical quadrature error on near-horizontal overlaps.
 pub(crate) struct ExactFill {
     /// Sorted by `first`; those starting on subscanline `k` are `starts[k]..starts[k + 1]`.
     edges: Vec<Edge>,
@@ -867,23 +1209,112 @@ pub(crate) struct ExactFill {
     pub(crate) crossings: u64,
 }
 
-/// `items` sorted by `key` (below `n`), and where each key's start: a counting sort.
-fn by_key<T: Copy>(items: Vec<T>, n: usize, key: impl Fn(&T) -> usize) -> (Vec<T>, Vec<u32>) {
-    let mut starts = vec![0u32; n + 1];
-    for i in &items {
-        starts[key(i) + 1] += 1;
+/// A band of rows of an [`ExactFill`] with the peak active edges and carried segments it needs.
+pub(crate) struct ExactBand {
+    pub(crate) rows: std::ops::Range<usize>,
+    pub(crate) max_active: usize,
+    pub(crate) max_carry: usize,
+}
+
+/// An edge crossing subscanlines `first..end` (low 31 bits of `end`; top bit is winding, set
+/// going up). Evaluated directly from `x0 + (k - first) * step` in `f64` so crossing positions
+/// are identical regardless of how rows are partitioned across worker bands (no stepping drift).
+struct Active {
+    x0: f64,
+    step: f64,
+    first: u32,
+    end: u32,
+}
+
+/// Buffers one worker thread reuses across every band it processes.
+struct ExactScratch {
+    active: Vec<Active>,
+    carry: Vec<u32>,
+    sorter: RadixSort,
+    part: Vec<f32>,
+    run: Vec<f32>,
+    kinds: Vec<u128>,
+    area: Vec<f32>,
+    unions: Vec<u32>,
+    cover: Vec<f32>,
+}
+
+impl ExactScratch {
+    fn new(bits: u32, w: usize) -> Self {
+        Self {
+            active: Vec::new(),
+            carry: Vec::new(),
+            sorter: RadixSort::with_capacity(bits, 0),
+            part: vec![0.0; w + 2],
+            run: vec![0.0; w + 2],
+            kinds: vec![0; w + 2],
+            area: vec![0.0; w + 2],
+            unions: vec![0; w + 1],
+            cover: vec![0.0; w],
+        }
     }
-    for k in 0..n {
-        starts[k + 1] += starts[k];
+
+    /// Clear the per-band state and reserve room for the band's peaks without reallocating when
+    /// an earlier band already grew the buffers enough.
+    fn prepare(&mut self, max_active: usize, max_carry: usize) {
+        self.active.clear();
+        if self.active.capacity() < max_active {
+            self.active.reserve_exact(max_active - self.active.len());
+        }
+        self.carry.clear();
+        if self.carry.capacity() < max_carry {
+            self.carry.reserve_exact(max_carry - self.carry.len());
+        }
+        self.sorter.reserve_exact(max_active);
     }
-    let mut at = starts.clone();
-    let mut sorted = items.clone();
-    for i in items {
-        let k = key(&i);
-        sorted[at[k] as usize] = i;
-        at[k] += 1;
+}
+
+/// Hand each clipped segment and each crossing edge of `lines` to `segment` and `edge`, in line
+/// order: [`ExactFill::new`] runs it twice, counting in the first pass and scattering in the second.
+fn each_piece<const GEOMETRY: bool>(
+    lines: &[vello_common::flatten::Line],
+    width: f64,
+    height: u16,
+    last: u32,
+    mut segment: impl FnMut(Segment),
+    mut edge: impl FnMut(Edge),
+) {
+    let s = f64::from(SUBSCANLINES);
+    let clip_height = f64::from(height);
+    for l in lines {
+        let (top, bottom, up) = if l.p0.y < l.p1.y { (l.p0, l.p1, EDGE_UP) } else { (l.p1, l.p0, 0) };
+        let finite = top.x.is_finite() && top.y.is_finite() && bottom.x.is_finite() && bottom.y.is_finite();
+        if !finite || top.y >= bottom.y || bottom.y <= 0.0 || top.y >= f32::from(height) {
+            continue;
+        }
+        let (tx, ty, bx, by) = (f64::from(top.x), f64::from(top.y), f64::from(bottom.x), f64::from(bottom.y));
+        let dir = if up == EDGE_UP { 1.0 } else { -1.0 };
+        let inside = tx > 0.0 && tx < width && bx > 0.0 && bx < width && ty >= 0.0 && by <= clip_height;
+        if !GEOMETRY && inside {
+            // Strictly inside (0, width) and [0, height]: no x-clip cuts, so Pass 1 and Pass 2
+            // always emit the same single segment and starting row (`ty as f32`); any f64
+            // rounding cut near an endpoint collapses on the `f32` cast (`yb > ya`).
+            let (ya, yb) = (ty as f32, by as f32);
+            if yb > ya {
+                segment(Segment { y0: ya, ..Segment::ZERO });
+            }
+        } else {
+            clip_segment((tx, ty, bx, by), dir, width, clip_height, &mut segment);
+        }
+        // Subscanline k samples y = (k + 0.5) / SUBSCANLINES: those in [top, bottom).
+        let first = (ty * s - 0.5).ceil().clamp(0.0, f64::from(last)) as u32;
+        let end = (by * s - 0.5).ceil().clamp(0.0, f64::from(last)) as u32;
+        if first >= end {
+            continue;
+        }
+        let end = end | up;
+        if GEOMETRY {
+            let slope = (bx - tx) / (by - ty);
+            edge(Edge { x: tx + ((f64::from(first) + 0.5) / s - ty) * slope, step: slope / s, first, end });
+        } else {
+            edge(Edge { first, end, ..Edge::ZERO });
+        }
     }
-    (sorted, starts)
 }
 
 impl ExactFill {
@@ -911,130 +1342,181 @@ impl ExactFill {
     }
 
     pub(crate) fn new(lines: &[vello_common::flatten::Line], even_odd: bool, width: u16, height: u16) -> Self {
-        let s = f64::from(SUBSCANLINES);
         let last = u32::from(height) * SUBSCANLINES;
-        let mut edges = Vec::with_capacity(lines.len());
-        let mut segments = Vec::with_capacity(lines.len());
-        let mut crossings = 0u64;
-        for l in lines {
-            let (top, bottom, up) = if l.p0.y < l.p1.y { (l.p0, l.p1, 1) } else { (l.p1, l.p0, 0) };
-            let finite = top.x.is_finite() && top.y.is_finite() && bottom.x.is_finite() && bottom.y.is_finite();
-            if !finite || top.y >= bottom.y || bottom.y <= 0.0 || top.y >= f32::from(height) {
-                continue;
-            }
-            let (tx, ty, bx, by) = (f64::from(top.x), f64::from(top.y), f64::from(bottom.x), f64::from(bottom.y));
-            let dir = if up == 1 { 1.0 } else { -1.0 };
-            clip_segment(&mut segments, (tx, ty, bx, by), dir, f64::from(width), f64::from(height));
-            // Subscanline k samples y = (k + 0.5) / SUBSCANLINES: those in [top, bottom).
-            let first = (ty * s - 0.5).ceil().clamp(0.0, f64::from(last)) as u32;
-            let end = (by * s - 0.5).ceil().clamp(0.0, f64::from(last)) as u32;
-            if first >= end {
-                continue;
-            }
-            let slope = (bx - tx) / (by - ty);
-            crossings += u64::from(end - first);
-            edges.push(Edge { x: tx + ((f64::from(first) + 0.5) / s - ty) * slope, step: slope / s, first, end, up });
-        }
-        let (edges, starts) = by_key(edges, last as usize, |e| e.first as usize);
         let rows = usize::from(height);
-        let (segments, segment_rows) = by_key(segments, rows, |g| (g.y0.max(0.0) as usize).min(rows - 1));
+        let mut starts = vec![0u32; last as usize + 1];
+        let mut segment_rows = vec![0u32; rows + 1];
+        let mut crossings = 0u64;
+        // Pass 1: count edges per first subscanline and segments per starting row.
+        each_piece::<false>(
+            lines,
+            f64::from(width),
+            height,
+            last,
+            |g| {
+                let r = (g.y0.max(0.0) as usize).min(rows.saturating_sub(1));
+                segment_rows[r + 1] += 1;
+            },
+            |e| {
+                starts[e.first as usize + 1] += 1;
+                crossings += u64::from(e.end_line() - e.first);
+            },
+        );
+        for k in 0..last as usize {
+            starts[k + 1] += starts[k];
+        }
+        for r in 0..rows {
+            segment_rows[r + 1] += segment_rows[r];
+        }
+        // Exact sizes, allocated once; pass 2 scatters in line order into each bucket.
+        let mut edges = vec![Edge::ZERO; starts[last as usize] as usize];
+        let mut segments = vec![Segment::ZERO; segment_rows[rows] as usize];
+        let mut edge_at = starts.clone();
+        let mut seg_at = segment_rows.clone();
+        each_piece::<true>(
+            lines,
+            f64::from(width),
+            height,
+            last,
+            |g| {
+                let r = (g.y0.max(0.0) as usize).min(rows.saturating_sub(1));
+                let at = seg_at[r] as usize;
+                segments[at] = g;
+                seg_at[r] += 1;
+            },
+            |e| {
+                let at = edge_at[e.first as usize] as usize;
+                edges[at] = e;
+                edge_at[e.first as usize] += 1;
+            },
+        );
         let bits = 33 - ((u32::from(width) + 1) << CROSSING_FRACTION).leading_zeros();
         Self { edges, starts, segments, segment_rows, width, even_odd, bits, crossings }
     }
 
-    /// Row ranges splitting the fill into `n` bands of about equal work (crossings and segments).
-    pub(crate) fn bands(&self, n: usize) -> Vec<std::ops::Range<usize>> {
+    /// Row bands splitting the fill into `n` bands of about equal work (crossings and segments),
+    /// each with the peak active edges and carried segments it needs.
+    pub(crate) fn bands(&self, n: usize) -> Vec<ExactBand> {
         let rows = self.segment_rows.len() - 1;
+        if rows == 0 {
+            return Vec::new();
+        }
+        let sub_rows = rows * SUBSCANLINES as usize;
         let mut work = vec![0i64; rows + 1];
+        let mut sub_diff = vec![0i64; sub_rows + 1];
         for e in &self.edges {
             work[(e.first / SUBSCANLINES) as usize] += 1;
-            work[(e.end.div_ceil(SUBSCANLINES) as usize).min(rows)] -= 1;
+            work[(e.end_line().div_ceil(SUBSCANLINES) as usize).min(rows)] -= 1;
+            sub_diff[e.first as usize] += 1;
+            sub_diff[e.end_line() as usize] -= 1;
         }
+        let mut carry_diff = vec![0i64; rows + 1];
         for g in &self.segments {
-            work[(g.y0.max(0.0) as usize).min(rows - 1)] += 1;
-            work[(g.y1.ceil() as usize).min(rows)] -= 1;
+            let r0 = (g.y0.max(0.0) as usize).min(rows - 1);
+            let y1_ceil = ceil_usize(g.y1.max(0.0)).min(rows);
+            work[r0] += 1;
+            work[y1_ceil] -= 1;
+            let drop_row = y1_ceil.saturating_sub(1);
+            if drop_row > r0 {
+                carry_diff[r0] += 1;
+                carry_diff[drop_row] -= 1;
+            }
+        }
+        let mut sub_active = Vec::with_capacity(sub_rows);
+        let mut active: i64 = 0;
+        for &d in &sub_diff[..sub_rows] {
+            active += d;
+            sub_active.push(active.max(0) as usize);
+        }
+        let mut row_carry = Vec::with_capacity(rows);
+        let mut carried = 0i64;
+        for &d in &carry_diff[..rows] {
+            carried += d;
+            row_carry.push(carried.max(0) as usize);
         }
         // Active edges and segments a row, plus a little for the row itself.
-        let mut active = 0i64;
+        let mut active_work = 0i64;
         let per_row: Vec<u64> = work[..rows]
             .iter()
             .map(|d| {
-                active += d;
-                active.max(0) as u64 + 16
+                active_work += d;
+                active_work.max(0) as u64 + 16
             })
             .collect();
         let total: u64 = per_row.iter().sum();
-        let mut bands = Vec::with_capacity(n);
+        let mut ranges = Vec::with_capacity(n);
         let (mut start, mut sum) = (0, 0);
         for (r, w) in per_row.iter().enumerate() {
             sum += w;
-            if sum * n as u64 >= total * (bands.len() as u64 + 1) && r + 1 < rows {
-                bands.push(start..r + 1);
+            if sum * n as u64 >= total * (ranges.len() as u64 + 1) && r + 1 < rows {
+                ranges.push(start..r + 1);
                 start = r + 1;
             }
         }
-        bands.push(start..rows);
-        bands
+        ranges.push(start..rows);
+        ranges
+            .into_iter()
+            .map(|range| {
+                let sub = range.start * SUBSCANLINES as usize..range.end * SUBSCANLINES as usize;
+                let max_active = sub_active[sub].iter().copied().max().unwrap_or(0);
+                let init_carry = if range.start == 0 { 0 } else { row_carry[range.start - 1] };
+                let max_carry = row_carry[range.start..range.end].iter().copied().fold(init_carry, usize::max);
+                ExactBand { rows: range, max_active, max_carry }
+            })
+            .collect()
     }
 
-    /// Coverage of rows `rows`, each handed to `row` (its index and a coverage a pixel, 0 to 1),
-    /// until `cancel` fires.
-    pub(crate) fn rows(&self, rows: std::ops::Range<usize>, cancel: Option<&CancelToken>, mut row: impl FnMut(usize, &[f32])) {
-        /// An edge crossing the current subscanline at `x`, `step` further on the next, until
-        /// subscanline `end` (the low 31 bits; the top bit its winding, set going up). Sixteen
-        /// bytes: a dense fill sweeps hundreds of thousands of these a subscanline. The step's
-        /// single precision drifts `x` by at most `6e-8` of the edge's horizontal extent.
-        struct Active {
-            x: f64,
-            step: f32,
-            end: u32,
+    /// Coverage of the rows of `band`, reusing `scratch`, each handed to `row` (its index and a
+    /// coverage a pixel, 0 to 1), until `cancel` fires.
+    fn rows_with(&self, band: &ExactBand, scratch: &mut ExactScratch, cancel: Option<&CancelToken>, mut row: impl FnMut(usize, &[f32])) {
+        let rows = band.rows.clone();
+        if rows.is_empty() || self.width == 0 {
+            return;
         }
-        const UP: u32 = 1 << 31;
+        scratch.prepare(band.max_active, band.max_carry);
+        let ExactScratch { active, carry, sorter, part, run, kinds, area, unions, cover } = scratch;
         let w = usize::from(self.width);
         let weight = 1.0 / SUBSCANLINES as f32;
         let scale = f64::from(1u32 << CROSSING_FRACTION);
         let right = f64::from(self.width);
-        // Edges begun above the first row that cross it, moved down to it.
         let top = rows.start as u32 * SUBSCANLINES;
-        let mut active: Vec<Active> = self.edges[..self.starts[top as usize] as usize]
-            .iter()
-            .filter(|e| e.end > top)
-            .map(|e| Active { x: e.x + f64::from(top - e.first) * e.step, step: e.step as f32, end: e.end | e.up << 31 })
-            .collect();
-        let mut segments: Vec<Segment> =
-            self.segments[..self.segment_rows[rows.start] as usize].iter().filter(|g| g.y1 > rows.start as f32).copied().collect();
-        let mut sorter = RadixSort::new(self.bits);
+        // Edges begun above the first row that cross it, moved down to it.
+        let edge0 = self.starts[top as usize] as usize;
+        for e in &self.edges[..edge0] {
+            if e.end_line() > top {
+                active.push(Active { x0: e.x, step: e.step, first: e.first, end: e.end });
+            }
+        }
+        for (idx, g) in self.segments[..self.segment_rows[rows.start] as usize].iter().enumerate() {
+            if g.y1 > rows.start as f32 {
+                carry.push(idx as u32);
+            }
+        }
         // A row's union coverage: partial pixels in `part`, whole runs as steps in `run`. And as
         // steps too, the stretches over each pixel winding twice or more, positive and negative,
         // counted in 42-bit fields of one `kinds` (more than any row can have crossings).
-        let (mut part, mut run) = (vec![0f32; w + 2], vec![0f32; w + 2]);
         const FIELD: u32 = 42;
         let (high, pos, neg, field) = (1u128, 1u128 << FIELD, 1u128 << (2 * FIELD), (1u128 << FIELD) - 1);
-        let mut kinds = vec![0u128; w + 2];
-        // Its analytic coverage, accumulated.
-        let mut area = vec![0f32; w + 2];
-        let mut unions = vec![0u32; w + 1];
-        let mut cover = vec![0f32; w];
         for r in rows {
             if cancel.is_some_and(|c| c.is_cancelled()) {
                 return;
             }
-            segments.extend_from_slice(&self.segments[self.segment_rows[r] as usize..self.segment_rows[r + 1] as usize]);
+            let (s0, s1) = (self.segment_rows[r] as usize, self.segment_rows[r + 1] as usize);
             let (k0, k1) = (r * SUBSCANLINES as usize, (r + 1) * SUBSCANLINES as usize);
-            if segments.is_empty() && active.is_empty() && self.starts[k0] == self.starts[k1] {
+            if carry.is_empty() && s0 == s1 && active.is_empty() && self.starts[k0] == self.starts[k1] {
                 continue;
             }
             for k in r as u32 * SUBSCANLINES..(r as u32 + 1) * SUBSCANLINES {
                 let new = &self.edges[self.starts[k as usize] as usize..self.starts[k as usize + 1] as usize];
-                active.extend(new.iter().map(|e| Active { x: e.x, step: e.step as f32, end: e.end | e.up << 31 }));
+                active.extend(new.iter().map(|e| Active { x0: e.x, step: e.step, first: e.first, end: e.end }));
                 if active.is_empty() {
                     continue;
                 }
                 let keys = sorter.keys();
-                active.retain_mut(|e| {
-                    keys.push(((e.x.clamp(0.0, right) * scale) as u32) << 1 | e.end >> 31);
-                    e.x += f64::from(e.step);
-                    e.end & !UP > k + 1
+                active.retain(|e| {
+                    let x = e.x0 + f64::from(k - e.first) * e.step;
+                    keys.push(((x.clamp(0.0, right) * scale) as u32) << 1 | e.end >> 31);
+                    e.end & !EDGE_UP > k + 1
                 });
                 // Each stretch between neighbouring crossings, and the last to the right edge (the
                 // edges past it are culled), counts where its winding fills: without a branch on
@@ -1074,33 +1556,74 @@ impl ExactFill {
             // before pixel `x`.
             let (mut level, mut over) = (0f32, 0u128);
             unions[0] = 0;
+            let mut need_analytic = false;
             for x in 0..w {
                 level += run[x];
                 over = over.wrapping_add(kinds[x]);
                 let union = over & field != 0 || ((over >> FIELD) & field != 0 && over >> (2 * FIELD) != 0);
-                cover[x] = if union { level + part[x] } else { -1.0 };
+                let c = if union { level + part[x] } else { -1.0 };
+                need_analytic |= c < 0.0;
+                cover[x] = c;
                 unions[x + 1] = unions[x] + u32::from(union);
             }
             // The others the analytic coverage. An edge crossing only union pixels in this row
             // just carries its winding on to the right.
             let (y, below) = (r as f32, r as f32 + 1.0);
-            segments.retain(|g| {
-                accumulate(&mut area, &unions, g, y, right as f32);
-                g.y1 > below
-            });
-            let mut sum = 0f32;
-            for x in 0..w {
-                sum += area[x];
-                if cover[x] < 0.0 {
-                    cover[x] = if self.even_odd { (sum - 2.0 * (sum * 0.5).round()).abs() } else { sum.abs() };
+            if need_analytic {
+                let segments = self.segments.as_slice();
+                let mut write = 0;
+                for read in 0..carry.len() {
+                    let idx = carry[read];
+                    if let Some(g) = segments.get(idx as usize) {
+                        accumulate(area, unions, g, y, right as f32);
+                        if g.y1 > below {
+                            carry[write] = idx;
+                            write += 1;
+                        }
+                    }
                 }
-                cover[x] = cover[x].clamp(0.0, 1.0);
+                carry.truncate(write);
+                for (offset, g) in self.segments[s0..s1].iter().enumerate() {
+                    accumulate(area, unions, g, y, right as f32);
+                    if g.y1 > below {
+                        carry.push((s0 + offset) as u32);
+                    }
+                }
+                let mut sum = 0f32;
+                for x in 0..w {
+                    sum += area[x];
+                    if cover[x] < 0.0 {
+                        cover[x] = if self.even_odd { (sum - 2.0 * (sum * 0.5).round()).abs() } else { sum.abs() };
+                    }
+                    cover[x] = cover[x].clamp(0.0, 1.0);
+                }
+                area.fill(0.0);
+            } else {
+                let segments = self.segments.as_slice();
+                let mut write = 0;
+                for read in 0..carry.len() {
+                    let idx = carry[read];
+                    if let Some(g) = segments.get(idx as usize)
+                        && g.y1 > below
+                    {
+                        carry[write] = idx;
+                        write += 1;
+                    }
+                }
+                carry.truncate(write);
+                for (offset, g) in self.segments[s0..s1].iter().enumerate() {
+                    if g.y1 > below {
+                        carry.push((s0 + offset) as u32);
+                    }
+                }
+                for c in cover.iter_mut() {
+                    *c = c.clamp(0.0, 1.0);
+                }
             }
-            for v in [&mut part, &mut run, &mut area] {
-                v.fill(0.0);
-            }
+            part.fill(0.0);
+            run.fill(0.0);
             kinds.fill(0);
-            row(r, &cover);
+            row(r, cover);
         }
     }
 }
@@ -1172,11 +1695,27 @@ struct RadixSort {
 }
 
 impl RadixSort {
-    fn new(bits: u32) -> Self {
+    fn with_capacity(bits: u32, cap: usize) -> Self {
         // Two passes where keys allow (up to 13 bits, a 32 KB count table), else 11-bit ones.
         let passes = if bits <= 26 { 2 } else { bits.div_ceil(11) };
         let digit = bits.div_ceil(passes);
-        Self { keys: Vec::new(), spare: Vec::new(), counts: vec![0; (passes << digit) as usize], digit, passes }
+        Self {
+            keys: Vec::with_capacity(cap),
+            spare: if cap >= 256 { Vec::with_capacity(cap) } else { Vec::new() },
+            counts: vec![0; (passes << digit) as usize],
+            digit,
+            passes,
+        }
+    }
+
+    /// Ensure the key buffers can hold `cap` entries without reallocating.
+    fn reserve_exact(&mut self, cap: usize) {
+        if self.keys.capacity() < cap {
+            self.keys.reserve_exact(cap - self.keys.len());
+        }
+        if cap >= 256 && self.spare.capacity() < cap {
+            self.spare.reserve_exact(cap - self.spare.len());
+        }
     }
 
     /// The (emptied) keys to sort next.
@@ -1233,17 +1772,23 @@ pub(crate) fn paint_exact<P: Send>(fill: &ExactFill, pixels: &mut [P], workers: 
     // edges with a pass over those begun above it, so not many more.
     let mut parts = Vec::new();
     let mut rest = pixels;
-    for band in fill.bands(workers * 2) {
-        let n = (band.len() * w).min(rest.len());
+    for mut band in fill.bands(workers * 2) {
+        let n = (band.rows.len() * w).min(rest.len());
         let (part, tail) = std::mem::take(&mut rest).split_at_mut(n);
         rest = tail;
-        parts.push((band.start, part));
+        band.rows.end = band.rows.start + part.len() / w;
+        if !band.rows.is_empty() {
+            parts.push((band, part));
+        }
     }
+    // Largest peaks first, so each worker's later bands reuse the buffers its first band grew.
+    parts.sort_unstable_by(|(a, _), (b, _)| b.max_active.cmp(&a.max_active).then_with(|| b.max_carry.cmp(&a.max_carry)));
     let parts = std::sync::Mutex::new(parts.into_iter());
     let work = || {
+        let mut scratch = ExactScratch::new(fill.bits, w);
         loop {
-            let Some((start, part)) = parts.lock().unwrap_or_else(|e| e.into_inner()).next() else { return };
-            fill.rows(start..start + part.len() / w, cancel, |r, cover| paint(&mut part[(r - start) * w..(r - start + 1) * w], cover));
+            let Some((band, part)) = parts.lock().unwrap_or_else(|e| e.into_inner()).next() else { return };
+            fill.rows_with(&band, &mut scratch, cancel, |r, cover| paint(&mut part[(r - band.rows.start) * w..(r - band.rows.start + 1) * w], cover));
         }
     };
     if workers == 1 {
@@ -1271,18 +1816,17 @@ pub(crate) fn exact_workers(settings: &vello_cpu::RenderSettings) -> usize {
 }
 
 /// Subscanlines a pixel row of a [`NestedClip`], sampled at their centres.
-const CLIP_ROWS: usize = 4;
+const CLIP_ROWS: usize = 8;
 /// Horizontal fixed-point units a pixel in a [`NestedClip`]: a pixel holds `CLIP_ROWS * CLIP_UNIT`
 /// = 256 units, so a channel's colour times units sums to 255 * 256 at most, in 16 bits.
-const CLIP_UNIT: i32 = 64;
+const CLIP_UNIT: i32 = 32;
 /// How far a flattened clip path may stray inside its curves, in device pixels. Chords sit
-/// inside a curve, so a stack of curved clips loses that much at every edge: 100,000 nested
-/// circles came out 0.97 of 255 a channel off at the rasteriser's quarter pixel, 0.52 at an
-/// eighth, 0.2 at this.
-const CLIP_TOLERANCE: f64 = 1.0 / 32.0;
+/// inside a curve, so deeply nested curved clips accumulate inward shrinkage at every edge;
+/// 1/512 px keeps chord error below half an 8-bit coverage step across stacked clips.
+const CLIP_TOLERANCE: f64 = 1.0 / 512.0;
 /// Rows a band of a [`NestedClip`]: bands are what threads share out, and each costs a little
-/// a step.
-const CLIP_BAND_ROWS: usize = 32;
+/// a step (`CLIP_BAND_ROWS * CLIP_ROWS <= u8::MAX`).
+const CLIP_BAND_ROWS: usize = 16;
 
 /// A step of a [`NestedClip`]: intersect the region with a path (device space) or a rectangle,
 /// or fill all of it with an opaque colour.
@@ -1307,7 +1851,7 @@ impl ClipStep {
 /// Intersecting antialiased masks multiplies their coverage where edges share a pixel, and
 /// painting each fill over the last mixes them by coverage there: right for one edge, but a
 /// stack of nearly the same shapes, each filled, darkens and blends its edges by the product of
-/// all of them. Here the region is spans on [`CLIP_ROWS`] subscanlines a row, exact to 1/64 px
+/// all of them. Here the region is spans on [`CLIP_ROWS`] subscanlines a row, exact to 1/32 px
 /// across, so an intersection is exact; a fill only colours the region, and each part of a pixel
 /// takes the colour the region had when the part left it (or at the end). A fill of the region
 /// costs nothing until then, where painting it costs its area.
@@ -2185,3 +2729,4 @@ impl ClipBand {
         crossings
     }
 }
+

@@ -16,7 +16,7 @@ use reader_core::{CancelToken, Document, OcrLine, OcrPage, OcrRegion, OcrWord, P
 use rune::time::Instant;
 use serde_json::Value;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -79,10 +79,21 @@ impl Ocr {
     }
 
     pub fn busy(&self) -> bool {
+        if self.web.saving.is_some() || !self.web.queued_writes.is_empty() {
+            return true;
+        }
         if self.web.consent != Consent::Granted {
             return false;
         }
-        !self.web.queue.is_empty() || !self.web.jobs.is_empty() || self.web.render.is_some() || self.web.saving
+        !self.web.queue.is_empty() || !self.web.jobs.is_empty() || self.web.render.is_some()
+    }
+
+    /// Whether a searchable-PDF export is actively waiting on OCR, queued, building, or writing:
+    /// closing or reloading the page now would lose it (`updater/web.rs`).
+    pub fn save_active(&self) -> bool {
+        self.web.saving.is_some()
+            || !self.web.queued_writes.is_empty()
+            || (self.web.pending_save.is_some() && self.web.bridge != Bridge::Failed && self.web.prepare != Prepare::Failed)
     }
 
     pub fn recognizer(&self) -> Recognizer {
@@ -115,10 +126,16 @@ impl Ocr {
         self.state.retain(|key, _| key.0 != doc);
     }
 
-    /// Source paths still referenced by a pending or failed searchable-PDF export (`files/memory.rs`).
+    /// Source paths still referenced by a pending, active or failed searchable-PDF export (`files/memory.rs`).
     pub fn referenced_paths(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if let Some(save) = &self.web.pending_save {
+            out.push(save.source.clone());
+        }
+        if let Some(saving) = &self.web.saving {
+            out.push(saving.source().to_path_buf());
+        }
+        for save in &self.web.queued_writes {
             out.push(save.source.clone());
         }
         if let Some(save) = &self.web.failed_save {
@@ -255,6 +272,42 @@ struct PendingSave {
     pages: Vec<usize>,
 }
 
+/// Phases of writing a searchable PDF on the browser's single thread, yielding between frames so
+/// the progress bar paints and Cancel stays responsive while pages are embedded.
+enum SaveStage {
+    /// Queued so the progress pill renders before opening the base PDF.
+    Queued(Box<PendingSave>),
+    /// Embedding per-page OCR text layers within `FRAME_BUDGET_US`.
+    Building { save: Box<PendingSave>, build: Box<crate::ocr_types::SearchableBuild> },
+    /// Every page is embedded; serialise on the next frame after the updated pill renders.
+    Encoding { save: Box<PendingSave>, build: Box<crate::ocr_types::SearchableBuild> },
+    /// Handed to the browser's asynchronous `FileHandle::write`.
+    Writing { source: PathBuf, total: usize },
+}
+
+struct ActiveSave {
+    id: u64,
+    stage: SaveStage,
+}
+
+impl ActiveSave {
+    fn progress(&self) -> (usize, usize) {
+        match &self.stage {
+            SaveStage::Queued(save) => (0, save.doc.page_count()),
+            SaveStage::Building { build, .. } => (build.done(), build.total()),
+            SaveStage::Encoding { build, .. } => (build.total(), build.total()),
+            SaveStage::Writing { total, .. } => (*total, *total),
+        }
+    }
+
+    fn source(&self) -> &Path {
+        match &self.stage {
+            SaveStage::Queued(save) | SaveStage::Building { save, .. } | SaveStage::Encoding { save, .. } => &save.source,
+            SaveStage::Writing { source, .. } => source,
+        }
+    }
+}
+
 struct Web {
     bridge: Bridge,
     profile: Profile,
@@ -264,7 +317,15 @@ struct Web {
     prepare_gen: u64,
     batch: Option<Batch>,
     error: Option<(WebOcrErrorKind, String, bool)>,
-    saving: bool,
+    done: Option<(String, crate::chrome::Countdown)>,
+    /// Accepted searchable-PDF write currently building or flushing; survives edits and tab close
+    /// (its source stays pinned via `referenced_paths`), cancelled only by explicit `stop_batch`.
+    saving: Option<ActiveSave>,
+    queued_writes: VecDeque<PendingSave>,
+    next_save: u64,
+    /// Set when an in-flight searchable-PDF save fails so `finished` cancels a waiting update
+    /// reload instead of discarding the error pill.
+    save_failed: bool,
     jobs: HashMap<u64, Job>,
     next_job: u64,
     next_seq: u64,
@@ -294,7 +355,11 @@ impl Default for Web {
             prepare_gen: 0,
             batch: None,
             error: None,
-            saving: false,
+            done: None,
+            saving: None,
+            queued_writes: VecDeque::new(),
+            next_save: 0,
+            save_failed: false,
             jobs: HashMap::new(),
             next_job: 1,
             next_seq: 1,
@@ -351,6 +416,9 @@ impl Web {
         }
         if self.failed_save.as_ref().is_some_and(|save| save.doc.id() == doc) {
             self.failed_save = None;
+            if matches!(self.error, Some((WebOcrErrorKind::SaveFailed, _, _))) {
+                self.error = None;
+            }
         }
     }
 
@@ -422,6 +490,9 @@ impl Ocr {
                 self.web.bridge = Bridge::Failed;
                 let was_asked = self.web.consent == Consent::Granted || self.web.batch.is_some() || self.web.pending_save.is_some();
                 self.web.consent = Consent::Unknown;
+                if self.web.pending_save.is_some() {
+                    self.web.save_failed = true;
+                }
                 if was_asked {
                     let detail = event["message"].as_str().unwrap_or_default().to_string();
                     self.web.error = Some((WebOcrErrorKind::DownloadOffline, detail, false));
@@ -465,6 +536,9 @@ impl Ocr {
                     return;
                 }
                 self.web.prepare = Prepare::Failed;
+                if self.web.pending_save.is_some() {
+                    self.web.save_failed = true;
+                }
                 let kind = match code {
                     "offline" => WebOcrErrorKind::DownloadOffline,
                     "corrupt" => WebOcrErrorKind::DownloadCorrupt,
@@ -512,11 +586,14 @@ impl Ocr {
         match layer(json, regions, ms) {
             Some(page) => {
                 let words = page.word_count();
+                // Count each batch page once when a visible-page job and a batch job overlap.
+                let newly_done = job.doc.ocr_page(job.page).is_none();
                 if job.doc.set_ocr(job.page, page).is_ok() {
                     self.state.insert((job.doc_id, job.page), State::Done(words));
                     changed.push((job.doc_id, job.page));
                     let mut finished = false;
-                    if let Some(batch) = &mut self.web.batch
+                    if newly_done
+                        && let Some(batch) = &mut self.web.batch
                         && batch.doc == job.doc_id
                         && batch.pages.contains(&job.page)
                     {
@@ -537,9 +614,22 @@ impl Ocr {
         self.state.insert((job.doc_id, job.page), State::Failed);
         if self.web.batch.as_ref().is_some_and(|batch| batch.doc == job.doc_id) {
             self.web.batch = None;
+            let mut dropped = Vec::new();
+            self.web.queue.retain(|queued| {
+                if queued.doc_id == job.doc_id && queued.priority >= 2 {
+                    dropped.push((queued.doc_id, queued.page));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (doc, page) in dropped {
+                self.clear_pending(doc, page);
+            }
         }
         if self.web.pending_save.as_ref().is_some_and(|save| save.doc.id() == job.doc_id) {
             self.web.failed_save = self.web.pending_save.take();
+            self.web.save_failed = true;
         }
         self.web.error = Some((WebOcrErrorKind::PageFailed, detail, false));
     }
@@ -612,6 +702,10 @@ impl Ocr {
             // The pages either side come due later, when this view has stayed put.
             reader_ocr_later(NEIGHBOUR_DWELL.as_millis() as u32);
         }
+        if !auto_enabled() {
+            self.cancel_auto();
+            return;
+        }
         let mut needs = false;
         let mut unknown = false;
         for page in vis {
@@ -650,9 +744,18 @@ impl Ocr {
 
 /// Apply finished work. Returns the pages whose text changed, so the view redraws and a search
 /// includes the new words.
+fn cancel_reload_if_failed(s: &mut App) {
+    if std::mem::take(&mut s.ocr.web.save_failed) {
+        #[cfg(not(feature = "updates"))]
+        crate::updater::view::cancel_reload(s);
+    }
+}
+
 pub fn finished(s: &mut App) -> Vec<(u64, usize)> {
     remember(s);
-    s.ocr.advance()
+    let changed = s.ocr.advance();
+    cancel_reload_if_failed(s);
+    changed
 }
 
 impl Ocr {
@@ -676,6 +779,9 @@ impl Ocr {
             }
         }
         self.prune();
+        // Step an existing save before queueing a newly completed batch's save so the Saving pill
+        // gets a frame to paint before `SearchableBuild::open` runs.
+        self.step_save();
         self.maybe_write_save();
         self.drive();
         self.web.probe_budget = true;
@@ -751,8 +857,10 @@ impl Ocr {
             self.web.render = None;
             return;
         }
-        self.enqueue_visible();
-        self.enqueue_neighbours();
+        if auto_enabled() {
+            self.enqueue_visible();
+            self.enqueue_neighbours();
+        }
         let start = Instant::now();
         'jobs: loop {
             // A page in view never waits behind a batch page already being rendered.
@@ -1009,8 +1117,9 @@ impl Ocr {
             self.drop_state(&job);
         }
         self.web.batch = None;
-        self.web.saving = false;
         if save {
+            self.web.saving = None;
+            self.web.queued_writes.clear();
             self.web.pending_save = None;
             self.web.failed_save = None;
         }
@@ -1021,41 +1130,126 @@ impl Ocr {
             return;
         }
         let save = self.web.pending_save.take().expect("checked above");
-        self.web.batch = None;
+        if self.web.batch.as_ref().is_some_and(|batch| batch.doc == save.doc.id() && batch.saving) {
+            self.web.batch = None;
+        }
         self.write_save(save);
     }
     fn write_save(&mut self, save: PendingSave) {
-        self.web.saving = true;
-        match build_searchable(&save.doc, save.snapshot.as_ref(), &save.source) {
-            Ok(out) => {
-                let target = save.target.clone();
-                crate::files::write_then(&target, &out, move |s, result| {
-                    s.ocr.web.saving = false;
-                    if let Err(message) = result {
-                        s.ocr.web.failed_save = Some(save);
-                        s.ocr.web.error = Some((WebOcrErrorKind::SaveFailed, message, false));
+        if self.web.saving.is_some() {
+            self.web.queued_writes.push_back(save);
+            return;
+        }
+        self.web.next_save += 1;
+        let id = self.web.next_save;
+        self.web.saving = Some(ActiveSave { id, stage: SaveStage::Queued(Box::new(save)) });
+        reader_ocr_later(16);
+        wake();
+    }
+    fn start_next_write(&mut self) {
+        if self.web.saving.is_none()
+            && let Some(next) = self.web.queued_writes.pop_front()
+        {
+            self.write_save(next);
+        }
+    }
+    fn fail_save(&mut self, save: PendingSave, message: String) {
+        self.web.saving = None;
+        self.web.failed_save = Some(save);
+        self.web.error = Some((WebOcrErrorKind::SaveFailed, message, false));
+        self.web.save_failed = true;
+        self.start_next_write();
+        wake();
+    }
+    fn step_save(&mut self) {
+        let Some(active) = self.web.saving.take() else { return };
+        let id = active.id;
+        let start = Instant::now();
+        match active.stage {
+            SaveStage::Queued(save) => {
+                let mut build = match crate::ocr_types::SearchableBuild::open(save.doc.clone(), save.snapshot.as_ref(), &save.source, &CancelToken::new()) {
+                    Ok(build) => Box::new(build),
+                    Err(message) => return self.fail_save(*save, message),
+                };
+                while build.has_pages() && start.elapsed().as_micros() < FRAME_BUDGET_US {
+                    if let Err(message) = build.step_page() {
+                        return self.fail_save(*save, message);
                     }
-                    wake();
-                });
+                }
+                let stage = if build.has_pages() { SaveStage::Building { save, build } } else { SaveStage::Encoding { save, build } };
+                self.web.saving = Some(ActiveSave { id, stage });
+                reader_ocr_later(16);
             }
-            Err(message) => {
-                self.web.saving = false;
-                self.web.failed_save = Some(save);
-                self.web.error = Some((WebOcrErrorKind::SaveFailed, message, false));
+            SaveStage::Building { save, mut build } => {
+                while build.has_pages() {
+                    if let Err(message) = build.step_page() {
+                        return self.fail_save(*save, message);
+                    }
+                    if start.elapsed().as_micros() >= FRAME_BUDGET_US {
+                        break;
+                    }
+                }
+                let stage = if build.has_pages() { SaveStage::Building { save, build } } else { SaveStage::Encoding { save, build } };
+                self.web.saving = Some(ActiveSave { id, stage });
+                reader_ocr_later(16);
+            }
+            SaveStage::Encoding { save, build } => {
+                let total = build.total();
+                match build.finish() {
+                    Ok(out) => {
+                        let save = *save;
+                        let target = save.target.clone();
+                        let source = save.source.clone();
+                        self.web.saving = Some(ActiveSave { id, stage: SaveStage::Writing { source, total } });
+                        crate::files::write_target(&target, out, move |s, result| {
+                            // Ignore the outcome of a save that was cancelled while flushing.
+                            if s.ocr.web.saving.as_ref().is_none_or(|cur| cur.id != id) {
+                                return;
+                            }
+                            s.ocr.web.saving = None;
+                            match result {
+                                Ok(()) => {
+                                    let name = crate::files::file_name(&save.target);
+                                    s.ocr.web.done = Some((
+                                        reader_i18n::t::ocr_saved_searchable(name),
+                                        crate::chrome::Countdown::new(crate::ocr_types::DONE_LIFE, Instant::now()),
+                                    ));
+                                }
+                                Err(message) => {
+                                    s.ocr.web.failed_save = Some(save);
+                                    s.ocr.web.error = Some((WebOcrErrorKind::SaveFailed, message, false));
+                                }
+                            }
+                            s.ocr.start_next_write();
+                            wake();
+                        });
+                    }
+                    Err(message) => self.fail_save(*save, message),
+                }
+            }
+            stage @ SaveStage::Writing { .. } => {
+                self.web.saving = Some(ActiveSave { id, stage });
             }
         }
     }
     fn begin_save(&mut self, doc: Document, snapshot: Option<reader_ops::edit::EditDoc>, source: PathBuf, target: crate::files::Target) {
         self.web.error = None;
         self.web.failed_save = None;
+        self.web.done = None;
+        if self.web.bridge == Bridge::Failed {
+            self.web.bridge = Bridge::Idle;
+        }
         if self.web.prepare == Prepare::Failed {
             self.web.prepare = Prepare::Idle;
         }
         let pages: Vec<usize> = (0..doc.page_count())
-            .filter(|&page| doc.ocr_regions(page).is_ok_and(|regions| !regions.is_empty()) && doc.ocr_page(page).is_none())
+            .filter(|&page| doc.ocr_page(page).is_none() && doc.ocr_regions(page).is_ok_and(|regions| !regions.is_empty()))
             .collect();
         let save = PendingSave { doc: doc.clone(), snapshot, source, target, pages: pages.clone() };
         if pages.is_empty() {
+            if self.web.batch.as_ref().is_some_and(|batch| !batch.saving && batch.doc == doc.id()) {
+                self.web.batch = None;
+            }
             self.write_save(save);
             return;
         }
@@ -1152,31 +1346,77 @@ fn size_scale(render: &Render) -> f32 {
     // the request was made at.
     render.transform[0].recip()
 }
-fn build_searchable(doc: &Document, snapshot: Option<&reader_ops::edit::EditDoc>, source: &Path) -> Result<Vec<u8>, String> {
-    // Export from the tab's current editor snapshot when present so unsaved edits (annotations,
-    // rotations, page edits, forms) are preserved alongside the recognised text layer.
-    let mut edit = match snapshot {
-        Some(ed) => ed.clone(),
-        None => {
-            let bytes = crate::files::bytes(source).map_err(|error| error.to_string())?;
-            // The password the tab was opened with, so a protected scan is read (and its text layer
-            // written) rather than failing as damaged.
-            let password = crate::edit::document::password(source);
-            reader_ops::edit::open(std::sync::Arc::new(bytes), password.as_deref(), Some(source)).map_err(|error| error.to_string())?
+pub use crate::ocr_types::{AUTO_SETTING, auto_enabled};
+
+pub fn set_auto_enabled(s: &mut App, on: bool) {
+    crate::config::set(AUTO_SETTING, (!on).then_some(false));
+    reread(s);
+}
+
+impl Ocr {
+    /// Drop queued, rendering and running automatic (visible/neighbour) jobs, keeping explicit
+    /// batch and searchable-PDF save jobs running.
+    fn cancel_auto(&mut self) {
+        let mut stale = Vec::new();
+        if self.web.render.as_ref().is_some_and(|r| r.job.priority <= 1)
+            && let Some(render) = self.web.render.take()
+        {
+            stale.push((render.job.doc_id, render.job.page));
         }
-    };
-    for page in 0..doc.page_count() {
-        let Some(ocr) = doc.ocr_page(page) else { continue };
-        let words = reader_ops::edit::LayerWord::from_ocr(&ocr);
-        edit.apply(reader_ops::edit::Op::AddTextLayer { page, words }).map_err(|error| error.to_string())?;
+        let mut kept = Vec::with_capacity(self.web.queue.len());
+        for job in std::mem::take(&mut self.web.queue) {
+            if job.priority <= 1 {
+                stale.push((job.doc_id, job.page));
+            } else {
+                kept.push(job);
+            }
+        }
+        self.web.queue = kept;
+        let ids: Vec<u64> = self.web.jobs.iter().filter(|(_, j)| j.priority <= 1).map(|(id, _)| *id).collect();
+        for id in ids {
+            if let Some(job) = self.web.jobs.remove(&id) {
+                reader_ocr_cancel(job.id as f64);
+                stale.push((job.doc_id, job.page));
+            }
+        }
+        for (doc, page) in stale {
+            self.clear_pending(doc, page);
+        }
     }
-    // A protected document's copy keeps its encryption and permissions (crypt::kept); saving
-    // without it writes the document decrypted.
-    let mut options = reader_ops::edit::SaveOptions { new_file: true, ..Default::default() };
-    options.encrypt = reader_ops::pdf::crypt::kept(edit.source(0)).map_err(|error| error.to_string())?;
-    let mut out = Vec::new();
-    edit.save_to(&mut out, &options).map_err(|error| error.to_string())?;
-    Ok(out)
+}
+
+pub fn reread(s: &mut App) {
+    if !auto_enabled() {
+        s.ocr.cancel_auto();
+    } else {
+        s.ocr.web.p0_gen = 0;
+        s.ocr.web.p1_done = false;
+        if crate::launch::page_shown() {
+            let _ = crate::tiles::sync(s);
+        }
+    }
+    wake();
+}
+
+pub fn done_toast(s: &App) -> Option<(&str, &crate::chrome::Countdown)> {
+    s.ocr.web.done.as_ref().map(|(text, timer)| (text.as_str(), timer))
+}
+
+pub fn hover_done(s: &mut App, over: bool, tx: &mut rune::Tx) {
+    if let Some((_, timer)) = s.ocr.web.done.as_mut() {
+        timer.hover(over, tx);
+    }
+}
+
+pub fn tick(s: &mut App, tx: &mut rune::Tx) -> bool {
+    let Some(until) = s.ocr.web.done.as_ref().and_then(|(_, t)| t.until) else { return false };
+    let now = Instant::now();
+    if now >= until {
+        s.ocr.web.done = None;
+        return true;
+    }
+    tx.wake_after(until - now);
+    false
 }
 // -------------------------------------------------------------------------------------------------
 // The prompt's states and the actions behind it.
@@ -1187,16 +1427,27 @@ pub fn web_prompt(s: &App) -> Option<WebOcrPrompt> {
 
 /// The download's Cancel: it stops, and doesn't start again by itself this session.
 pub fn cancel_download(s: &mut App) {
+    let was_saving = s.ocr.save_active();
     s.ocr.stop_download();
+    if was_saving {
+        #[cfg(not(feature = "updates"))]
+        crate::updater::view::cancel_reload(s);
+    }
 }
 
 pub fn cancel_batch(s: &mut App) {
+    let was_saving = s.ocr.save_active();
     s.ocr.stop_batch();
+    if was_saving {
+        #[cfg(not(feature = "updates"))]
+        crate::updater::view::cancel_reload(s);
+    }
 }
 
 pub fn retry_error(s: &mut App) {
     let doc = s.tab().and_then(|tab| tab.doc.clone());
     s.ocr.retry(doc);
+    cancel_reload_if_failed(s);
 }
 
 pub fn dismiss_error(s: &mut App) {
@@ -1211,15 +1462,17 @@ impl Ocr {
         if let Some((kind, detail, details_open)) = &web.error {
             return Some(WebOcrPrompt::Error { kind: *kind, detail: detail.clone(), details_open: *details_open });
         }
+        if let Some(saving) = &web.saving {
+            let (done, total) = saving.progress();
+            return Some(WebOcrPrompt::Saving { done, total });
+        }
         if let Some((loaded, total)) = web.download {
             return Some(WebOcrPrompt::Downloading { loaded, total });
         }
-        if web.saving {
-            return Some(WebOcrPrompt::Saving);
-        }
         if let Some(batch) = &web.batch
-            && web.consent == Consent::Granted
-            && web.prepare == Prepare::Ready
+            && web.bridge != Bridge::Failed
+            && web.prepare != Prepare::Failed
+            && web.consent != Consent::Dismissed
         {
             return Some(WebOcrPrompt::Batch { done: batch.done, total: batch.total, saving: batch.saving });
         }
@@ -1272,8 +1525,11 @@ impl Ocr {
     pub(crate) fn dismiss(&mut self) {
         self.web.error = None;
         self.web.failed_save = None;
-        if self.web.prepare == Prepare::Failed {
-            self.web.batch = None;
+        if self.web.prepare == Prepare::Failed || self.web.bridge == Bridge::Failed {
+            // Drop queued jobs and their `Queued` states so `viewer.rs` does not fall back to a
+            // stuck "Recognising text…" pill or run stale jobs on a later request; leave any
+            // already-accepted `saving` write running.
+            self.cancel_work(false);
             self.web.pending_save = None;
         }
     }
@@ -1284,7 +1540,7 @@ pub fn toggle_error_details(s: &mut App) {
         *open = !*open;
     }
 }
-/// A desktop's File ▸ Recognise text on this page (src/ocr.rs): the browser's is Recognise all pages.
+/// Forced single-page OCR is desktop-only for now (deferred in docs/plans.md; gated by Needs::NativeOcr).
 pub fn recognize_page(_s: &mut App) {}
 pub fn models_changed(_s: &App) -> bool {
     false
@@ -1307,6 +1563,9 @@ fn begin_recognize(s: &mut App, saving: bool) {
         return;
     }
     s.ocr.asked();
+    if s.ocr.web.bridge == Bridge::Failed {
+        s.ocr.web.bridge = Bridge::Idle;
+    }
     if s.ocr.web.prepare == Prepare::Failed {
         s.ocr.web.prepare = Prepare::Idle;
     }
@@ -1323,15 +1582,7 @@ pub fn has_unread_scans(s: &App) -> bool {
 pub fn save_searchable_pdf(s: &mut App, tx: &mut rune::Tx) {
     let Some(tab) = s.tab().filter(|tab| tab.doc.is_some()) else { return };
     let id = tab.id;
-    let stem = tab.path.file_stem().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| tab.title.clone());
-    let directory = tab.path.parent().map(Path::to_path_buf);
-    let options = rune::FileDialogOptions {
-        title: reader_i18n::t::save_as_title().into(),
-        file_name: Some(format!("{stem}-searchable.pdf")),
-        directory,
-        ..Default::default()
-    }
-    .filter("PDF", &["pdf"]);
+    let options = crate::ocr_types::save_dialog_options(&tab.path, &tab.title);
     crate::files::ask_save(tx, options, move |s: &mut App, target, _tx| {
         let Some(i) = s.tabs.iter().position(|tab| tab.id == id) else { return };
         if i == s.active {
@@ -1342,6 +1593,7 @@ pub fn save_searchable_pdf(s: &mut App, tx: &mut rune::Tx) {
             let snapshot = tab.edit.editor.as_ref().map(|ed| ed.doc.clone());
             let source = tab.path.clone();
             s.ocr.begin_save(doc, snapshot, source, target);
+            cancel_reload_if_failed(s);
             wake();
         }
     });

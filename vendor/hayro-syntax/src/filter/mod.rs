@@ -11,6 +11,8 @@ mod jbig2;
 #[cfg(feature = "images")]
 mod jpx;
 mod lzw_flate;
+#[cfg(all(feature = "unsafe", target_pointer_width = "64", not(target_arch = "wasm32")))]
+pub(crate) use lzw_flate::flate::parallel::Pool as FlatePool;
 #[cfg(feature = "unsafe")]
 pub use lzw_flate::flate::{FlateReader, FlateRows};
 mod png;
@@ -111,6 +113,22 @@ impl Filter {
                 Err(DecodeFailure::ImageDecode)
             }
             _ => Err(DecodeFailure::StreamDecode),
+        }
+    }
+
+    pub(crate) fn apply_window(
+        &self,
+        #[cfg_attr(not(feature = "images"), allow(unused))] data: &[u8],
+        #[cfg_attr(not(feature = "images"), allow(unused))] image_params: &ImageDecodeParams,
+        #[cfg_attr(not(feature = "images"), allow(unused))] window: [u32; 4],
+    ) -> Option<Result<crate::object::stream::WindowedImage<'static>, DecodeFailure>> {
+        match self {
+            #[cfg(feature = "images")]
+            Self::JpxDecode => Some(
+                jpx::decode_window(data, image_params, Some(window))
+                    .ok_or(DecodeFailure::ImageDecode),
+            ),
+            _ => None,
         }
     }
 }

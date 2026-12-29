@@ -3,6 +3,7 @@ use crate::hayro::raster::{ExactFill, exact_workers, paint_exact};
 use hayro_interpret::util::RectExt;
 use hayro_interpret::{BlendMode, DrawMode, DrawProps, FillRule, Paint, StrokeProps};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
+use std::borrow::Cow;
 use std::f64::consts::SQRT_2;
 use std::sync::Arc;
 use vello_common::geometry::RectU16;
@@ -21,7 +22,7 @@ const MIN_DASH_PERIOD: f32 = 0.1;
 const MAX_DASHES: f64 = 100_000.0;
 
 /// The dashes of `path` (under `stroke`'s pattern and offset) in the stretches crossing `view`,
-/// each stretch dashed from the phase it has along the whole path; curves flattened within
+/// each stretch dashed from the phase it has along its subpath; curves flattened within
 /// `tolerance`.
 fn visible_dashes(path: &BezPath, stroke: &kurbo::Stroke, view: Rect, tolerance: f64) -> BezPath {
     let mut pieces: Vec<(f64, BezPath)> = Vec::new();
@@ -47,7 +48,8 @@ fn visible_dashes(path: &BezPath, stroke: &kurbo::Stroke, view: Rect, tolerance:
     };
     kurbo::flatten(path.iter(), tolerance, |el| match el {
         kurbo::PathEl::MoveTo(p) => {
-            (start, last, open) = (p, p, false);
+            // The dash phase restarts at the beginning of each subpath (ISO 32000-1 8.4.3.6).
+            (start, last, along, open) = (p, p, 0.0, false);
         }
         kurbo::PathEl::LineTo(p) => {
             segment(last, p, &mut along, &mut pieces, &mut open);
@@ -59,10 +61,20 @@ fn visible_dashes(path: &BezPath, stroke: &kurbo::Stroke, view: Rect, tolerance:
         }
         _ => {}
     });
-    let period: f64 = stroke.dash_pattern.iter().map(|d| d.abs()).sum();
+    let mut period: f64 = stroke.dash_pattern.iter().map(|d| d.abs()).sum();
+    // An odd-length list repeats with the dash and gap roles swapped before the phase recurs.
+    if !stroke.dash_pattern.len().is_multiple_of(2) {
+        period *= 2.0;
+    }
     let mut out = BezPath::new();
+    if !(period > 0.0 && period.is_finite()) {
+        return out;
+    }
     for (at, piece) in pieces {
         let phase = (stroke.dash_offset + at).rem_euclid(period);
+        if !phase.is_finite() {
+            continue;
+        }
         out.extend(kurbo::dash(piece.into_iter(), phase, &stroke.dash_pattern));
     }
     out
@@ -108,6 +120,91 @@ pub(super) fn stroke_units(path: &BezPath, stroke: &StrokeProps, bounds: Rect, t
     }
 }
 
+/// If `elements` is one subpath whose points all coincide at a finite position and which has
+/// at least one drawing element, that position.
+fn degenerate_point(elements: &[PathEl]) -> Option<Point> {
+    let mut iter = elements.iter();
+    let start = match iter.next()? {
+        PathEl::MoveTo(p) => *p,
+        _ => return None,
+    };
+    if !start.is_finite() {
+        return None;
+    }
+    let mut has_draw = false;
+    let mut all_same = true;
+    for el in iter {
+        match *el {
+            PathEl::MoveTo(_) => return None,
+            PathEl::LineTo(p) => {
+                has_draw = true;
+                all_same &= p == start;
+            }
+            PathEl::QuadTo(p1, p2) => {
+                has_draw = true;
+                all_same &= p1 == start && p2 == start;
+            }
+            PathEl::CurveTo(p1, p2, p3) => {
+                has_draw = true;
+                all_same &= p1 == start && p2 == start && p3 == start;
+            }
+            PathEl::ClosePath => has_draw = true,
+        }
+    }
+    (has_draw && all_same).then_some(start)
+}
+
+/// Whether `path` contains a degenerate subpath (ISO 32000-1 8.5.3.2): a subpath with a
+/// drawing element whose points all coincide at a finite point. A lone MoveTo is not degenerate.
+pub(super) fn has_degenerate_subpath(path: &BezPath) -> bool {
+    let elements = path.elements();
+    let mut i = 0;
+    while i < elements.len() {
+        let start = i;
+        i += 1;
+        if matches!(elements[start], PathEl::MoveTo(_)) {
+            while i < elements.len() && !matches!(elements[i], PathEl::MoveTo(_)) {
+                i += 1;
+            }
+            if degenerate_point(&elements[start..i]).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The single point of `path` if it is exactly one degenerate subpath, else `None`.
+pub(super) fn lone_degenerate_point(path: &BezPath) -> Option<Point> {
+    degenerate_point(path.elements())
+}
+
+/// Splits `path` into the points of its degenerate subpaths and the remaining path, if any.
+pub(super) fn split_degenerate_subpaths(path: &BezPath) -> (Vec<Point>, Option<BezPath>) {
+    let elements = path.elements();
+    let mut points = Vec::new();
+    let mut remainder = BezPath::new();
+    let mut has_remainder = false;
+    let mut i = 0;
+    while i < elements.len() {
+        let start = i;
+        let is_subpath = matches!(elements[start], PathEl::MoveTo(_));
+        i += 1;
+        if is_subpath {
+            while i < elements.len() && !matches!(elements[i], PathEl::MoveTo(_)) {
+                i += 1;
+            }
+            if let Some(p) = degenerate_point(&elements[start..i]) {
+                points.push(p);
+                continue;
+            }
+        }
+        remainder.extend(elements[start..i].iter().copied());
+        has_remainder = true;
+    }
+    (points, has_remainder.then_some(remainder))
+}
+
 impl Renderer<'_> {
     /// A display list keeps geometry. On the direct page the rasteriser
     /// retains strips; Reuse::queue bounds the geometry awaiting its workers.
@@ -130,13 +227,112 @@ impl Renderer<'_> {
         guard.charge(units + 1);
     }
 
+    /// Drop off-tile subpaths (and, for undashed open/closed polylines, off-tile segment runs)
+    /// of a large stroked path before stroke expansion. `view` is inflated in user space by
+    /// `extent` (half-width times `miter_limit.max(SQRT_2)`) plus 2 device pixels, so every
+    /// join or cap that can reach the visible target stays intact and any synthetic break lies
+    /// strictly outside the target.
+    fn cull_stroke_path(&self, path: &BezPath, transform: Affine, extent: f64, undashed: bool) -> Option<BezPath> {
+        let inv = transform.inverse();
+        if !inv.is_finite() || !extent.is_finite() {
+            return None;
+        }
+        let vis = self.visible_bounds();
+        if vis.is_zero_area() {
+            return Some(BezPath::new());
+        }
+        let view = inv.transform_rect_bbox(vis.inflate(2.0, 2.0)).inflate(extent, extent);
+        if !view.is_finite() {
+            return None;
+        }
+        let els = path.elements();
+        let mut out = BezPath::new();
+        let mut dropped = false;
+        let mut i = 0;
+        while i < els.len() {
+            let start = i;
+            i += 1;
+            while i < els.len() && !matches!(els[i], PathEl::MoveTo(_)) {
+                i += 1;
+            }
+            let sub = &els[start..i];
+            let PathEl::MoveTo(p0) = sub[0] else {
+                out.extend(sub.iter().copied());
+                continue;
+            };
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (p0.x, p0.y, p0.x, p0.y);
+            let mut polyline = true;
+            let mut closed = false;
+            let mut include = |p: Point| {
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            };
+            for (k, el) in sub[1..].iter().enumerate() {
+                match *el {
+                    PathEl::LineTo(p) => include(p),
+                    PathEl::QuadTo(a, b) => { polyline = false; include(a); include(b); }
+                    PathEl::CurveTo(a, b, c) => { polyline = false; include(a); include(b); include(c); }
+                    PathEl::ClosePath => {
+                        if k + 2 == sub.len() {
+                            closed = true;
+                        } else {
+                            polyline = false;
+                        }
+                    }
+                    PathEl::MoveTo(_) => unreachable!(),
+                }
+            }
+            let sbox = Rect::new(min_x, min_y, max_x, max_y);
+            if sbox.is_finite() && (sbox.x1 < view.x0 || sbox.x0 > view.x1 || sbox.y1 < view.y0 || sbox.y0 > view.y1) {
+                dropped = true;
+                continue;
+            }
+            // Trim long undashed polylines to contiguous runs of segments crossing `view`.
+            // Keep closed subpaths whole when `p0` lies in `view` so the closing join at `p0`
+            // is never split into two caps.
+            if undashed && polyline && sbox.is_finite() && sub.len() >= 128 && !(closed && view.contains(p0)) {
+                let mut prev = p0;
+                let mut open = false;
+                let mut sub_dropped = false;
+                let body = if closed { &sub[1..sub.len() - 1] } else { &sub[1..] };
+                let mut emit_seg = |a: Point, b: Point| {
+                    if clip_line(a, b, view).is_some() {
+                        if !open {
+                            out.move_to(a);
+                            open = true;
+                        }
+                        out.line_to(b);
+                    } else {
+                        open = false;
+                        sub_dropped = true;
+                    }
+                };
+                for el in body {
+                    if let PathEl::LineTo(p) = *el {
+                        emit_seg(prev, p);
+                        prev = p;
+                    }
+                }
+                if closed && prev != p0 {
+                    emit_seg(prev, p0);
+                }
+                dropped |= sub_dropped;
+            } else {
+                out.extend(sub.iter().copied());
+            }
+        }
+        dropped.then_some(out)
+    }
+
     pub(super) fn stroke_spec(&self, stroke_props: &StrokeProps, is_text: bool) -> StrokeSpec {
         StrokeSpec {
             line_width: stroke_props.line_width,
-            // If we are stroking text, we reduce the threshold as it will otherwise lead to very
-            // bold-looking text at low resolutions.
+            // A zero-width hairline is one device pixel, or less when stroking text so it does
+            // not look bold at low resolutions.
             threshold: if is_text { 0.25 } else { 1.0 },
-            // Only enforce line width if not inside of pattern or type 3 glyph.
+            // Only widen zero-width hairlines outside patterns and Type 3 glyphs.
             widen: !self.inside_pattern && !self.in_type3_glyph,
             cap: stroke_props.line_cap,
             join: stroke_props.line_join,
@@ -167,32 +363,40 @@ impl Renderer<'_> {
         stroke_props: &StrokeProps,
         is_text: bool,
     ) {
-        // A lone point has no tangent for a square cap. Only a round cap
-        // paints it (ISO 32000-2, 8.5.3.2).
-        if let [PathEl::MoveTo(p), PathEl::LineTo(q)] = path.elements()
-            && p == q && stroke_props.dash_array.is_empty()
-        {
-            if stroke_props.line_cap == kurbo::Cap::Round {
-                let width = self.stroke_spec(stroke_props, is_text).stroke(&props.transform).width;
-                let factor = f64::from(max_factor(&props.transform));
-                if !(width * factor).is_finite() || factor == 0.0 {
-                    return;
-                }
-                // The outline includes the minimum device width at this scale.
-                self.ctx.scale_bound();
-                let circle = kurbo::Circle::new(*p, width * 0.5);
-                if self.misses_target(props.transform.transform_rect_bbox(circle.bounding_box())) {
-                    return;
-                }
-                let mut outline = BezPath::new();
-                for el in circle.path_elements(0.1 / factor) {
-                    self.global.guard.account(1, 0);
-                    outline.push(el);
-                }
-                self.fill_path(&outline, props, FillRule::NonZero);
+        // Cull off-tile strokes before scanning for degenerate subpaths, evaluating soft masks,
+        // or emitting stroke state.
+        let spec = self.stroke_spec(stroke_props, is_text);
+        let stroke = spec.stroke(&props.transform);
+        let extent = stroke.width * 0.5 * stroke.miter_limit.max(SQRT_2);
+        let bbox = path.control_box().inflate(extent, extent);
+        if self.misses_target(props.transform.transform_rect_bbox(bbox)) {
+            return;
+        }
+        // ISO 32000-1 8.5.3.2: a degenerate subpath (a single-point closed path or two or more
+        // points at the same coordinates) paints only with round caps, as a filled circle;
+        // butt and projecting caps paint nothing, and a lone MoveTo paints nothing. The other
+        // subpaths of the path still stroke.
+        if !has_degenerate_subpath(path) {
+            self.stroke_regular(path, props, stroke_props, is_text);
+            return;
+        }
+        let (points, remainder) = split_degenerate_subpaths(path);
+        if stroke_props.line_cap != kurbo::Cap::Round {
+            if let Some(remainder) = remainder.as_ref() {
+                self.stroke_regular(remainder, props, stroke_props, is_text);
             }
             return;
         }
+        self.stroke_degenerate(points, remainder.as_ref(), props, stroke_props, is_text);
+    }
+
+    fn stroke_regular(
+        &mut self,
+        path: &BezPath,
+        props: DrawProps<'_>,
+        stroke_props: &StrokeProps,
+        is_text: bool,
+    ) {
         self.apply_draw_props(&props);
         let coverage = self.set_stroke_properties(stroke_props, is_text);
 
@@ -218,7 +422,31 @@ impl Renderer<'_> {
         if let Some(clip_path) = clip_path.as_ref() {
             self.push_clip_path_inner(clip_path, FillRule::NonZero);
         }
-        if let [PathEl::MoveTo(p0), PathEl::LineTo(p1)] = path.elements()
+        let culled = if !self.ctx.recording() && path.elements().len() >= 256 {
+            self.cull_stroke_path(path, props.transform, extent, self.ctx.stroke().dash_pattern.is_empty())
+        } else {
+            None
+        };
+        if let Some(trimmed) = culled.as_ref() {
+            if !trimmed.elements().is_empty() {
+                // Preserve the full path's stroke-expansion mode (tolerance and union flag) so
+                // dropping an off-tile hairpin or curve cannot shift AA pixels across tiles.
+                let stroke = self.ctx.stroke().clone();
+                let (orig_tol, orig_force) =
+                    vello_common::flatten::stroke_expansion_params(path.elements(), &stroke, props.transform);
+                let (trim_tol, trim_force) =
+                    vello_common::flatten::stroke_expansion_params(trimmed.elements(), &stroke, props.transform);
+                let orig_union = orig_force || vello_common::flatten::stroke_needs_union(path.elements(), &stroke);
+                let trim_union = trim_force || vello_common::flatten::stroke_needs_union(trimmed.elements(), &stroke);
+                if orig_tol != trim_tol || orig_union != trim_union {
+                    let expanded = vello_common::flatten::stroke_outline_exact(trimmed.elements(), &stroke, orig_tol, orig_union);
+                    self.ctx.set_fill_rule(convert_fill_rule(FillRule::NonZero));
+                    self.ctx.fill_path(&expanded);
+                } else {
+                    self.ctx.stroke_path(trimmed);
+                }
+            }
+        } else if let [PathEl::MoveTo(p0), PathEl::LineTo(p1)] = path.elements()
             && let Some(outline) = segment_outline([*p0, *p1], self.ctx.stroke())
         {
             self.ctx.set_fill_rule(convert_fill_rule(FillRule::NonZero));
@@ -231,23 +459,140 @@ impl Renderer<'_> {
         }
     }
 
+    fn stroke_degenerate(
+        &mut self,
+        points: Vec<Point>,
+        remainder: Option<&BezPath>,
+        props: DrawProps<'_>,
+        stroke_props: &StrokeProps,
+        is_text: bool,
+    ) {
+        let width = self.stroke_spec(stroke_props, is_text).stroke(&props.transform).width;
+        let factor = f64::from(max_factor(&props.transform));
+        let mut circles = BezPath::new();
+        if width.is_finite() && width > 0.0 && factor.is_finite() && factor > 0.0 {
+            let radius = width * 0.5;
+            // Bounded so that a very large width or tiny scale cannot ask for unbounded segments.
+            let tolerance = (0.1 / factor).max(width * 1e-4);
+            for point in &points {
+                let circle = kurbo::Circle::new(*point, radius);
+                if self.misses_target(props.transform.transform_rect_bbox(circle.bounding_box())) {
+                    continue;
+                }
+                for el in circle.path_elements(tolerance) {
+                    self.global.guard.account(1, 0);
+                    circles.push(el);
+                }
+            }
+        }
+        if circles.elements().is_empty() {
+            if let Some(remainder) = remainder {
+                self.stroke_regular(remainder, props, stroke_props, is_text);
+            }
+            return;
+        }
+        // The circles are built in user space at this scale's tolerance.
+        self.ctx.scale_bound();
+        let Some(remainder) = remainder else {
+            self.fill_path(&circles, props, FillRule::NonZero);
+            return;
+        };
+        let opaque = self.shape == 0
+            && props.blend_mode == BlendMode::Normal
+            && props.soft_mask.is_none()
+            && matches!(&props.paint, Paint::Color(c) if c.to_rgba().to_rgba8()[3] == 255);
+        if opaque {
+            self.fill_path(&circles, props.clone(), FillRule::NonZero);
+            self.stroke_regular(remainder, props, stroke_props, is_text);
+        } else {
+            self.stroke_with_degenerate(&circles, remainder, props, stroke_props, is_text);
+        }
+    }
+
+    /// Strokes the non-degenerate remainder together with the degenerate circles as one filled
+    /// outline, so translucent paints, blend modes and soft masks composite as one operation.
+    fn stroke_with_degenerate(
+        &mut self,
+        circles: &BezPath,
+        remainder: &BezPath,
+        props: DrawProps<'_>,
+        stroke_props: &StrokeProps,
+        is_text: bool,
+    ) {
+        self.apply_draw_props(&props);
+        let coverage = self.set_stroke_properties(stroke_props, is_text);
+        let stroke = self.ctx.stroke().clone();
+        let extent = stroke.width / 2.0 * stroke.miter_limit.max(SQRT_2);
+        if self.misses_target(props.transform.transform_rect_bbox(remainder.control_box().inflate(extent, extent))) {
+            self.fill_path(circles, props, FillRule::NonZero);
+            return;
+        }
+        let dashed;
+        let mut remainder = remainder;
+        if !stroke.dash_pattern.is_empty()
+            && let Some(visible) = self.bounded_dashes(remainder, props.transform, extent)
+        {
+            dashed = visible;
+            remainder = &dashed;
+        }
+        let stroke = self.ctx.stroke().clone();
+        let (tolerance, force_union) =
+            vello_common::flatten::stroke_expansion_params(remainder.elements(), &stroke, props.transform);
+        let expanded =
+            vello_common::flatten::stroke_outline_with(remainder.elements(), &stroke, tolerance, force_union);
+        if expanded.elements().is_empty() {
+            self.fill_path(circles, props, FillRule::NonZero);
+            return;
+        }
+        self.global.guard.account(expanded.elements().len() as u64, 0);
+        let mut outline = circles.clone();
+        outline.extend(expanded.iter());
+        // The expanded outline is built at this scale's tolerance.
+        self.ctx.scale_bound();
+        let clip_path = self.set_paint(&props.paint, || outline.bounding_box(), Some(coverage));
+        if let Some(clip_path) = clip_path.as_ref() {
+            self.push_clip_path_inner(clip_path, FillRule::NonZero);
+        }
+        self.ctx.set_fill_rule(convert_fill_rule(FillRule::NonZero));
+        self.ctx.fill_path(&outline);
+        if clip_path.is_some() {
+            self.ctx.pop_clip();
+        }
+    }
+
     pub(super) fn fill_path(&mut self, path: &BezPath, props: DrawProps<'_>, fill_rule: FillRule) {
+        self.fill_path_inner(Cow::Borrowed(path), props, fill_rule);
+    }
+
+    pub(super) fn fill_path_owned(&mut self, path: BezPath, props: DrawProps<'_>, fill_rule: FillRule) {
+        self.fill_path_inner(Cow::Owned(path), props, fill_rule);
+    }
+
+    fn fill_path_inner(&mut self, path: Cow<'_, BezPath>, props: DrawProps<'_>, fill_rule: FillRule) {
+        if self.misses_target(props.transform.transform_rect_bbox(path.control_box())) {
+            return;
+        }
         self.ctx.set_fill_rule(convert_fill_rule(fill_rule));
         self.apply_draw_props(&props);
 
-        if path.elements().len() >= EXACT_ELEMENTS
+        let path = if path.elements().len() >= EXACT_ELEMENTS
             && let Paint::Color(c) = &props.paint
-            && self.fill_exact(path, props.transform, fill_rule, self.solid_color(c.to_rgba().to_rgba8()))
         {
-            return;
-        }
+            let color = self.solid_color(c.to_rgba().to_rgba8());
+            match self.fill_exact_inner(path, props.transform, fill_rule, color) {
+                Ok(()) => return,
+                Err(path) => path,
+            }
+        } else {
+            path
+        };
 
         let clip_path = self.set_paint(&props.paint, || path.bounding_box(), None);
         if let Some(clip_path) = clip_path.as_ref() {
             self.push_clip_path_inner(clip_path, fill_rule);
         }
 
-        self.ctx.fill_path(path);
+        self.ctx.fill_path(&path);
 
         if clip_path.is_some() {
             self.ctx.pop_clip();
@@ -283,6 +628,9 @@ impl Renderer<'_> {
     ) {
         match draw_mode {
             DrawMode::Fill(fill_rule) => {
+                if self.misses_target(props.transform.transform_rect_bbox(rect.abs())) {
+                    return;
+                }
                 self.ctx.set_fill_rule(convert_fill_rule(*fill_rule));
                 self.apply_draw_props(&props);
 
@@ -311,9 +659,16 @@ impl Renderer<'_> {
     }
 
     /// `path` in `color` through `ExactFill` where its parts overlap inside pixels, drawn as an
-    /// image of its coverage; false, with nothing drawn, elsewhere.
+    /// image of its coverage; `Err(path)`, with nothing drawn, elsewhere. An owned path is
+    /// dropped as soon as it has been flattened.
     #[inline(never)]
-    fn fill_exact(&mut self, path: &BezPath, transform: Affine, rule: FillRule, color: AlphaColor<Srgb>) -> bool {
+    fn fill_exact_inner<'p>(
+        &mut self,
+        path: Cow<'p, BezPath>,
+        transform: Affine,
+        rule: FillRule,
+        color: AlphaColor<Srgb>,
+    ) -> Result<(), Cow<'p, BezPath>> {
         let (w, h) = (self.ctx.width(), self.ctx.height());
         let mut lines = Vec::new();
         vello_common::flatten::fill(self.ctx.render_settings().level, path.iter(), transform, &mut lines, &mut Default::default(), RectU16::new(0, 0, w, h));
@@ -322,8 +677,9 @@ impl Renderer<'_> {
         let target = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
         let bounds = transform.transform_rect_bbox(path.control_box()).intersect(target).expand().intersect(target);
         if !bounds.is_finite() || bounds.is_zero_area() || !ExactFill::overlaps_in_pixels(&lines, bounds) {
-            return false;
+            return Err(path);
         }
+        drop(path);
         let (x0, y0) = (bounds.x0 as f32, bounds.y0 as f32);
         for l in &mut lines {
             (l.p0.x, l.p0.y, l.p1.x, l.p1.y) = (l.p0.x - x0, l.p0.y - y0, l.p1.x - x0, l.p1.y - y0);
@@ -350,7 +706,7 @@ impl Renderer<'_> {
             sampler: ImageSampler { quality: ImageQuality::Low, ..Default::default() },
         });
         self.ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(bw), f64::from(bh)));
-        true
+        Ok(())
     }
 
     /// The visible dashes of a stroke with more than `MAX_DASHES` along it, with the stroke set
@@ -537,6 +893,7 @@ impl Renderer<'_> {
             || self.in_type3_glyph
             || self.inside_pattern
             || self.global.aliasing_threshold.is_some()
+            || has_degenerate_subpath(path)
         {
             return false;
         }
@@ -551,7 +908,12 @@ impl Renderer<'_> {
             return true;
         }
         let coverage = spec.dash_coverage(stroke.width);
-        let [r, g, b, a] = self.solid_color(c.to_rgba().to_rgba8()).to_rgba8().to_u8_array().map(|v| f32::from(v) / 255.0);
+        // Keep unquantized components through the f32 accumulation pass and round once at output.
+        let [r, g, b, a] = if self.theme.is_original() && self.shape == 0 {
+            c.to_rgba().components().map(|v| v.clamp(0.0, 1.0))
+        } else {
+            self.solid_color(c.to_rgba().to_rgba8()).to_rgba8().to_u8_array().map(|v| f32::from(v) / 255.0)
+        };
         // As `stroke_path` draws it.
         let (path, stroke) = match path.elements() {
             [PathEl::MoveTo(p0), PathEl::LineTo(p1)] => match segment_outline([*p0, *p1], &stroke) {
@@ -685,8 +1047,13 @@ impl Renderer<'_> {
                 match paper {
                     Some(p) => {
                         for (i, dst) in out.iter_mut().enumerate() {
-                            let rest = 1.0 - cells.alpha[at(i)];
-                            *dst = [byte(r[at(i)] * 255.0 + p[0] * rest), byte(g[at(i)] * 255.0 + p[1] * rest), byte(b[at(i)] * 255.0 + p[2] * rest), 255];
+                            let a = cells.alpha[at(i)];
+                            if a == 0.0 {
+                                *dst = [0, 0, 0, 0];
+                            } else {
+                                let rest = 1.0 - a;
+                                *dst = [byte(r[at(i)] * 255.0 + p[0] * rest), byte(g[at(i)] * 255.0 + p[1] * rest), byte(b[at(i)] * 255.0 + p[2] * rest), 255];
+                            }
                         }
                     }
                     None => {
@@ -720,7 +1087,7 @@ impl Renderer<'_> {
             }
         }
         self.global.guard.check_cancelled();
-        pixmap.set_may_have_transparency(paper.is_none());
+        pixmap.set_may_have_transparency(true);
         let blend = self.ctx.blend_mode();
         self.ctx.reset_mask();
         self.ctx.set_blend_mode(peniko::BlendMode::default());
@@ -751,16 +1118,27 @@ pub(crate) struct StrokeSpec {
 
 impl StrokeSpec {
     pub(crate) fn stroke(&self, transform: &Affine) -> kurbo::Stroke {
-        // Best-effort attempt to ensure a line width of at least 1.0, as required by the PDF
-        // specification.
         let min_factor = max_factor(transform);
-        let mut line_width = self.line_width.max(0.01 / min_factor);
-        let transformed_width = line_width * min_factor;
-
-        if transformed_width < self.threshold && self.widen {
-            line_width /= transformed_width;
-            line_width *= self.threshold;
-        }
+        let factor = f64::from(min_factor);
+        // ISO 32000-1 8.4.3.2: a width of zero selects the thinnest line the device can render,
+        // one device pixel; a positive width is used exact in user space, with no minimum.
+        let (line_width, transformed_width) = if self.line_width.is_finite() && self.line_width > 0.0 {
+            let width = f64::from(self.line_width);
+            (width, width * factor)
+        } else {
+            // Width zero (and invalid negative or non-finite widths) is a hairline: one device
+            // pixel, or the text threshold, when a device scale is defined.
+            let device_width = if self.widen && self.threshold.is_finite() && self.threshold > 0.0 {
+                f64::from(self.threshold)
+            } else {
+                0.01
+            };
+            if factor.is_finite() && factor > 0.0 {
+                (device_width / factor, device_width)
+            } else {
+                (0.01, 0.0)
+            }
+        };
 
         // At a device width of at most one pixel, round caps and joins are indistinguishable
         // from square caps and bevel joins, which are much cheaper to construct.
@@ -775,7 +1153,7 @@ impl StrokeSpec {
         };
 
         kurbo::Stroke {
-            width: line_width as f64,
+            width: line_width,
             join,
             miter_limit: self.miter_limit as f64,
             start_cap: cap,

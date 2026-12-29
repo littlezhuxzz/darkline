@@ -1,7 +1,7 @@
 mod image;
 mod mask;
 
-pub(crate) use image::{DecodedImage, decode_image};
+pub(crate) use image::{DecodedImage, DecodedImageWindow, decode_image, decode_image_window};
 pub use image::ImageRows;
 pub(crate) use mask::{DecodedMask, decode_mask};
 
@@ -26,10 +26,10 @@ struct DecodeContext<'a> {
     decode_arr: SmallVec<[(f32, f32); 4]>,
 }
 
-fn decode_context<'a>(
-    obj: &ImageXObject<'a>,
+fn decode_params(
+    obj: &ImageXObject<'_>,
     target_dimension: Option<(u32, u32)>,
-) -> Option<DecodeContext<'a>> {
+) -> (ImageDecodeParams, Option<u8>) {
     let dict = obj.stream.dict();
     let dict_bpc = dict
         .get::<u8>(BPC)
@@ -37,7 +37,7 @@ fn decode_context<'a>(
     let color_space = &obj.color_space;
     let is_indexed = color_space.as_ref().is_some_and(|cs| cs.is_indexed());
 
-    let decode_params = ImageDecodeParams {
+    let params = ImageDecodeParams {
         is_indexed,
         bpc: dict_bpc,
         num_components: color_space.as_ref().map(|c| c.num_components()),
@@ -45,20 +45,52 @@ fn decode_context<'a>(
         width: obj.width(),
         height: obj.height(),
     };
+    (params, dict_bpc)
+}
 
+fn decode_context<'a>(
+    obj: &ImageXObject<'a>,
+    target_dimension: Option<(u32, u32)>,
+) -> Option<DecodeContext<'a>> {
+    let (params, dict_bpc) = decode_params(obj, target_dimension);
     let decoded = obj
         .stream
-        .decoded_image(&decode_params)
+        .decoded_image(&params)
         .map_err(|_| (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure))
         .ok()?;
 
     context_for_data(obj, decoded, dict_bpc)
 }
 
+fn decode_context_window<'a>(
+    obj: &ImageXObject<'a>,
+    target_dimension: Option<(u32, u32)>,
+    window: [u32; 4],
+) -> Option<(DecodeContext<'a>, (u32, u32), Option<(u32, u32)>)> {
+    let (params, dict_bpc) = decode_params(obj, target_dimension);
+    let windowed = obj
+        .stream
+        .decoded_image_window(&params, window)
+        .map_err(|_| (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure))
+        .ok()?;
+
+    let ctx = context_for_data_with_full(obj, windowed.result, dict_bpc, windowed.full_size)?;
+    Some((ctx, windowed.origin, windowed.full_size))
+}
+
 fn context_for_data<'a>(
     obj: &ImageXObject<'a>,
     decoded: FilterResult<'a>,
     dict_bpc: Option<u8>,
+) -> Option<DecodeContext<'a>> {
+    context_for_data_with_full(obj, decoded, dict_bpc, None)
+}
+
+fn context_for_data_with_full<'a>(
+    obj: &ImageXObject<'a>,
+    decoded: FilterResult<'a>,
+    dict_bpc: Option<u8>,
+    full_size: Option<(u32, u32)>,
 ) -> Option<DecodeContext<'a>> {
     let dict = obj.stream.dict();
     let color_space = obj.color_space.clone();
@@ -68,8 +100,9 @@ fn context_for_data<'a>(
         .image_data
         .as_ref()
         .map(|d| {
-            scale_x = obj.width() as f32 / d.width as f32;
-            scale_y = obj.height() as f32 / d.height as f32;
+            let (fw, fh) = full_size.unwrap_or((d.width, d.height));
+            scale_x = obj.width() as f32 / fw as f32;
+            scale_y = obj.height() as f32 / fh as f32;
 
             (d.width, d.height)
         })
@@ -282,19 +315,37 @@ fn decode_u8_samples(
 
             Some(buf)
         }
-        16 => Some(
-            data.as_chunks::<2>()
-                .0
-                .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    decode_component(
-                        u16::from_be_bytes([value[0], value[1]]) as u32,
-                        index % num_components,
-                    )
-                })
-                .collect::<Option<Vec<_>>>()?,
-        ),
+        16 => {
+            let samples = data.as_chunks::<2>().0;
+            if samples.is_empty() {
+                return Some(Vec::new());
+            }
+            let needed = num_components.min(samples.len());
+            if decode.len() < needed || (indexed_hival.is_none() && ranges.len() < needed) {
+                return None;
+            }
+            // Patched: 65535 = 255 * 257, so `(v + 128) / 257` matches
+            // `(v as f32 / 65535.0 * 255.0 + 0.5) as u8` for all 65,536 u16 values.
+            let is_unit_identity = indexed_hival.is_none()
+                && (0..needed)
+                    .all(|c| decode[c] == (0.0, 1.0) && ranges[c] == (0.0, 1.0));
+            if is_unit_identity {
+                let mut buf = Vec::with_capacity(samples.len());
+                for &v in samples {
+                    let s = u32::from(u16::from_be_bytes(v));
+                    buf.push(((s + 128) / 257) as u8);
+                }
+                Some(buf)
+            } else {
+                let mut buf = Vec::with_capacity(samples.len());
+                for pixel in samples.chunks(num_components) {
+                    for (c, &v) in pixel.iter().enumerate() {
+                        buf.push(decode_component(u32::from(u16::from_be_bytes(v)), c)?);
+                    }
+                }
+                Some(buf)
+            }
+        }
         _ => None,
     }
 }

@@ -1,6 +1,7 @@
 //! Outline (bookmarks), links within the document, and destinations.
 
-use super::strings::{decode_text_lines, decode_text_string, pdf_date};
+use super::strings::{decode_text_lines, decode_text_raw, decode_text_string, pdf_date};
+use crate::DestPlace;
 use crate::gotor::{FileSpec, RemoteDest};
 use crate::layers::{LayerId, OcgStateOp, SetOcgStateAction};
 use crate::outline::{LinkTarget, OutlineItem, PageAnnot, PageLink};
@@ -171,6 +172,8 @@ pub(crate) fn annots(pdf: &Pdf, page: usize, vis: &OcgVisibility) -> Vec<PageAnn
             [c, m, y, k] => Some([(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)]),
             _ => None,
         });
+        let is_measurement = a.get::<Object<'_>>(b"ReaderMeasure").is_some_and(|o| !matches!(o, Object::Null(_)))
+            || a.get::<Name<'_>>(b"IT").is_some_and(|n| matches!(n.as_str(), "LineDimension" | "PolyLineDimension" | "PolygonDimension" | "CountDimension"));
         let mut annot = PageAnnot {
             subtype,
             index,
@@ -185,6 +188,7 @@ pub(crate) fn annots(pdf: &Pdf, page: usize, vis: &OcgVisibility) -> Vec<PageAnn
             color,
             reply_to,
             state: text(b"State"),
+            is_measurement,
         };
         if annot.text_mark() {
             let q: Vec<f64> = a.get::<Array<'_>>(b"QuadPoints").map(|q| q.iter::<f64>().collect()).unwrap_or_default();
@@ -227,11 +231,12 @@ pub(crate) fn links(pdf: &Pdf, page: usize, pages: &PageRefs, vis: &OcgVisibilit
         let own = decoded.first().cloned();
         let mut next = if decoded.len() > 1 { decoded[1..].to_vec() } else { Vec::new() };
         // A 3D view, navigation action, media action, /Dest, or fallback /Next target.
-        let target = match (go_to_3d_view(&ctx, &a), own, media, destination(&ctx, &a)) {
+        let dest = destination(&ctx, &a);
+        let target = match (go_to_3d_view(&ctx, &a), own, media, dest) {
             (Some(view), _, _, _) => view,
             (None, Some(target), _, _) => target,
             (None, None, Some(action), _) => LinkTarget::Media(Box::new(action)),
-            (None, None, None, Some((Some(page), top))) => LinkTarget::Page { page, top },
+            (None, None, None, Some(Dest { page: Some(page), top, .. })) => LinkTarget::Page { page, top },
             (None, None, None, _) if !next.is_empty() => next.remove(0),
             _ => continue,
         };
@@ -239,7 +244,12 @@ pub(crate) fn links(pdf: &Pdf, page: usize, pages: &PageRefs, vis: &OcgVisibilit
         let pts = [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])].map(|(x, y)| tr * kurbo::Point::new(x, y));
         let (xs, ys) = (pts.map(|p| p.x as f32), pts.map(|p| p.y as f32));
         let rect = [xs.iter().copied().fold(f32::MAX, f32::min), ys.iter().copied().fold(f32::MAX, f32::min), xs.iter().copied().fold(f32::MIN, f32::max), ys.iter().copied().fold(f32::MIN, f32::max)];
-        out.push(PageLink { rect, target, next });
+        // A place in the `/Next` chain has only its top.
+        let place = match (&target, dest) {
+            (LinkTarget::Page { page, top }, Some(d)) if d.page == Some(*page) && d.top == *top => d.place,
+            _ => DestPlace::default(),
+        };
+        out.push(PageLink { rect, target, next, place });
     }
     out
 }
@@ -282,7 +292,7 @@ pub(crate) fn widget_actions(pdf: &Pdf, page: usize, annot_obj: u32, pages: &Pag
 pub(crate) fn resolve_named(pdf: &Pdf, name: &str, pages: &PageRefs) -> Option<(usize, Option<f32>)> {
     let ctx = context(pdf, pages)?;
     let dest = named(&ctx, name.as_bytes())?;
-    let (page, top) = resolve(&ctx, dest, 0)?;
+    let Dest { page, top, .. } = resolve(&ctx, dest, 0)?;
     page.map(|page| (page, top))
 }
 
@@ -314,7 +324,7 @@ fn action_target(ctx: &Ctx<'_>, action: &Dict<'_>) -> Option<LinkTarget> {
     match action.get::<Name<'_>>(b"S")?.as_str() {
         "URI" => action.get::<PdfString<'_>>(b"URI").map(|u| LinkTarget::Uri(String::from_utf8_lossy(u.as_bytes()).into_owned())),
         "GoTo" => match resolve(ctx, action.get::<Object<'_>>(b"D")?, 0)? {
-            (Some(page), top) => Some(LinkTarget::Page { page, top }),
+            Dest { page: Some(page), top, .. } => Some(LinkTarget::Page { page, top }),
             _ => None,
         },
         "GoToR" => Some(goto_r(action)),
@@ -655,7 +665,7 @@ fn children<'a>(ctx: &mut Ctx<'a>, parent: &Dict<'a>, depth: usize) -> Vec<Outli
         // The item's own action when it isn't a destination (a SetOCGState); its destination,
         // else a GoTo its action's `/Next` chain still has.
         let own = action.as_ref().filter(|a| a.get::<Name<'_>>(b"S").is_some_and(|s| s.as_str() == "SetOCGState")).and_then(|a| action_target(ctx, a));
-        let (page, top) = destination(ctx, &item).or_else(|| action.as_ref().and_then(|a| next_goto(ctx, a, 0))).unwrap_or((None, None));
+        let Dest { page, top, .. } = destination(ctx, &item).or_else(|| action.as_ref().and_then(|a| next_goto(ctx, a, 0))).unwrap_or_default();
         let kids = children(ctx, &item, depth + 1);
         let open = item.get::<i64>(b"Count").is_some_and(|n| n > 0);
         out.push(OutlineItem { title, page, top, open, action: own, children: kids });
@@ -664,7 +674,15 @@ fn children<'a>(ctx: &mut Ctx<'a>, parent: &Dict<'a>, depth: usize) -> Vec<Outli
     out
 }
 
-fn destination(ctx: &Ctx<'_>, item: &Dict<'_>) -> Option<(Option<usize>, Option<f32>)> {
+/// A destination in this document, in page space.
+#[derive(Clone, Copy, Default)]
+struct Dest {
+    page: Option<usize>,
+    top: Option<f32>,
+    place: DestPlace,
+}
+
+fn destination(ctx: &Ctx<'_>, item: &Dict<'_>) -> Option<Dest> {
     if let Some(d) = item.get::<Object<'_>>(b"Dest") {
         return resolve(ctx, d, 0);
     }
@@ -678,7 +696,7 @@ fn destination(ctx: &Ctx<'_>, item: &Dict<'_>) -> Option<(Option<usize>, Option<
 
 /// The first `GoTo` in an action's `/Next` chain: a `SetOCGState` item that also moves the view
 /// keeps its page when the layers change.
-fn next_goto(ctx: &Ctx<'_>, action: &Dict<'_>, depth: usize) -> Option<(Option<usize>, Option<f32>)> {
+fn next_goto(ctx: &Ctx<'_>, action: &Dict<'_>, depth: usize) -> Option<Dest> {
     if depth >= 16 {
         return None;
     }
@@ -701,7 +719,7 @@ fn next_goto(ctx: &Ctx<'_>, action: &Dict<'_>, depth: usize) -> Option<(Option<u
     None
 }
 
-fn resolve(ctx: &Ctx<'_>, dest: Object<'_>, depth: u8) -> Option<(Option<usize>, Option<f32>)> {
+fn resolve(ctx: &Ctx<'_>, dest: Object<'_>, depth: u8) -> Option<Dest> {
     if depth > 4 {
         return None;
     }
@@ -714,7 +732,7 @@ fn resolve(ctx: &Ctx<'_>, dest: Object<'_>, depth: u8) -> Option<(Option<usize>,
     }
 }
 
-fn explicit(ctx: &Ctx<'_>, a: &Array<'_>) -> (Option<usize>, Option<f32>) {
+fn explicit(ctx: &Ctx<'_>, a: &Array<'_>) -> Dest {
     let mut it = a.raw_iter();
     let page = match it.next() {
         Some(MaybeRef::Ref(r)) => ctx.page_of(r),
@@ -725,7 +743,8 @@ fn explicit(ctx: &Ctx<'_>, a: &Array<'_>) -> (Option<usize>, Option<f32>) {
     let mut flex = a.flex_iter();
     let _ = flex.next::<Object<'_>>();
     let kind = flex.next::<Name<'_>>();
-    // The view's top-left corner in user space (a null left counts as 0).
+    // The view's top-left corner in user space (a null left counts as 0 for the top).
+    let mut far = None;
     let corner = match kind.as_ref().map(|n| n.as_str()) {
         Some("XYZ") => {
             let left = flex.next::<f32>();
@@ -734,23 +753,30 @@ fn explicit(ctx: &Ctx<'_>, a: &Array<'_>) -> (Option<usize>, Option<f32>) {
         Some("FitH") | Some("FitBH") => flex.next::<f32>().map(|t| (None, t)),
         Some("FitR") => {
             let left = flex.next::<f32>();
-            let _b = flex.next::<f32>();
-            let _r = flex.next::<f32>();
+            let bottom = flex.next::<f32>();
+            let right = flex.next::<f32>();
+            far = right.zip(bottom);
             flex.next::<f32>().map(|t| (left, t))
         }
         _ => None,
     };
     // PDF user space (y up) to page space (y down, rotated, cropped): on a page turned a
     // quarter, the top comes from the corner's x.
+    let mut place = DestPlace::default();
     let top = match (page, corner) {
         (Some(p), Some((l, t))) => ctx.pdf.pages().get(p).map(|page| {
             let tr = page.initial_transform(true).to_kurbo();
             let pt = tr * kurbo::Point::new(l.unwrap_or(0.0) as f64, t as f64);
+            place.left = l.map(|_| pt.x as f32);
+            if let (Some(_), Some((right, bottom))) = (l, far) {
+                let end = tr * kurbo::Point::new(right as f64, bottom as f64);
+                place.area = Some([pt.x.min(end.x), pt.y.min(end.y), pt.x.max(end.x), pt.y.max(end.y)].map(|v| v as f32));
+            }
             pt.y.max(0.0) as f32
         }),
         _ => None,
     };
-    (page, top)
+    Dest { page, top, place }
 }
 
 fn named<'a>(ctx: &Ctx<'a>, name: &[u8]) -> Option<Object<'a>> {
@@ -830,5 +856,315 @@ fn name_tree<'a>(ctx: &Ctx<'a>, dict: &Dict<'a>, id: Option<ObjRef>, key: &[u8],
             .iter()
             .filter(|(l, _, _)| l.as_ref().is_none_or(|(lo, hi)| key >= lo.as_slice() && key <= hi.as_slice()))
             .find_map(|(_, kid, id)| name_tree(ctx, kid, *id, key, depth + 1)),
+    }
+}
+
+/// Maximum raw bytes read from a `/PageLabels` `/P` prefix before decoding (guards against
+/// multi-megabyte prefix strings in untrusted PDFs).
+const MAX_PREFIX_BYTES: usize = 512;
+
+/// One entry in the catalog's `/PageLabels` number tree (ISO 32000-1 §12.4.2).
+#[derive(Clone, Debug)]
+pub(crate) struct PageLabelRange {
+    start_page: usize,
+    style: PageLabelStyle,
+    prefix: String,
+    start_num: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PageLabelStyle {
+    Decimal,
+    UpperRoman,
+    LowerRoman,
+    UpperAlpha,
+    LowerAlpha,
+    None,
+}
+
+struct PageLabelWalk {
+    seen_nodes: HashSet<Walked>,
+    seen_node_refs: HashSet<ObjRef>,
+    seen_array_refs: HashSet<ObjRef>,
+    key_cache: HashMap<ObjRef, Option<usize>>,
+    style_cache: HashMap<ObjRef, PageLabelStyle>,
+    start_cache: HashMap<ObjRef, u32>,
+    prefix_cache: HashMap<ObjRef, String>,
+    dict_cache: HashMap<ObjRef, Option<(PageLabelStyle, String, u32)>>,
+    budget: usize,
+    out: std::collections::BTreeMap<usize, PageLabelRange>,
+}
+
+/// Read the catalog's `/PageLabels` number tree once, sorted by 0-based `start_page`.
+pub(crate) fn read_page_labels(pdf: &Pdf) -> Vec<PageLabelRange> {
+    let Some(root) = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()) else { return Vec::new() };
+    let mut walk = PageLabelWalk {
+        seen_nodes: HashSet::new(),
+        seen_node_refs: HashSet::new(),
+        seen_array_refs: HashSet::new(),
+        key_cache: HashMap::new(),
+        style_cache: HashMap::new(),
+        start_cache: HashMap::new(),
+        prefix_cache: HashMap::new(),
+        dict_cache: HashMap::new(),
+        budget: 0,
+        out: std::collections::BTreeMap::new(),
+    };
+    let tree = match root.get_raw::<Dict<'_>>(b"PageLabels") {
+        Some(MaybeRef::Ref(r)) => {
+            walk.seen_node_refs.insert(r);
+            pdf.xref().get::<Dict<'_>>(r.into())
+        }
+        Some(MaybeRef::NotRef(d)) => Some(d),
+        None => None,
+    };
+    let Some(tree) = tree else { return Vec::new() };
+    walk_page_labels(pdf, &tree, 0, &mut walk);
+    walk.out.into_values().collect()
+}
+
+fn decode_label_prefix(raw: &[u8]) -> String {
+    let cap = raw.len().min(MAX_PREFIX_BYTES);
+    let bounded = if cap >= 2 && matches!(&raw[..2], [0xFE, 0xFF] | [0xFF, 0xFE]) {
+        // Keep an even byte count after the 2-byte UTF-16 BOM so code units aren't split.
+        &raw[..(cap & !1)]
+    } else if raw.starts_with(&[0xEF, 0xBB, 0xBF]) && cap < raw.len() {
+        // Don't split a UTF-8 scalar value at the byte cap.
+        let mut end = cap;
+        while end > 3 && (raw[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        &raw[..cap]
+    };
+    // Use `decode_text_raw` rather than `decode_text_string` so intentional trailing/internal
+    // spaces in `/P` (e.g. `(Chapter )` -> `"Chapter 1"`) are preserved while control, bidi and
+    // zero-width characters are still stripped.
+    decode_text_raw(bounded)
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(*c as u32, 0x061C | 0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFEFF))
+        .take(64)
+        .collect()
+}
+
+fn read_label_prefix(pdf: &Pdf, d: &Dict<'_>, cache: &mut HashMap<ObjRef, String>) -> String {
+    match d.get_raw::<PdfString<'_>>(b"P") {
+        Some(MaybeRef::Ref(r)) => {
+            if let Some(cached) = cache.get(&r) {
+                return cached.clone();
+            }
+            let decoded = pdf.xref().get::<PdfString<'_>>(r.into()).map(|s| decode_label_prefix(s.as_bytes())).unwrap_or_default();
+            if cache.len() < MAX_ITEMS {
+                cache.insert(r, decoded.clone());
+            }
+            decoded
+        }
+        Some(MaybeRef::NotRef(s)) => decode_label_prefix(s.as_bytes()),
+        None => String::new(),
+    }
+}
+
+fn parse_label_style(name: Option<&str>) -> PageLabelStyle {
+    match name {
+        Some("D") => PageLabelStyle::Decimal,
+        Some("R") => PageLabelStyle::UpperRoman,
+        Some("r") => PageLabelStyle::LowerRoman,
+        Some("A") => PageLabelStyle::UpperAlpha,
+        Some("a") => PageLabelStyle::LowerAlpha,
+        _ => PageLabelStyle::None,
+    }
+}
+
+fn read_label_style(pdf: &Pdf, d: &Dict<'_>, cache: &mut HashMap<ObjRef, PageLabelStyle>) -> PageLabelStyle {
+    match d.get_raw::<Name<'_>>(b"S") {
+        Some(MaybeRef::Ref(r)) => {
+            if let Some(&cached) = cache.get(&r) {
+                return cached;
+            }
+            let style = parse_label_style(pdf.xref().get::<Name<'_>>(r.into()).as_ref().map(|s| s.as_str()));
+            if cache.len() < MAX_ITEMS {
+                cache.insert(r, style);
+            }
+            style
+        }
+        Some(MaybeRef::NotRef(s)) => parse_label_style(Some(s.as_str())),
+        None => PageLabelStyle::None,
+    }
+}
+
+fn read_label_start(pdf: &Pdf, d: &Dict<'_>, cache: &mut HashMap<ObjRef, u32>) -> u32 {
+    match d.get_raw::<i64>(b"St") {
+        Some(MaybeRef::Ref(r)) => {
+            if let Some(&cached) = cache.get(&r) {
+                return cached;
+            }
+            let start = pdf.xref().get::<i64>(r.into()).unwrap_or(1).clamp(1, 1_000_000_000) as u32;
+            if cache.len() < MAX_ITEMS {
+                cache.insert(r, start);
+            }
+            start
+        }
+        Some(MaybeRef::NotRef(n)) => n.clamp(1, 1_000_000_000) as u32,
+        None => 1,
+    }
+}
+
+fn parse_label_dict(pdf: &Pdf, d: &Dict<'_>, walk: &mut PageLabelWalk) -> (PageLabelStyle, String, u32) {
+    let style = read_label_style(pdf, d, &mut walk.style_cache);
+    let prefix = read_label_prefix(pdf, d, &mut walk.prefix_cache);
+    let start_num = read_label_start(pdf, d, &mut walk.start_cache);
+    (style, prefix, start_num)
+}
+
+fn parse_label_key(obj: Option<Object<'_>>) -> Option<usize> {
+    let Object::Number(n) = obj? else { return None };
+    let f = n.as_f64();
+    (f.is_finite() && f >= 0.0 && f <= u32::MAX as f64).then(|| f.trunc() as usize)
+}
+
+fn get_unique_array<'a>(pdf: &'a Pdf, node: &Dict<'a>, key: &[u8], seen_array_refs: &mut HashSet<ObjRef>) -> Option<Array<'a>> {
+    match node.get_raw::<Array<'a>>(key)? {
+        MaybeRef::Ref(r) => {
+            if !seen_array_refs.insert(r) {
+                return None;
+            }
+            pdf.xref().get::<Array<'a>>(r.into())
+        }
+        MaybeRef::NotRef(a) => Some(a),
+    }
+}
+
+fn walk_page_labels<'a>(pdf: &'a Pdf, node: &Dict<'a>, depth: usize, walk: &mut PageLabelWalk) {
+    if depth > 64 || walk.budget >= MAX_ITEMS {
+        return;
+    }
+    walk.budget += 1;
+    // Key visited nodes by byte slice identity (like `walk_next`) so direct inline `/Kids`
+    // dictionaries don't collide on their enclosing object's id.
+    if !walk.seen_nodes.insert(identity(node)) {
+        return;
+    }
+    if let Some(nums) = get_unique_array(pdf, node, b"Nums", &mut walk.seen_array_refs) {
+        let mut it = nums.raw_iter();
+        while let (Some(k_raw), Some(v_raw)) = (it.next(), it.next()) {
+            if walk.budget >= MAX_ITEMS {
+                return;
+            }
+            walk.budget += 1;
+            let start_page = match k_raw {
+                MaybeRef::Ref(r) => {
+                    if let Some(&cached) = walk.key_cache.get(&r) {
+                        cached
+                    } else {
+                        let parsed = parse_label_key(pdf.xref().get::<Object<'_>>(r.into()));
+                        if walk.key_cache.len() < MAX_ITEMS {
+                            walk.key_cache.insert(r, parsed);
+                        }
+                        parsed
+                    }
+                }
+                MaybeRef::NotRef(o) => parse_label_key(Some(o)),
+            };
+            let Some(start_page) = start_page else { continue };
+            let parsed = match v_raw {
+                MaybeRef::Ref(r) => {
+                    if let Some(cached) = walk.dict_cache.get(&r) {
+                        cached.clone()
+                    } else {
+                        let entry = pdf.xref().get::<Dict<'_>>(r.into()).map(|d| parse_label_dict(pdf, &d, walk));
+                        if walk.dict_cache.len() < MAX_ITEMS {
+                            walk.dict_cache.insert(r, entry.clone());
+                        }
+                        entry
+                    }
+                }
+                MaybeRef::NotRef(Object::Dict(d)) => Some(parse_label_dict(pdf, &d, walk)),
+                _ => None,
+            };
+            let Some((style, prefix, start_num)) = parsed else { continue };
+            walk.out.insert(start_page, PageLabelRange { start_page, style, prefix, start_num });
+        }
+    }
+    if let Some(kids) = get_unique_array(pdf, node, b"Kids", &mut walk.seen_array_refs) {
+        for item in kids.raw_iter() {
+            if walk.budget >= MAX_ITEMS {
+                return;
+            }
+            // Charge every `/Kids` entry against the global budget before resolving references.
+            walk.budget += 1;
+            let kid = match item {
+                MaybeRef::Ref(r) => {
+                    if !walk.seen_node_refs.insert(r) {
+                        continue;
+                    }
+                    pdf.xref().get::<Dict<'_>>(r.into())
+                }
+                MaybeRef::NotRef(Object::Dict(d)) => Some(d),
+                _ => None,
+            };
+            if let Some(kid) = kid {
+                walk_page_labels(pdf, &kid, depth + 1, walk);
+            }
+        }
+    }
+}
+
+/// Format page `page`'s label from sorted `/PageLabels` ranges, or `None` when none applies or
+/// the label is empty.
+pub(crate) fn format_page_label(ranges: &[PageLabelRange], page: usize) -> Option<String> {
+    let idx = ranges.partition_point(|r| r.start_page <= page).checked_sub(1)?;
+    let r = &ranges[idx];
+    let n = u64::from(r.start_num).saturating_add((page - r.start_page) as u64);
+    let mut s = r.prefix.clone();
+    match r.style {
+        PageLabelStyle::Decimal => s.push_str(&n.to_string()),
+        PageLabelStyle::UpperRoman => push_roman(&mut s, n, false),
+        PageLabelStyle::LowerRoman => push_roman(&mut s, n, true),
+        PageLabelStyle::UpperAlpha => push_alpha(&mut s, n, b'A'),
+        PageLabelStyle::LowerAlpha => push_alpha(&mut s, n, b'a'),
+        PageLabelStyle::None => {}
+    }
+    (!s.trim().is_empty()).then_some(s)
+}
+
+fn push_roman(out: &mut String, mut n: u64, lower: bool) {
+    // Cap Roman conversion at 3999 so a huge `/St` can never allocate unbounded "MMMM..." runs.
+    if n == 0 || n > 3999 {
+        out.push_str(&n.to_string());
+        return;
+    }
+    const UPPER: [(u64, &str); 13] = [
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ];
+    const LOWER: [(u64, &str); 13] = [
+        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
+        (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
+        (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+    ];
+    for (val, sym) in if lower { LOWER } else { UPPER } {
+        while n >= val {
+            out.push_str(sym);
+            n -= val;
+        }
+    }
+}
+
+fn push_alpha(out: &mut String, n: u64, base: u8) {
+    // ISO 32000-1 Table 159: A..Z for 1..26, AA..ZZ for 27..52, etc. Cap repeats at 26.
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let repeat = (n - 1) / 26 + 1;
+    if repeat > 26 {
+        out.push_str(&n.to_string());
+        return;
+    }
+    let ch = (base + ((n - 1) % 26) as u8) as char;
+    for _ in 0..repeat as usize {
+        out.push(ch);
     }
 }

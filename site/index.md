@@ -1,6 +1,6 @@
 # Darkline
 
-A free, open source (MIT / Apache-2.0) PDF viewer, editor, CLI, and MCP server for macOS, Windows, Linux, and the web, by Anomaly. Edit text directly in the content stream, mark up, fill and author forms, sign, permanently redact, run 100% offline OCR, compare revisions, and export to Markdown, Word, and Excel. Everything Darkline does is also a `darkline` CLI command (80 commands) and available to agents through `darkline mcp`. No account, no uploads, no ads, and no built-in AI features.
+A free, open source (MIT / Apache-2.0) PDF viewer, editor, CLI, and MCP server for macOS, Windows, Linux, and the web, by Anomaly. Edit, move, reflow and delete existing text, images and tables directly in the content stream on desktop and in the browser, mark up, fill and author forms, sign, permanently redact, run 100% offline OCR, measure calibrated drawings, compare and overlay revisions, replace pages while keeping markups, and export to Markdown, Word, and Excel. Everything Darkline does is also a `darkline` CLI command (91 commands) and available to agents through `darkline mcp`. No account, no uploads, no ads, and no built-in AI features.
 
 Source on GitHub: https://github.com/anomalyco/darkline
 
@@ -43,6 +43,7 @@ Installs the app and the `darkline` CLI, checked against the release's SHA-256 c
 - Home: %SITE_URL%/
 <!--app-->
 - Browser app: %SITE_URL%/app/
+- Browser app with a tool ready for the next PDF opened: %SITE_URL%/app/?tool=merge (also split, compress, sign, redact, edit, pdf-to-word, pdf-to-excel, images-to-pdf, export-images, flatten, metadata, encrypt, booklet, watermark, pdfa, check-redaction)
 <!--/app-->
 - Complete feature hub: %SITE_URL%/features/
 - In-place PDF editing: %SITE_URL%/edit-pdf/
@@ -50,6 +51,14 @@ Installs the app and the `darkline` CLI, checked against the release's SHA-256 c
 - Offline on-device OCR: %SITE_URL%/ocr-pdf/
 - Headless CLI & MCP server: %SITE_URL%/cli-mcp/
 - Local-first security architecture: %SITE_URL%/security/
+- Merge PDF: %SITE_URL%/merge-pdf/
+- Split PDF: %SITE_URL%/split-pdf/
+- Reduce PDF file size: %SITE_URL%/compress-pdf/
+- Sign PDF: %SITE_URL%/sign-pdf/
+- PDF to Word: %SITE_URL%/pdf-to-word/
+- PDF to Excel: %SITE_URL%/pdf-to-excel/
+- Check a redaction: %SITE_URL%/check-redaction/
+- Compare PDF revisions: %SITE_URL%/compare-pdf/
 - Privacy policy: %SITE_URL%/privacy/
 
 ## Machine-Readable & Source

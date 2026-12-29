@@ -41,6 +41,109 @@ pub(crate) fn mapped_data(map: memmap2::Mmap, _file: std::fs::File) -> PdfData {
     data
 }
 
+/// A name or string value from a dictionary, decoded as text.
+fn measure_text(d: &hayro_interpret::hayro_syntax::object::Dict<'_>, key: &[u8]) -> Option<String> {
+    use hayro_interpret::hayro_syntax::object::Object;
+    match d.get::<Object<'_>>(key)? {
+        Object::String(s) => Some(strings::decode_text_string(s.as_bytes())),
+        Object::Name(n) => Some(n.as_str().to_string()),
+        _ => None,
+    }
+}
+
+/// The first format dictionary of a measure key: an array's first entry or a direct dictionary.
+fn measure_format<'a>(d: &hayro_interpret::hayro_syntax::object::Dict<'a>, key: &[u8]) -> Option<hayro_interpret::hayro_syntax::object::Dict<'a>> {
+    use hayro_interpret::hayro_syntax::object::{Object, dict_or_stream};
+    let obj = d.get::<Object<'a>>(key)?;
+    match obj {
+        Object::Array(a) => {
+            let first = a.iter::<Object<'a>>().next()?;
+            let (dict, _) = dict_or_stream(&first)?;
+            Some(dict.clone())
+        }
+        other => {
+            let (dict, _) = dict_or_stream(&other)?;
+            Some(dict.clone())
+        }
+    }
+}
+
+fn measure_unit(s: &str) -> Option<crate::measure::Unit> {
+    use crate::measure::Unit;
+    let t = s.trim();
+    if let Some(u) = Unit::parse(t) {
+        return Some(u);
+    }
+    for suffix in ["^2", "^3", "\u{00b2}", "\u{00b3}"] {
+        if let Some(base) = t.strip_suffix(suffix)
+            && let Some(u) = Unit::parse(base)
+        {
+            return Some(u);
+        }
+    }
+    None
+}
+
+/// Read a rectilinear measure dictionary the same way `reader-ops`'s editor does.
+fn parse_measure_dict(d: &hayro_interpret::hayro_syntax::object::Dict<'_>) -> Option<crate::measure::Scale> {
+    use crate::measure::{PRESETS, Scale};
+    use hayro_interpret::hayro_syntax::object::Object;
+    if let Some(sub) = d.get::<Object<'_>>(b"Subtype") {
+        match sub {
+            Object::Null(_) => {}
+            Object::Name(n) if n.as_str() == "RL" => {}
+            _ => return None,
+        }
+    }
+    let ratio = measure_text(d, b"R").filter(|s| !s.is_empty());
+    let parsed = (|| -> Option<Scale> {
+        // Only /X converts from default user space (pt); /D is relative to /X (ISO 32000-1 Table 262).
+        let nf = measure_format(d, b"X")?;
+        let reader_c = measure_text(d, b"ReaderScale")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let field_c = match nf.get::<Object<'_>>(b"C") {
+            Some(Object::Number(n)) => Some(n.as_f64()),
+            Some(Object::Null(_)) | None => None,
+            Some(_) => Some(f64::NAN),
+        };
+        let c = match (reader_c, field_c) {
+            (Some(r), Some(cf)) if cf.is_finite() && cf > 0.0 && (r - cf).abs() <= 1e-5 * cf.abs().max(1.0) => r,
+            (_, Some(cf)) if cf.is_finite() && cf > 0.0 => cf,
+            (Some(r), None) => r,
+            _ => return None,
+        };
+        if !c.is_finite() || c <= 0.0 {
+            return None;
+        }
+        let unit_text = measure_text(d, b"ReaderUnit").or_else(|| measure_text(&nf, b"U"))?;
+        let unit = measure_unit(&unit_text)?;
+        let ratio_label = ratio
+            .clone()
+            .or_else(|| PRESETS.iter().find(|p| p.unit == unit && (p.units_per_pt - c).abs() <= p.units_per_pt.abs() * 1e-6).map(|p| p.label.to_string()))
+            .unwrap_or_else(|| unit.as_str().to_string());
+        let scale = Scale { units_per_pt: c, unit, ratio_label };
+        scale.is_valid().then_some(scale)
+    })();
+    if parsed.is_some() {
+        return parsed;
+    }
+    let r = ratio?;
+    let scale = Scale::parse_ratio(&r)?;
+    scale.is_valid().then_some(scale)
+}
+
+fn viewport_scale(vp: &hayro_interpret::hayro_syntax::object::Dict<'_>) -> Option<crate::measure::Scale> {
+    use hayro_interpret::hayro_syntax::object::Object;
+    let m = match vp.get::<Object<'_>>(b"Measure")? {
+        Object::Null(_) => return None,
+        Object::Dict(d) => d,
+        Object::Stream(s) => s.dict().clone(),
+        _ => return None,
+    };
+    parse_measure_dict(&m)
+}
+
 pub struct HayroBackend {
     pub(crate) id: u64,
     pub(crate) pdf: Arc<Pdf>,
@@ -55,6 +158,11 @@ pub struct HayroBackend {
     edited: bool,
     /// Each page's object, for destinations (outline, links).
     page_refs: outline::PageRefs,
+    /// The catalog's `/PageLabels` ranges, read on first label lookup.
+    page_labels: OnceLock<Vec<outline::PageLabelRange>>,
+    /// Document metadata and catalog flags, read once: every field comes from the immutable `pdf`
+    /// (edits open a new backend via `with_overlay`), and `has_encrypt_key` scans up to 64 KB.
+    info: OnceLock<DocInfo>,
     /// What the catalog says about scripts, read when it opens: the fast path that keeps a
     /// scriptless document from ever reaching a script engine (`Backend::js_probe`).
     js_probe: JsProbe,
@@ -68,6 +176,16 @@ pub struct HayroBackend {
 fn page_dims(p: &hayro_interpret::hayro_syntax::page::Page<'_>) -> Size {
     let (w, h) = p.render_dimensions();
     Size::new(w, h)
+}
+
+/// A render scale the raster paths can use: any positive finite value. Output size limits are
+/// enforced on the resolved pixel region, not on the points-to-pixels scale.
+fn valid_scale(scale: f64) -> bool {
+    scale.is_finite() && scale > 0.0
+}
+
+fn valid_request_scale(req: &RenderRequest) -> bool {
+    valid_scale(f64::from(req.scale)) && valid_scale(req.scale_f64())
 }
 
 /// The interpreter's settings: hayro's, with the system's fonts for non-embedded CJK fonts
@@ -128,7 +246,7 @@ impl HayroBackend {
         }
         let layers = catalog.map(|catalog| Arc::new(crate::layers::LayerRuntime::new(catalog)));
         LIVE.fetch_add(1, Ordering::Relaxed);
-        Ok(Self { id: NEXT.fetch_add(1, Ordering::Relaxed), pdf, settings, count, sizes: OnceLock::new(), alive: Arc::new(()), edited, page_refs: Default::default(), js_probe, posterless: Default::default(), layers })
+        Ok(Self { id: NEXT.fetch_add(1, Ordering::Relaxed), pdf, settings, count, sizes: OnceLock::new(), alive: Arc::new(()), edited, page_refs: Default::default(), page_labels: OnceLock::new(), info: OnceLock::new(), js_probe, posterless: Default::default(), layers })
     }
 
     fn check(&self, page: usize) -> Result<()> {
@@ -208,6 +326,21 @@ fn catalog_name(pdf: &Pdf, path: &[&[u8]]) -> Option<String> {
         dict = dict.get::<Dict<'_>>(*key)?;
     }
     dict.get::<Name<'_>>(*last).map(|n| n.as_str().to_string())
+}
+
+/// A text string in the catalog, down `path`.
+fn catalog_string(pdf: &Pdf, path: &[&[u8]]) -> Option<String> {
+    use hayro_interpret::hayro_syntax::object::{Dict, Object};
+    let xref = pdf.xref();
+    let mut dict = xref.get::<Dict<'_>>(xref.root_id())?;
+    let (last, within) = path.split_last()?;
+    for key in within {
+        dict = dict.get::<Dict<'_>>(*key)?;
+    }
+    match dict.get::<Object<'_>>(*last)? {
+        Object::String(s) => Some(strings::decode_text_string(s.as_bytes())),
+        _ => None,
+    }
 }
 
 fn has_form(pdf: &Pdf) -> bool {
@@ -326,26 +459,31 @@ impl Backend for HayroBackend {
     }
 
     fn info(&self) -> DocInfo {
-        let m = self.pdf.metadata();
-        let s = |v: &Option<Box<[u8]>>| v.as_deref().map(strings::decode_text_string).filter(|s| !s.is_empty());
-        let date = |d: &Option<hayro_interpret::hayro_syntax::object::DateTime>| d.as_ref().map(strings::format_date);
-        DocInfo {
-            title: s(&m.title),
-            author: s(&m.author),
-            subject: s(&m.subject),
-            keywords: s(&m.keywords),
-            creator: s(&m.creator),
-            producer: s(&m.producer),
-            creation_date: date(&m.creation_date),
-            modification_date: date(&m.modification_date),
-            pdf_version: strings::version(self.pdf.version()),
-            encrypted: has_encrypt_key(self.pdf.data().as_ref()),
-            page_layout: catalog_name(&self.pdf, &[b"PageLayout"]),
-            direction: catalog_name(&self.pdf, &[b"ViewerPreferences", b"Direction"]),
-            page_mode: catalog_name(&self.pdf, &[b"PageMode"]).map(|s| crate::transition::PageMode::from_pdf_name(&s)),
-            non_full_screen_page_mode: catalog_name(&self.pdf, &[b"ViewerPreferences", b"NonFullScreenPageMode"]).map(|s| crate::transition::NonFullScreenPageMode::from_pdf_name(&s)),
-            has_form: has_form(&self.pdf),
-        }
+        self.info
+            .get_or_init(|| {
+                let m = self.pdf.metadata();
+                let s = |v: &Option<Box<[u8]>>| v.as_deref().map(strings::decode_text_string).filter(|s| !s.is_empty());
+                let date = |d: &Option<hayro_interpret::hayro_syntax::object::DateTime>| d.as_ref().map(strings::format_date);
+                DocInfo {
+                    title: s(&m.title),
+                    author: s(&m.author),
+                    subject: s(&m.subject),
+                    keywords: s(&m.keywords),
+                    creator: s(&m.creator),
+                    producer: s(&m.producer),
+                    creation_date: date(&m.creation_date),
+                    modification_date: date(&m.modification_date),
+                    pdf_version: strings::version(self.pdf.version()),
+                    encrypted: has_encrypt_key(self.pdf.data().as_ref()),
+                    page_layout: catalog_name(&self.pdf, &[b"PageLayout"]),
+                    direction: catalog_name(&self.pdf, &[b"ViewerPreferences", b"Direction"]),
+                    page_mode: catalog_name(&self.pdf, &[b"PageMode"]).map(|s| crate::transition::PageMode::from_pdf_name(&s)),
+                    non_full_screen_page_mode: catalog_name(&self.pdf, &[b"ViewerPreferences", b"NonFullScreenPageMode"]).map(|s| crate::transition::NonFullScreenPageMode::from_pdf_name(&s)),
+                    has_form: has_form(&self.pdf),
+                    lang: catalog_string(&self.pdf, &[b"Lang"]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                }
+            })
+            .clone()
     }
 
     fn js_probe(&self) -> JsProbe {
@@ -425,6 +563,21 @@ impl Backend for HayroBackend {
         crate::transition::PagePresentation { transition, duration }
     }
 
+    fn page_scale(&self, page: usize) -> Option<crate::measure::Scale> {
+        use hayro_interpret::hayro_syntax::object::{Array, Dict};
+        self.check(page).ok()?;
+        let p = self.pdf.pages().get(page)?;
+        let vps = p.raw().get::<Array<'_>>(b"VP")?;
+        for vp in vps.iter::<Dict<'_>>() {
+            if measure_text(&vp, b"Name").is_some_and(|n| n == "Page Scale")
+                && let Some(scale) = viewport_scale(&vp)
+            {
+                return Some(scale);
+            }
+        }
+        vps.iter::<Dict<'_>>().find_map(|vp| viewport_scale(&vp))
+    }
+
     fn resolve_named_dest(&self, name: &str) -> Option<(usize, Option<f32>)> {
         outline::resolve_named(&self.pdf, name, &self.page_refs)
     }
@@ -494,12 +647,25 @@ impl Backend for HayroBackend {
         crate::error::contained(ErrorKind::InvalidPdf, "reading the page", || Ok(text::content_styled(self, page)))
     }
 
+    fn hidden_glyphs(&self, page: usize) -> Result<Vec<(crate::backend::HiddenBy, Vec<crate::backend::RawGlyph>)>> {
+        self.check(page)?;
+        crate::error::contained(ErrorKind::InvalidPdf, "reading the page", || Ok(text::hidden_glyphs(self, page)))
+    }
+
     fn structure_headings(&self) -> Vec<crate::backend::StructHeading> {
         structure::headings(&self.pdf)
     }
 
     fn page_headings(&self, page: usize) -> Vec<crate::backend::StructHeading> {
         structure::page_headings(&self.pdf, page)
+    }
+
+    fn page_label(&self, page: usize) -> Option<String> {
+        if page >= self.count {
+            return None;
+        }
+        let ranges = self.page_labels.get_or_init(|| outline::read_page_labels(&self.pdf));
+        outline::format_page_label(ranges, page)
     }
 
     fn rasterizer(&self) -> &dyn Rasterizer {
@@ -537,7 +703,7 @@ impl Backend for HayroBackend {
     }
 
     fn display_list(&self, page: usize, scale: f32, opts: crate::display::ListOptions) -> Option<crate::display::PageList> {
-        if self.check(page).is_err() || !(scale.is_finite() && scale > 0.0 && scale <= 64.0) {
+        if self.check(page).is_err() || !valid_scale(f64::from(scale)) {
             return None;
         }
         // Pages with posterless 3D models draw their cached 3D default view through the CPU
@@ -551,8 +717,8 @@ impl Backend for HayroBackend {
 
     fn render_with_layers(&self, req: &RenderRequest, turn_on: &[crate::layers::LayerId], turn_off: &[crate::layers::LayerId], preserve_rb: bool, cancel: &CancelToken) -> Result<Bitmap> {
         self.check(req.page)?;
-        if !(req.scale.is_finite() && req.scale > 0.0 && req.scale <= 64.0) {
-            return Err(Error::new(ErrorKind::InvalidArgument, format!("scale {} is outside 0..64", req.scale)));
+        if !valid_request_scale(req) {
+            return Err(Error::new(ErrorKind::InvalidArgument, format!("scale {} must be finite and positive", req.scale_f64())));
         }
         let visibility = match &self.layers {
             Some(layers) => layers.compute_override(turn_on, turn_off, preserve_rb),
@@ -569,16 +735,16 @@ impl Backend for HayroBackend {
 impl Rasterizer for HayroBackend {
     fn render(&self, req: &RenderRequest, cancel: &CancelToken) -> Result<Bitmap> {
         self.check(req.page)?;
-        if !(req.scale.is_finite() && req.scale > 0.0 && req.scale <= 64.0) {
-            return Err(Error::new(ErrorKind::InvalidArgument, format!("scale {} is outside 0..64", req.scale)));
+        if !valid_request_scale(req) {
+            return Err(Error::new(ErrorKind::InvalidArgument, format!("scale {} must be finite and positive", req.scale_f64())));
         }
         raster::render(self, req, cancel, None, None)
     }
 
     fn render_into(&self, req: &RenderRequest, pixels: &mut [u8], stride: u32, cancel: &CancelToken) -> Result<Bitmap> {
         self.check(req.page)?;
-        if !(req.scale.is_finite() && req.scale > 0.0 && req.scale <= 64.0) {
-            return Err(Error::new(ErrorKind::InvalidArgument, format!("scale {} is outside 0..64", req.scale)));
+        if !valid_request_scale(req) {
+            return Err(Error::new(ErrorKind::InvalidArgument, format!("scale {} must be finite and positive", req.scale_f64())));
         }
         raster::render(self, req, cancel, Some((pixels, stride)), None)
     }

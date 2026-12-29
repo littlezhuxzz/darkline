@@ -84,6 +84,9 @@ pub struct DocInfo {
     pub non_full_screen_page_mode: Option<crate::transition::NonFullScreenPageMode>,
     /// The catalog has an interactive form with fields (`/AcroForm /Fields` not empty).
     pub has_form: bool,
+    /// The catalog's `/Lang`: the document's language (BCP 47, e.g. `de-DE`).
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub lang: Option<String>,
 }
 
 impl DocInfo {
@@ -122,6 +125,19 @@ pub struct RawGlyph {
     pub font: u32,
     pub weight: u16,
     pub ink: f32,
+}
+
+/// Why a page doesn't show text it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiddenBy {
+    /// Outside the clip in force, or outside the page.
+    Clip,
+    /// An opaque fill drawn after it ([`RawGlyph::covered`]).
+    Fill,
+    /// Its layer is off, or a layer rule leaves it out.
+    Layer,
+    /// Drawn in render mode 3 ([`RawGlyph::invisible`]), as the text layer of a scan is.
+    RenderMode,
 }
 
 /// A font a page shows text in, as [`Backend::content_styled`] reads it.
@@ -256,6 +272,10 @@ pub trait Backend: Send + Sync {
     fn page_presentation(&self, _page: usize) -> crate::transition::PagePresentation {
         crate::transition::PagePresentation::default()
     }
+    /// The page's drawing scale from its `/VP` measurement viewports (ISO 32000-1), or none.
+    fn page_scale(&self, _page: usize) -> Option<crate::measure::Scale> {
+        None
+    }
     /// A named destination (`/Names /Dests`, then the catalog's `/Dests`) as a page and the
     /// destination's top in page space.
     fn resolve_named_dest(&self, _name: &str) -> Option<(usize, Option<f32>)> {
@@ -345,6 +365,11 @@ pub trait Backend: Send + Sync {
     fn content_styled(&self, page: usize) -> Result<PageContent> {
         self.content(page)
     }
+    /// The glyphs the page holds and doesn't show, by reason. Reads the page anew, twice when the
+    /// document has layers or optional content hid anything on the page, so `content` stays as fast as it is.
+    fn hidden_glyphs(&self, _page: usize) -> Result<Vec<(HiddenBy, Vec<RawGlyph>)>> {
+        Ok(Vec::new())
+    }
     /// The headings of the document's structure tree, in document order (none when untagged).
     fn structure_headings(&self) -> Vec<StructHeading> {
         Vec::new()
@@ -353,6 +378,10 @@ pub trait Backend: Send + Sync {
     /// untagged): one page's without walking the whole tree.
     fn page_headings(&self, _page: usize) -> Vec<StructHeading> {
         Vec::new()
+    }
+    /// Page `page`'s label from the catalog's `/PageLabels` number tree, when present and non-empty.
+    fn page_label(&self, _page: usize) -> Option<String> {
+        None
     }
     /// The rasteriser for this document.
     fn rasterizer(&self) -> &dyn Rasterizer;

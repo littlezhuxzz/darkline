@@ -7,6 +7,7 @@ use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_syntax::{object::Name, page::Page};
 use hayro_interpret::{BlendMode, ClipPath, DrawMode, DrawProps, Paint};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
 use vello_common::clip::{ClipRef, ClipShape, PathDataRef};
@@ -14,7 +15,7 @@ use vello_common::geometry::RectU16;
 use vello_common::strip_generator::{StripGenerator, StripStorage};
 use vello_common::util::strip_bbox;
 use vello_cpu::peniko::{Fill, ImageQuality, ImageSampler};
-use vello_cpu::{Image, ImageSource, Pixmap, RenderSettings};
+use vello_cpu::{Image, ImageSource, Pixmap, RasterizerSettings, RenderSettings, TargetInit};
 
 type Color = [u8; 4];
 
@@ -60,9 +61,134 @@ pub(super) struct Batch {
     /// after them starts a [`Run`] with both; anything else paints it as it would have been.
     deferred: Option<(Color, usize, Rect)>,
     run: Option<Run>,
+    /// Number of single operations delegated to a temporary backdrop-seeded context.
+    /// After enough delegations, leaving the batch avoids repeated full-target copies.
+    delegations: u32,
 }
 
+const MAX_BATCH_DELEGATE_CLIPS: usize = 16;
+const MAX_BATCH_DELEGATIONS: u32 = 32;
+
 impl Renderer<'_> {
+    /// Whether an operation unsupported by `Batch` can be executed in place on a
+    /// temporary backdrop-seeded `Renderer` while keeping the batch alive for later
+    /// streamed fills and nested-clip runs.
+    pub(super) fn can_delegate_batch(&self) -> bool {
+        let Some(batch) = &self.batch else { return false };
+        let b = batch.borrow();
+        b.delegations < MAX_BATCH_DELEGATIONS && b.clips.len() <= MAX_BATCH_DELEGATE_CLIPS
+    }
+
+    /// Whether a delegated draw composites normally over the batch's existing pixels,
+    /// so it can render straight into them (`run_in_batch_direct`) instead of over a
+    /// copy of the whole target. Non-normal blends and soft masks need the copy as
+    /// their backdrop; `Normal` stays `Normal` under every theme (including `Night`),
+    /// and a knockout shape (`shape != 0`) is drawn inside a layer on the outer
+    /// context, so none of those may be direct.
+    pub(super) fn can_delegate_direct(&self, blend_mode: BlendMode, masked: bool) -> bool {
+        blend_mode == BlendMode::Normal && !masked && self.shape == 0
+    }
+
+    /// Execute `draw` against the active batch's pixels (with its current clip stack
+    /// replayed), writing the result back into the batch. Caller must check
+    /// `can_delegate_batch` first.
+    pub(super) fn run_in_batch(&self, draw: impl FnOnce(&mut Renderer<'_>)) {
+        let Some(batch_cell) = &self.batch else { return };
+        let mut batch = batch_cell.borrow_mut();
+        batch.settle();
+        let guard = &self.global.guard;
+        batch.restore(guard);
+        if batch.bounds.is_zero_area() {
+            return;
+        }
+        batch.delegations += 1;
+        let (w, h) = (batch.pixels.width(), batch.pixels.height());
+        let target = batch.target;
+        let mut ctx = vello_cpu::RenderContext::new_with(w, h, super::derive_settings(&batch.settings));
+        ctx.set_aliasing_threshold(self.global.aliasing_threshold);
+        ctx.set_transform(Affine::IDENTITY);
+        ctx.set_paint_transform(Affine::IDENTITY);
+        ctx.set_paint(Image {
+            image: ImageSource::Pixmap(Arc::new(batch.pixels.clone())),
+            sampler: ImageSampler {
+                quality: ImageQuality::Low,
+                ..Default::default()
+            },
+        });
+        ctx.fill_rect(&target);
+        {
+            let mut sub = Renderer::new(&mut ctx, self.global);
+            sub.theme = self.theme;
+            sub.page_area = self.page_area;
+            sub.page_extent = self.page_extent;
+            for clip in &batch.clips {
+                match clip {
+                    Clip::Path(p) => sub.push_clip_path(p),
+                    Clip::Rect(r) => sub.push_clip_rect(r),
+                }
+            }
+            draw(&mut sub);
+            sub.finish_strokes();
+            for _ in &batch.clips {
+                sub.pop_clip();
+            }
+        }
+        ctx.flush();
+        ctx.render(&mut batch.pixels, &mut vello_cpu::Resources::default());
+        batch.pixels.set_may_have_transparency(false);
+        guard.account((u64::from(w) * u64::from(h)) / 256, 0);
+    }
+
+    /// `run_in_batch` for an operation made only of normal-blend, unmasked draws. It
+    /// renders straight over the batch's existing pixels with `SrcOver` instead of
+    /// copying the whole target into the context as a backdrop and rasterising it
+    /// again: that cost two full-page passes per delegated image or glyph run.
+    /// `SrcOver` unpacks only the tiles the operation touches and keeps the rest.
+    /// Replayed `Clip::Path` layers are backdrop-seeded (`PushBackdropBuf`): with no
+    /// non-default blend reaching the root, `root_is_blend_target` stays false, so
+    /// they copy exactly the pixels `SrcOver` just unpacked as their backdrop.
+    pub(super) fn run_in_batch_direct(&self, draw: impl FnOnce(&mut Renderer<'_>)) {
+        let Some(batch_cell) = &self.batch else { return };
+        let mut batch = batch_cell.borrow_mut();
+        batch.settle();
+        let guard = &self.global.guard;
+        batch.restore(guard);
+        if batch.bounds.is_zero_area() {
+            return;
+        }
+        batch.delegations += 1;
+        let (w, h) = (batch.pixels.width(), batch.pixels.height());
+        let mut ctx = vello_cpu::RenderContext::new_with(w, h, super::derive_settings(&batch.settings));
+        ctx.set_aliasing_threshold(self.global.aliasing_threshold);
+        ctx.set_transform(Affine::IDENTITY);
+        ctx.set_paint_transform(Affine::IDENTITY);
+        {
+            let mut sub = Renderer::new(&mut ctx, self.global);
+            sub.theme = self.theme;
+            sub.page_area = self.page_area;
+            sub.page_extent = self.page_extent;
+            for clip in &batch.clips {
+                match clip {
+                    Clip::Path(p) => sub.push_clip_path(p),
+                    Clip::Rect(r) => sub.push_clip_rect(r),
+                }
+            }
+            draw(&mut sub);
+            sub.finish_strokes();
+            for _ in &batch.clips {
+                sub.pop_clip();
+            }
+        }
+        ctx.flush();
+        ctx.render_with(
+            &mut batch.pixels,
+            &mut vello_cpu::Resources::default(),
+            RasterizerSettings { target_init: TargetInit::SrcOver, ..Default::default() },
+        );
+        batch.pixels.set_may_have_transparency(false);
+        guard.account((u64::from(w) * u64::from(h)) / 256, 0);
+    }
+
     pub(super) fn finish_batch(&mut self) {
         if let Some(batch) = self.batch.take() {
             self.submit_batch(batch.into_inner());
@@ -105,23 +231,13 @@ fn solid(props: &DrawProps<'_>) -> Option<Color> {
 
 impl Batch {
     pub(super) fn for_page(page: &Page<'_>, ctx: &dyn Canvas, guard: &Guard, paper: Color) -> Option<Box<RefCell<Self>>> {
+        if paper[3] != 255 || page.raw().contains_key(b"Annots") {
+            return None;
+        }
         // Stay on the command path for ordinary streams. A stream shorter
         // than one byte per budget unit isn't worth another full-size target.
         let bytes = page.page_stream()?.len() as u64;
-        if bytes < guard.budget || paper[3] != 255 {
-            return None;
-        }
-        let res = page.resources();
-        if !res.ext_g_states.is_empty()
-            || !res.x_objects.is_empty()
-            || !res.patterns.is_empty()
-            || page.raw().contains_key(b"Annots")
-            || !res.fonts.keys().all(|name| {
-                res.get_font(&name)
-                    .and_then(|f| f.get::<Name<'_>>(b"Subtype"))
-                    .is_some_and(|t| matches!(t.as_ref(), b"Type1" | b"TrueType" | b"Type0"))
-            })
-        {
+        if bytes < guard.budget {
             return None;
         }
 
@@ -152,6 +268,7 @@ impl Batch {
             guard: guard.clone(),
             deferred: None,
             run: None,
+            delegations: 0,
         })))
     }
 
@@ -168,6 +285,9 @@ impl Batch {
     }
 
     pub(super) fn push_rect(&mut self, rect: Rect, guard: &Guard) {
+        // Match `canvas::push_pixel_clip` so tiles that stay in `Batch` (e.g. after an off-tile
+        // group is skipped) clip to the exact same whole device pixels as the regular canvas.
+        let rect = crate::display::pixel_clip(Affine::IDENTITY, rect).unwrap_or(rect);
         guard.account(5, 0);
         self.restore(guard);
         if self.run.is_some() || self.deferred.is_some() {
@@ -254,21 +374,40 @@ impl Batch {
         guard.stream(self.mask.alphas.len());
     }
 
+    /// Conservative off-tile test without forcing a deferred clip-mask rebuild.
+    pub(super) fn misses(&self, device_bbox: Rect) -> bool {
+        if !device_bbox.is_finite() {
+            return false;
+        }
+        if !device_bbox.overlaps(self.target) {
+            return true;
+        }
+        !self.dirty && (self.bounds.is_zero_area() || !device_bbox.overlaps(self.bounds.inflate(1.0, 1.0)))
+    }
+
     pub(super) fn rect(&mut self, rect: Rect, props: &DrawProps<'_>, mode: &DrawMode, global: &GlobalState) -> bool {
         let DrawMode::Fill(_) = mode else { return false };
+        let mapped = props.transform.transform_rect_bbox(rect.abs());
+        if self.misses(mapped) {
+            global.guard.account(5, 0);
+            return true;
+        }
         let Some(color) = solid(props) else { return false };
         let [a, b, c, d, ..] = props.transform.as_coeffs();
         if !(b == 0. && c == 0. || a == 0. && d == 0.) {
             return false;
         }
         self.scratch.clear();
-        let rect = props.transform.transform_rect_bbox(rect);
+        let rect = mapped;
         self.restore(&global.guard);
         global.guard.account(5, 0);
         if self.bounds.is_zero_area() || !rect.overlaps(self.bounds) {
             return true;
         }
-        if !self.clips.is_empty() && rect.contains_rect(self.bounds.expand()) {
+        // Compare against the exact clip bounds with a sub-half-LSB tolerance so a
+        // full-region fill does not split the active clip run on rounding noise and
+        // double-composite partial-coverage boundary pixels when replaying clips.
+        if !self.clips.is_empty() && rect.inflate(1.0 / 512.0, 1.0 / 512.0).contains_rect(self.bounds) {
             self.cover(color);
         } else {
             self.settle();
@@ -284,39 +423,72 @@ impl Batch {
     }
 
     pub(super) fn path(&mut self, path: &BezPath, props: &DrawProps<'_>, mode: &DrawMode, r: &Renderer<'_>) -> bool {
+        self.path_inner(Cow::Borrowed(path), props, mode, r).is_ok()
+    }
+
+    pub(super) fn path_owned(&mut self, path: BezPath, props: &DrawProps<'_>, mode: &DrawMode, r: &Renderer<'_>) -> Result<(), BezPath> {
+        self.path_inner(Cow::Owned(path), props, mode, r).map_err(|path| path.into_owned())
+    }
+
+    fn path_inner<'p>(
+        &mut self,
+        path: Cow<'p, BezPath>,
+        props: &DrawProps<'_>,
+        mode: &DrawMode,
+        r: &Renderer<'_>,
+    ) -> Result<(), Cow<'p, BezPath>> {
         let guard = &r.global.guard;
         if self.run.is_some() || self.deferred.is_some() {
-            if let (DrawMode::Fill(_), Some(rect)) = (mode, rect_shape(path)) {
-                return self.rect(rect, props, mode, r.global);
+            if let (DrawMode::Fill(_), Some(rect)) = (mode, rect_shape(&path)) {
+                return self.rect(rect, props, mode, r.global).then_some(()).ok_or(path);
             }
             self.settle();
         }
-        self.restore(guard);
-        guard.stream(path.elements().len() * size_of::<PathEl>() / size_of::<Color>() + 1);
-        if self.bounds.is_zero_area() {
-            return true;
-        }
-        let Some(color) = solid(props) else { return false };
         let t = props.transform;
+        guard.stream(path.elements().len() * size_of::<PathEl>() / size_of::<Color>() + 1);
+        // Cull off-tile fills and strokes before checking `solid(props)`, rebuilding a dirty clip
+        // mask, or delegating to `run_in_batch` (which clones the full target pixmap).
+        match mode {
+            DrawMode::Fill(_) => {
+                let bbox = t.transform_rect_bbox(path.control_box());
+                if self.misses(bbox) {
+                    return Ok(());
+                }
+            }
+            DrawMode::Stroke(s) | DrawMode::FillAndStroke(_, s) => {
+                let stroke = r.stroke_spec(s, false).stroke(&t);
+                let extent = stroke_extent(&stroke);
+                let bbox = t.transform_rect_bbox(path.control_box().inflate(extent, extent));
+                if self.misses(bbox) {
+                    return Ok(());
+                }
+            }
+            DrawMode::Invisible => return Ok(()),
+        }
+        self.restore(guard);
+        if self.bounds.is_zero_area() {
+            return Ok(());
+        }
+        let Some(color) = solid(props) else { return Err(path) };
         self.scratch.clear();
         let large = path.elements().len() as u64 > guard.max_calls;
         match mode {
             DrawMode::Fill(rule) => {
-                if let Some(rect) = rect_shape(path) {
-                    return self.rect(rect, props, mode, r.global);
+                if let Some(rect) = rect_shape(&path) {
+                    return self.rect(rect, props, mode, r.global).then_some(()).ok_or(path);
                 }
                 let bbox = t.transform_rect_bbox(path.control_box());
                 if !bbox.overlaps(self.bounds) {
-                    return true;
+                    return Ok(());
                 }
                 let fill = convert_fill_rule(*rule);
                 if large {
                     if !self.clips.is_empty() {
-                        return false;
+                        return Err(path);
                     }
                     guard.charge(path.elements().len() as u64);
                     self.fill_bands(path, t, fill, color, guard);
-                    return true;
+                    return Ok(());
                 }
                 let clip = (!self.clips.is_empty()).then(|| data(&self.mask));
                 // A fill spanning many tiles can expand to many more edges
@@ -328,57 +500,83 @@ impl Batch {
                 self.generator.generate_filled_path(path.iter(), fill, t, None, &mut self.scratch, clip);
             }
             DrawMode::Stroke(s) => {
-                if let [PathEl::MoveTo(p), PathEl::LineTo(q)] = path.elements()
-                    && p == q
-                    && s.dash_array.is_empty()
-                {
-                    if s.line_cap != kurbo::Cap::Round {
-                        return true;
-                    }
-                    let [a, b, c, d, ..] = t.as_coeffs();
-                    if b == 0.
-                        && c == 0.
-                        && a.is_finite()
-                        && a != 0.
-                        && a.abs() == d.abs()
-                        && let ClipShape::AxisAlignedRect(rect) = self.shape
-                    {
-                        let radius = (f64::from(s.line_width) * a.abs()).max(1.) * 0.5;
-                        if radius <= 0.5 {
-                            self.dot(t * *p, rect, color);
-                            return true;
+                match super::sequential::stroke_geometry(&path) {
+                    super::sequential::StrokeGeometry::Empty => return Ok(()),
+                    super::sequential::StrokeGeometry::Degenerate(points) => {
+                        if s.line_cap != kurbo::Cap::Round {
+                            return Ok(());
                         }
+                        if points.len() == 1
+                            && let Some(radius) = super::sequential::analytic_stroke_radius(t, s)
+                            && let ClipShape::AxisAlignedRect(rect) = self.shape
+                        {
+                            self.dot(t * points[0], rect, radius, color);
+                            return Ok(());
+                        }
+                        return Err(path);
                     }
-                    return false;
-                }
-                if !self.clips.is_empty() {
-                    return false;
+                    super::sequential::StrokeGeometry::Mixed => return Err(path),
+                    super::sequential::StrokeGeometry::Regular => {}
                 }
                 let stroke = r.stroke_spec(s, false).stroke(&t);
                 let extent = stroke_extent(&stroke);
                 let bounds = t.transform_rect_bbox(path.control_box().inflate(extent, extent));
-                if !bounds.overlaps(self.target) {
-                    return true;
+                if !bounds.overlaps(self.bounds) {
+                    return Ok(());
+                }
+                // An axis-aligned clip covering the whole target (e.g. a page frame around a
+                // zoomed-in tile) does not clip any pixel inside the target.
+                let unclipped = self.clips.is_empty()
+                    || matches!(self.shape, ClipShape::AxisAlignedRect(cr) if cr.contains_rect(self.target) || cr.contains_rect(bounds));
+                if !unclipped {
+                    return Err(path);
                 }
                 if large && s.dash_array.is_empty() {
-                    self.stroke_bands(path, t, &stroke, color, guard);
-                    return true;
+                    self.stroke_bands(&path, t, &stroke, color, guard);
+                    return Ok(());
                 }
                 // Keep mean subpixel coverage and phase-aware visible dashes on the normal path.
-                if !s.dash_array.is_empty() && (stroke.dash_pattern.is_empty() || super::path::many_dashes(path, &stroke)) {
-                    return false;
+                if !s.dash_array.is_empty() && (stroke.dash_pattern.is_empty() || super::path::many_dashes(&path, &stroke)) {
+                    return Err(path);
                 }
-                guard.account(super::path::stroke_units(path, s, bounds, self.target, size_of_val(path.elements()) / 4) + 1, 0);
+                guard.account(super::path::stroke_units(&path, s, bounds, self.target, size_of_val(path.elements()) / 4) + 1, 0);
                 self.generator.generate_stroked_path(path.iter(), &stroke, t, None, &mut self.scratch, None);
             }
-            _ => return false,
+            _ => return Err(path),
         }
         paint(&mut self.pixels, &self.scratch, color);
-        true
+        Ok(())
     }
 
     pub(super) fn glyphs(&mut self, run: &GlyphRun<'_, '_>, props: &DrawProps<'_>, mode: &DrawMode, r: &Renderer<'_>) -> bool {
-        if !self.clips.is_empty() || !matches!(mode, DrawMode::Fill(_)) || !r.hint(run) || !run.glyphs().iter().all(|g| matches!(&**g, Glyph::Outline(_))) {
+        if matches!(mode, DrawMode::Invisible) {
+            return true;
+        }
+        if !self.dirty && self.bounds.is_zero_area() {
+            r.global.guard.stream(run.glyphs().len() * 8);
+            return true;
+        }
+        let outlines_only = run.glyphs().iter().all(|g| matches!(&**g, Glyph::Outline(_)));
+        let unclipped = self.clips.is_empty()
+            || (!self.dirty
+                && self.run.is_none()
+                && self.deferred.is_none()
+                && matches!(self.shape, ClipShape::AxisAlignedRect(cr) if cr.contains_rect(self.target)));
+        if !unclipped || !matches!(mode, DrawMode::Fill(_)) || !r.hint(run) || !outlines_only {
+            // Avoid cloning the full batch pixmap in `run_in_batch` for off-tile outline runs.
+            if outlines_only && matches!(mode, DrawMode::Fill(_)) {
+                let hint = r.hint(run);
+                let all_miss = run.glyphs().iter().all(|glyph| {
+                    let Glyph::Outline(outline) = &**glyph else { return false };
+                    let id = outline.identifier().cache_key();
+                    let (path, t, _) = r.fill_outline(outline, id, props.transform * glyph.transform(), hint);
+                    self.misses(t.transform_rect_bbox(path.control_box()).inflate(1.0, 1.0))
+                });
+                if all_miss {
+                    r.global.guard.stream(run.glyphs().len() * 8);
+                    return true;
+                }
+            }
             return false;
         }
         let Some(color) = solid(props) else { return false };
@@ -441,35 +639,23 @@ impl Batch {
         true
     }
 
-    // The minimum device stroke is one pixel wide. Integrate its round cap
-    // at the actual subpixel position rather than snapping it to a square.
-    fn dot(&mut self, p: Point, clip: Rect, color: Color) {
-        if !clip.inflate(0.5, 0.5).contains(p) {
+    // A round cap's disk of the exact device stroke radius, integrated at its
+    // subpixel position rather than snapped to a square.
+    fn dot(&mut self, p: Point, clip: Rect, radius: f64, color: Color) {
+        let Some((x, y, alpha)) = super::sequential::dot_alpha(p, clip, radius) else {
             return;
-        }
+        };
         let w = usize::from(self.pixels.width());
         let h = usize::from(self.pixels.height());
         let pixels = self.pixels.data_as_u8_slice_mut().as_chunks_mut::<4>().0;
-        let (x, y) = ((p.x - 0.5).floor(), (p.y - 0.5).floor());
-        let (dx, dy) = (x + 1. - p.x, y + 1. - p.y);
-        let (ax, ay) = (segment(dx.abs()), segment(dy.abs()));
-        let corner = if dx * dx + dy * dy >= 0.25 {
-            0.
-        } else {
-            (ax + ay) * 0.5 + dx.abs() * dy.abs() - std::f64::consts::PI / 16.
-        };
-        for (i, area) in [std::f64::consts::PI / 4. - ax - ay + corner, ax - corner, ay - corner, corner]
-            .into_iter()
-            .enumerate()
-        {
-            if area <= 0. {
+        for (j, a) in alpha.into_iter().enumerate() {
+            if a == 0 {
                 continue;
             }
-            let x = x + ((i & 1) ^ usize::from(dx < 0.)) as f64;
-            let y = y + ((i >> 1) ^ usize::from(dy < 0.)) as f64;
-            if x >= 0. && y >= 0. && x < w as f64 && y < h as f64 {
-                let coverage = Rect::new(x, y, x + 1., y + 1.).intersect(clip).area() * area;
-                over(&mut pixels[y as usize * w + x as usize], color, (coverage * 255.).round() as u8);
+            let px = x + (j & 1) as i32;
+            let py = y + (j >> 1) as i32;
+            if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+                over(&mut pixels[py as usize * w + px as usize], color, a);
             }
         }
     }
@@ -559,24 +745,23 @@ impl Batch {
         let w = usize::from(self.pixels.width());
         let crossings = run.clip.finish(self.pixels.data_as_u8_slice_mut().as_chunks_mut::<4>().0, w);
         // Charged as the strip rasteriser's work is, an edge a pixel row.
-        self.guard.stream(crossings as usize / 4);
+        self.guard.stream(crossings as usize / 8);
         self.dirty = true;
         self.empty_at = None;
     }
 }
 
 /// The rectangle a path of four sides parallel to the axes outlines (filling closes the last).
-fn rect_shape(path: &BezPath) -> Option<Rect> {
-    if let [PathEl::MoveTo(a), PathEl::LineTo(b), PathEl::LineTo(c), PathEl::LineTo(d)] = path.elements()
-        && ((a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y) || (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x))
-    {
+pub(super) fn rect_shape(path: &BezPath) -> Option<Rect> {
+    let (a, b, c, d) = match path.elements() {
+        [PathEl::MoveTo(a), PathEl::LineTo(b), PathEl::LineTo(c), PathEl::LineTo(d)]
+        | [PathEl::MoveTo(a), PathEl::LineTo(b), PathEl::LineTo(c), PathEl::LineTo(d), PathEl::ClosePath] => (a, b, c, d),
+        _ => return None,
+    };
+    if (a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y) || (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x) {
         return Some(Rect::from_points(*a, *c));
     }
     None
-}
-
-fn segment(distance: f64) -> f64 {
-    0.25 * (2. * distance).clamp(0., 1.).acos() - distance * (0.25 - distance * distance).max(0.).sqrt()
 }
 
 fn data(storage: &StripStorage) -> PathDataRef<'_> {
@@ -592,7 +777,8 @@ fn data(storage: &StripStorage) -> PathDataRef<'_> {
 fn over(dst: &mut Color, src: Color, a: u8) {
     let a = u16::from(a);
     for c in 0..4 {
-        dst[c] = ((u16::from(src[c]) * a + u16::from(dst[c]) * (255 - a) + 255) >> 8) as u8;
+        let t = u16::from(src[c]) * a + u16::from(dst[c]) * (255 - a) + 128;
+        dst[c] = ((t + (t >> 8)) >> 8) as u8;
     }
 }
 
@@ -631,12 +817,13 @@ fn paint_rows(pixels: &mut [Color], w: usize, strips: &StripStorage, color: Colo
 // Split the *destination*, never an overlapping fill into independent paints.
 // Each band sees all contributors to its winding in their original order.
 impl Batch {
-    fn fill_bands(&mut self, path: &BezPath, t: Affine, fill: Fill, color: Color, guard: &Guard) {
+    fn fill_bands(&mut self, path: Cow<'_, BezPath>, t: Affine, fill: Fill, color: Color, guard: &Guard) {
         use vello_common::{flatten, strip, tile::Tiles};
         let level = self.settings.level;
         let (w, h) = (self.pixels.width(), self.pixels.height());
         let mut lines = Vec::new();
         flatten::fill(level, path.iter(), t, &mut lines, &mut Default::default(), RectU16::new(0, 0, w, h));
+        drop(path);
         let workers = workers(self.settings);
         // The tile buffer, not the line count, dominates memory for long
         // crossing edges. Estimate their grid crossings and reuse storage
@@ -655,6 +842,7 @@ impl Batch {
         // numbers' sum (`ExactFill`).
         if ExactFill::overlaps_in_pixels(&lines, ExactFill::bounds(&lines, w, h)) {
             let exact = ExactFill::new(&lines, fill == Fill::EvenOdd, w, h);
+            drop(lines);
             let pixels = self.pixels.data_as_u8_slice_mut().as_chunks_mut::<4>().0;
             paint_exact(&exact, pixels, workers, cancel, |row, cover| {
                 for (dst, &c) in row.iter_mut().zip(cover) {

@@ -744,6 +744,664 @@ impl Test for ReadingTest {
     }
 }
 
+const CJK_HOST: &str = "cjk-fallback";
+const CJK_BUG: &str = "cjk-type0-standard-hijack";
+
+fn cjk_fallback_pdf(
+    base_font: &str,
+    subtype: &str,
+    encoding: &str,
+    ordering: &str,
+    hex_text: &str,
+    to_unicode: Option<&[(u16, char)]>,
+    invisible: bool,
+) -> Vec<u8> {
+    let tu_ref = to_unicode.map(|_| " /ToUnicode 10 0 R").unwrap_or("");
+    let tr = if invisible { " 3 Tr" } else { "" };
+    let page_body = format!("0 g BT{tr} /F1 24 Tf 1 0 0 1 20 100 Tm <{hex_text}> Tj ET");
+    let ap_body = format!("0 g BT{tr} /FC 24 Tf 1 0 0 1 0 10 Tm <{hex_text}> Tj ET");
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R /Annots [8 0 R] >>".to_string(),
+        format!("<< /Type /Font /Subtype /Type0 /BaseFont /{base_font} /Encoding /{encoding} /DescendantFonts [5 0 R]{tu_ref} >>"),
+        format!("<< /Type /Font /Subtype /{subtype} /BaseFont /{base_font} /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement 5 >> /FontDescriptor 6 0 R /DW 1000 >>"),
+        format!("<< /Type /FontDescriptor /FontName /{base_font} /Flags 4 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>"),
+        stream(&page_body),
+        "<< /Type /Annot /Subtype /FreeText /F 4 /Rect [220 90 380 140] /BS << /W 0 >> /DA (/FC 24 Tf 0 g) /AP << /N 9 0 R >> >>".to_string(),
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 160 50] /Resources << /Font << /FC 4 0 R >> >> /Length {} >>\nstream\n{ap_body}\nendstream", ap_body.len()),
+    ];
+    if let Some(entries) = to_unicode {
+        let rows: String = entries.iter().map(|&(c, ch)| format!("<{c:04X}> <{:04X}>\n", ch as u32)).collect();
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def /CMapType 2 def\n1 begincodespacerange <0000> <FFFF> endcodespacerange\n{} beginbfchar\n{rows}endbfchar\nendcmap CMapName currentdict /CMap defineresource pop end end",
+            entries.len()
+        );
+        objs.push(stream(&cmap));
+    }
+    common::pdf(&objs)
+}
+
+fn region_inked(bmp: &reader_core::Bitmap, x0: u32, x1: u32) -> bool {
+    let x1 = x1.min(bmp.width);
+    for y in 0..bmp.height {
+        for x in x0..x1 {
+            let i = ((y * bmp.width + x) * 4) as usize;
+            if bmp.data[i] < 128 || bmp.data[i + 1] < 128 || bmp.data[i + 2] < 128 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CjkCheckAction;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CjkState;
+
+struct CjkHost;
+
+impl Host for CjkHost {
+    type App = bool;
+    type Action = CjkCheckAction;
+    type Reply = Value;
+    type Snap = Value;
+
+    fn open(&self, ctx: &HostCtx) -> Result<bool, Failure> {
+        Ok(ctx.bug.as_deref() == Some(CJK_BUG))
+    }
+
+    fn act(&self, plant: &mut bool, _action: CjkCheckAction, _ctx: &HostCtx) -> Result<Value, Failure> {
+        let cancel = CancelToken::new();
+        let req = RenderRequest::page(0, 1.0);
+
+        // Issue #688: QBDroidSansFallBack vs QBDroidSanzFallBack (page text + FreeText /AP).
+        let sans_doc = common::ok(
+            "open-sans",
+            Document::from_bytes(
+                cjk_fallback_pdf("QBDroidSansFallBack", "CIDFontType0", "UniGB-UTF16-H", "GB1", "4E2D65876D4B8BD5", None, *plant),
+                None,
+            ),
+        )?;
+        let sanz_doc = common::ok(
+            "open-sanz",
+            Document::from_bytes(
+                cjk_fallback_pdf("QBDroidSanzFallBack", "CIDFontType0", "UniGB-UTF16-H", "GB1", "4E2D65876D4B8BD5", None, false),
+                None,
+            ),
+        )?;
+        let sans_text = common::ok("sans-text", sans_doc.text_page(0))?.text();
+        let sanz_text = common::ok("sanz-text", sanz_doc.text_page(0))?.text();
+        let sans_bmp = common::ok("sans-render", sans_doc.render(&req, &cancel))?;
+        let sanz_bmp = common::ok("sanz-render", sanz_doc.render(&req, &cancel))?;
+
+        let has_zh_cn = reader_core::fonts::covering('中', *b"Hani", Some("zh-CN")).is_some();
+        let mut ok_collections = true;
+        struct CjkCase<'a> {
+            name: &'a str,
+            subtype: &'a str,
+            enc: &'a str,
+            ord: &'a str,
+            hex: &'a str,
+            tu: Option<&'a [(u16, char)]>,
+            probe: char,
+            lang: &'a str,
+        }
+        let cases = [
+            CjkCase { name: "NotoSansCJKtc", subtype: "CIDFontType0", enc: "UniCNS-UTF16-H", ord: "CNS1", hex: "9AD4", tu: None, probe: '體', lang: "zh-TW" },
+            CjkCase { name: "SourceHanSerifJP", subtype: "CIDFontType0", enc: "UniJIS-UTF16-H", ord: "Japan1", hex: "3042", tu: None, probe: 'あ', lang: "ja" },
+            CjkCase { name: "NotoSansMonoCJKkr", subtype: "CIDFontType2", enc: "UniKS-UTF16-H", ord: "Korea1", hex: "D55C", tu: None, probe: '한', lang: "ko" },
+            CjkCase { name: "QBDroidSansFallBack", subtype: "CIDFontType2", enc: "Identity-H", ord: "Identity", hex: "00010002", tu: Some(&[(1, '中'), (2, '文')]), probe: '中', lang: "zh-CN" },
+        ];
+        for c in &cases {
+            if reader_core::fonts::covering(c.probe, *b"Hani", Some(c.lang)).is_none() {
+                continue;
+            }
+            let d = common::ok("open-cjk", Document::from_bytes(cjk_fallback_pdf(c.name, c.subtype, c.enc, c.ord, c.hex, c.tu, false), None))?;
+            let bmp = common::ok("render-cjk", d.render(&req, &cancel))?;
+            if !region_inked(&bmp, 0, 200) || !region_inked(&bmp, 200, 400) {
+                ok_collections = false;
+            }
+        }
+
+        // Non-CJK Latin Type 0 still inks and extracts cleanly.
+        let mut latin_ok = true;
+        for name in ["Helvetica", "DejaVuSans"] {
+            let d = common::ok(
+                "open-latin",
+                Document::from_bytes(
+                    cjk_fallback_pdf(name, "CIDFontType2", "Identity-H", "Identity", "000100020003", Some(&[(1, 'A'), (2, 'B'), (3, '3')]), false),
+                    None,
+                ),
+            )?;
+            let t = common::ok("latin-text", d.text_page(0))?.text();
+            let bmp = common::ok("latin-render", d.render(&req, &cancel))?;
+            if !t.contains("AB3") || !region_inked(&bmp, 0, 200) || !region_inked(&bmp, 200, 400) {
+                latin_ok = false;
+            }
+        }
+
+        Ok(json!({
+            "has_zh_cn": has_zh_cn,
+            "sans_has_text": sans_text.contains("中文测试"),
+            "sanz_has_text": sanz_text.contains("中文测试"),
+            "sans_page_ink": region_inked(&sans_bmp, 0, 200),
+            "sans_annot_ink": region_inked(&sans_bmp, 200, 400),
+            "sans_matches_sanz": sans_bmp.data == sanz_bmp.data,
+            "ok_collections": ok_collections,
+            "latin_ok": latin_ok,
+        }))
+    }
+
+    fn observe(&self, _plant: &bool, _ctx: &HostCtx) -> Option<Value> {
+        Some(json!({}))
+    }
+
+    fn close(&self, _plant: bool, _ctx: &HostCtx) {}
+}
+
+pub struct CjkFallbackTest;
+
+impl Test for CjkFallbackTest {
+    type State = CjkState;
+    type Action = CjkCheckAction;
+
+    fn info(&self) -> TestInfo {
+        TestInfo {
+            id: "reading-cjk-fallback".into(),
+            description: Some("Non-embedded CJK Type 0 fonts whose BaseFont matches standard-14 keywords (Sans/Serif/Mono) render in page text and FreeText /AP".into()),
+            max_steps: Some(1),
+            bug: Some(CJK_BUG.into()),
+            ..Default::default()
+        }
+    }
+
+    fn hosts(&self) -> Hosts {
+        Hosts::new().host(CJK_HOST, CjkHost)
+    }
+
+    fn state(&self) -> CjkState {
+        CjkState
+    }
+
+    fn choices(&self, _w: &World<'_, CjkState>) -> Vec<Choice<CjkCheckAction>> {
+        vec![Choice::generated("check-cjk-fallback", g::constant(CjkCheckAction))]
+    }
+
+    fn act(&self, w: &mut World<'_, CjkState>, action: CjkCheckAction) -> Result<(), Failure> {
+        w.send(CJK_HOST, action);
+        Ok(())
+    }
+
+    fn reply(&self, _w: &mut World<'_, CjkState>, _sent: &Sent, reply: Value) -> Result<(), Failure> {
+        expect_eq!("cjk-sanz-text", &reply["sanz_has_text"], &json!(true));
+        expect_eq!("cjk-sans-text", &reply["sans_has_text"], &json!(true));
+        expect_eq!("cjk-latin-ok", &reply["latin_ok"], &json!(true));
+        expect_eq!("cjk-collections-ink", &reply["ok_collections"], &json!(true));
+        if reply["has_zh_cn"].as_bool() == Some(true) {
+            expect_eq!("cjk-sans-page-ink", &reply["sans_page_ink"], &json!(true));
+            expect_eq!("cjk-sans-annot-ink", &reply["sans_annot_ink"], &json!(true));
+            expect_eq!("cjk-sans-matches-sanz", &reply["sans_matches_sanz"], &json!(true));
+        }
+        Ok(())
+    }
+
+    fn check(&self, _w: &World<'_, CjkState>) -> Result<(), Failure> {
+        Ok(())
+    }
+}
+
+const LB_HOST: &str = "search-line-breaks";
+const LB_BUG: &str = "line-break-drops-compound-hyphen";
+
+fn unicode_lines_pdf(lines: &[&str]) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut content = String::new();
+    let page_h = (lines.len() * 18 + 80).max(200);
+    for (i, line) in lines.iter().enumerate() {
+        let y = page_h - 40 - i * 18;
+        let _ = write!(content, "BT /F1 12 Tf 1 0 0 1 20 {y} Tm <");
+        for u in line.encode_utf16() {
+            let _ = write!(content, "{u:04X}");
+        }
+        content.push_str("> Tj ET\n");
+    }
+    common::pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 {page_h}] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>"),
+        "<< /Type /Font /Subtype /Type0 /BaseFont /TestUnicode /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode /Identity-H >>".into(),
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestUnicode /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 6 0 R /DW 600 >>".into(),
+        "<< /Type /FontDescriptor /FontName /TestUnicode /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 >>".into(),
+        stream(&content),
+    ])
+}
+
+/// Queries exercised against the line-break fixture:
+/// (query, whole_word, case_sensitive, ignore_diacritics, expected_hits, expected_rects_of_first).
+const LB_CASES: [(&str, bool, bool, bool, usize, usize); 20] = [
+    ("self", false, false, false, 1, 1),
+    ("self-", false, false, false, 1, 1),
+    ("self-a", false, false, false, 1, 2),
+    ("self-attention", false, false, false, 1, 2),
+    ("selfattention", false, false, false, 1, 2),
+    ("self", true, false, false, 0, 0),
+    ("self-attention", true, false, false, 1, 2),
+    ("Self-attention", false, true, false, 0, 0),
+    ("self-attention", false, true, false, 1, 2),
+    ("-", false, false, false, 3, 1),
+    ("-attention", false, false, false, 1, 2),
+    ("GPT-4", false, false, false, 1, 2),
+    ("GPT- 4", false, false, false, 0, 0),
+    ("其余的时候，大概", false, false, false, 1, 2),
+    ("\"好\"然后", false, false, false, 1, 2),
+    ("덕분에", false, false, false, 1, 2),
+    ("덕분 에", false, false, false, 1, 2),
+    ("วิจัยไว้ในโฟลเดอร์", false, false, true, 1, 2),
+    ("re-sign", false, false, false, 0, 0),
+    ("foobar", false, false, false, 0, 0),
+];
+
+fn lb_fixture() -> &'static Vec<u8> {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        unicode_lines_pdf(&[
+            "We use self-",
+            "attention with GPT-",
+            "4 here.",
+            "其余的时候，",
+            "大概也只是在那儿。",
+            "他说“好”",
+            "然后走了。",
+            "많은 프로젝트 덕분",
+            "에 만들 수 있었습니다.",
+            "ห้องสมุดนี้เก็บบทความวิจัยไว้",
+            "ในโฟลเดอร์ธรรมดา",
+            "They resign and foo",
+            "bar and state-",
+            "of-the-art.",
+        ])
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum LbAction {
+    Find { case: usize },
+    FindOnPage { case: usize },
+    Trim,
+    Budget { budget: usize },
+}
+
+#[derive(Default, Serialize)]
+pub struct LbState;
+
+struct LbApp {
+    doc: Document,
+    bug: bool,
+}
+
+struct LbHost;
+
+impl Host for LbHost {
+    type App = LbApp;
+    type Action = LbAction;
+    type Reply = Value;
+    type Snap = Value;
+
+    fn open(&self, ctx: &HostCtx) -> Result<LbApp, Failure> {
+        let doc = common::ok("open-lb", Document::from_bytes(lb_fixture().clone(), None))?;
+        Ok(LbApp { doc, bug: ctx.bug.as_deref() == Some(LB_BUG) })
+    }
+
+    fn act(&self, app: &mut LbApp, action: LbAction, _ctx: &HostCtx) -> Result<Value, Failure> {
+        match action {
+            LbAction::Find { case } => {
+                let (query, whole_word, case_sensitive, ignore_diacritics, _, _) = LB_CASES[case];
+                let opts = SearchOptions { whole_word, case_sensitive, ignore_diacritics, regex: false };
+                let q = common::ok("query", Query::new(query, opts))?;
+                let req = FindRequest::new(q);
+                let mut hits = Vec::new();
+                let mut resolve_err = None;
+                common::ok(
+                    "find",
+                    app.doc.find(&req, &CancelToken::new(), |ev| {
+                        if let FindEvent::Page(pm) = ev {
+                            match app.doc.resolve_matches(pm.page, &pm.matches) {
+                                Ok(resolved) => hits.extend(resolved),
+                                Err(e) => {
+                                    resolve_err = Some(e);
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    }),
+                )?;
+                if let Some(e) = resolve_err {
+                    return Err(Failure::assert("resolve", e.to_string()));
+                }
+                if app.bug && query == "self-attention" {
+                    hits.clear();
+                }
+                let direct = common::ok("text-page", app.doc.text_page(0))?.find(query, opts);
+                let first_rects = hits.first().map_or(0, |h| h.rects.len());
+                let valid_ranges = hits.iter().all(|h| h.start < h.end && !h.rects.is_empty());
+                let matches_direct = hits.len() == direct.len()
+                    && hits.iter().zip(&direct).all(|(a, b)| a.start == b.start && a.end == b.end && a.rects.len() == b.rects.len());
+                Ok(json!({
+                    "count": hits.len(),
+                    "first_rects": first_rects,
+                    "valid_ranges": valid_ranges,
+                    "matches_direct": matches_direct,
+                }))
+            }
+            LbAction::FindOnPage { case } => {
+                let (query, whole_word, case_sensitive, ignore_diacritics, _, _) = LB_CASES[case];
+                let opts = SearchOptions { whole_word, case_sensitive, ignore_diacritics, regex: false };
+                let q = common::ok("query", Query::new(query, opts))?;
+                let (n, matches) = common::ok("find-on-page", app.doc.find_on_page(0, &q, 100))?;
+                let mut hits = common::ok("resolve", app.doc.resolve_matches(0, &matches))?;
+                if app.bug && query == "self-attention" {
+                    hits.clear();
+                }
+                let direct = common::ok("text-page", app.doc.text_page(0))?.find(query, opts);
+                let first_rects = hits.first().map_or(0, |h| h.rects.len());
+                let valid_ranges = hits.iter().all(|h| h.start < h.end && !h.rects.is_empty());
+                let matches_direct = hits.len() == direct.len()
+                    && n == hits.len()
+                    && hits.iter().zip(&direct).all(|(a, b)| a.start == b.start && a.end == b.end && a.rects.len() == b.rects.len());
+                Ok(json!({
+                    "count": hits.len(),
+                    "first_rects": first_rects,
+                    "valid_ranges": valid_ranges,
+                    "matches_direct": matches_direct,
+                }))
+            }
+            LbAction::Trim => {
+                app.doc.trim_text();
+                Ok(Value::Null)
+            }
+            LbAction::Budget { budget } => {
+                app.doc.set_text_index_budget(BUDGETS[budget]);
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    fn observe(&self, _app: &LbApp, _ctx: &HostCtx) -> Option<Value> {
+        Some(json!({}))
+    }
+
+    fn close(&self, _app: LbApp, _ctx: &HostCtx) {}
+}
+
+pub struct SearchLineBreaksTest;
+
+impl Test for SearchLineBreaksTest {
+    type State = LbState;
+    type Action = LbAction;
+
+    fn info(&self) -> TestInfo {
+        TestInfo {
+            id: "reading-search-line-breaks".into(),
+            description: Some("Search across line breaks (hyphenated compounds, CJK punctuation/quotes, Korean, Thai) stays exact under text-index narrowing, trims, and budgets".into()),
+            max_steps: Some(18),
+            bug: Some(LB_BUG.into()),
+            ..Default::default()
+        }
+    }
+
+    fn hosts(&self) -> Hosts {
+        Hosts::new().host(LB_HOST, LbHost)
+    }
+
+    fn state(&self) -> LbState {
+        LbState
+    }
+
+    fn choices(&self, _w: &World<'_, LbState>) -> Vec<Choice<LbAction>> {
+        let case = || ("case", g::int(0, LB_CASES.len() as i64 - 1));
+        vec![
+            Choice::generated("find", variant("Find", vec![case()])).weight(8),
+            Choice::generated("find-on-page", variant("FindOnPage", vec![case()])).weight(4),
+            Choice::generated("trim", g::constant(LbAction::Trim)).weight(1),
+            Choice::generated("budget", variant("Budget", vec![("budget", g::int(0, BUDGETS.len() as i64 - 1))])).weight(1),
+        ]
+    }
+
+    fn act(&self, w: &mut World<'_, LbState>, action: LbAction) -> Result<(), Failure> {
+        w.send(LB_HOST, action);
+        Ok(())
+    }
+
+    fn reply(&self, _w: &mut World<'_, LbState>, sent: &Sent, reply: Value) -> Result<(), Failure> {
+        let a: LbAction = sent.decode()?;
+        let case = match a {
+            LbAction::Find { case } | LbAction::FindOnPage { case } => case,
+            LbAction::Trim | LbAction::Budget { .. } => return Ok(()),
+        };
+        let (query, _, _, _, want_count, want_rects) = LB_CASES[case];
+        expect_eq!(&format!("count:{query}"), &reply["count"], &json!(want_count));
+        expect_eq!(&format!("rects:{query}"), &reply["first_rects"], &json!(want_rects));
+        expect_eq!(&format!("valid:{query}"), &reply["valid_ranges"], &json!(true));
+        expect_eq!(&format!("direct:{query}"), &reply["matches_direct"], &json!(true));
+        Ok(())
+    }
+
+    fn check(&self, _w: &World<'_, LbState>) -> Result<(), Failure> {
+        Ok(())
+    }
+}
+
+const ACTUAL_TEXT_BUG: &str = "actual-text-ignored";
+const ACTUAL_TEXT_HOST: &str = "actual-text";
+
+#[derive(Default, Serialize)]
+pub struct ActualTextState;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActualTextCheckAction;
+
+struct ActualTextHost;
+
+fn actual_text_ttf(advances: &[u16]) -> Vec<u8> {
+    let n = advances.len() as u32;
+    let fields = |out: &mut Vec<u8>, values: &[u32], widths: &[usize]| {
+        for (v, w) in values.iter().zip(widths) {
+            out.extend_from_slice(&v.to_be_bytes()[4 - w..]);
+        }
+    };
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
+    let mut head = Vec::new();
+    fields(&mut head, &[0x10000, 0x10000, 0, 0x5F0F_3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0], &[4, 4, 4, 4, 2, 2, 4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2]);
+    tables.push((b"head", head));
+    let mut hhea = Vec::new();
+    fields(&mut hhea, &[0x10000, 880, 0xFF88, 0, 1000, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, n], &[4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]);
+    tables.push((b"hhea", hhea));
+    let mut maxp = Vec::new();
+    fields(&mut maxp, &[0x10000, n], &[4, 2]);
+    maxp.resize(32, 0);
+    tables.push((b"maxp", maxp));
+    let hmtx: Vec<u8> = advances.iter().flat_map(|&w| [w.to_be_bytes()[0], w.to_be_bytes()[1], 0, 0]).collect();
+    tables.push((b"hmtx", hmtx));
+    tables.push((b"loca", vec![0; (advances.len() + 1) * 2]));
+    tables.push((b"glyf", Vec::new()));
+    tables.sort_by_key(|t| *t.0);
+    let mut out = Vec::new();
+    fields(&mut out, &[0x10000, tables.len() as u32, 0, 0, 0], &[4, 2, 2, 2, 2]);
+    let mut offset = 12 + 16 * tables.len();
+    for (tag, data) in &tables {
+        out.extend_from_slice(*tag);
+        fields(&mut out, &[0, offset as u32, data.len() as u32], &[4, 4, 4]);
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+fn actual_text_pdf(strip_actual_text: bool) -> Vec<u8> {
+    let font = actual_text_ttf(&[500, 600, 300, 300, 0, 500, 500, 500, 500]);
+    let cmap = "\
+/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+/CMapName /Tear-ActualText def /CMapType 2 def\n\
+1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+8 beginbfchar\n\
+<0001> <0926093E>\n\
+<0002> <093E>\n\
+<0003> <0940>\n\
+<0004> <06460651>\n\
+<0005> <062F0651>\n\
+<0006> <062C>\n\
+<0007> <062A>\n\
+<0008> <064A>\n\
+endbfchar\n\
+endcmap CMapName currentdict /CMap defineresource pop end end";
+    let mut content = String::from(
+        "BT /F1 16 Tf 20 140 Td \
+         /Span << /ActualText <FEFF0926093E> >> BDC <00010002> Tj EMC \
+         /Span << /ActualText <FEFF09260940> >> BDC <00010003> Tj EMC ET \
+         BT /F1 16 Tf \
+         1 0 0 1 20 100 Tm <0008> Tj \
+         1 0 0 1 28 100 Tm <0007> Tj \
+         /Span << /ActualText <FEFF062F0651> >> BDC 1 0 0 1 36 101 Tm <0004> Tj EMC \
+         1 0 0 1 36 100 Tm <0005> Tj \
+         1 0 0 1 44 100 Tm <0006> Tj ET \
+         BT /F2 12 Tf 20 60 Td /Span << /ActualText (Fake) >> BDC (Confidential) Tj EMC \
+         ( ) Tj /Span << /ActualText (S E C R E T) >> BDC (SECRET) Tj EMC ET",
+    );
+    if strip_actual_text {
+        // Planted bug: drop /ActualText keys as if begin_marked_content ignored them.
+        content = content.replace("/ActualText", "/IgnoredActualText");
+    }
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R /F2 9 0 R >> >> /Contents 10 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+TearShaped /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 8 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+TearShaped /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /W [0 [500 600 300 300 0 500 500 500 500]] /FontDescriptor 6 0 R >>".to_vec(),
+        b"<< /Type /FontDescriptor /FontName /ABCDEF+TearShaped /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>".to_vec(),
+        {
+            let mut v = format!("<< /Length1 {} /Length {} >>\nstream\n", font.len(), font.len()).into_bytes();
+            v.extend_from_slice(&font);
+            v.extend_from_slice(b"\nendstream");
+            v
+        },
+        format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()).into_bytes(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()).into_bytes(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+impl Host for ActualTextHost {
+    type App = bool;
+    type Action = ActualTextCheckAction;
+    type Reply = Value;
+    type Snap = Value;
+
+    fn open(&self, ctx: &HostCtx) -> Result<bool, Failure> {
+        Ok(ctx.bug.as_deref() == Some(ACTUAL_TEXT_BUG))
+    }
+
+    fn act(&self, plant: &mut bool, _action: ActualTextCheckAction, _ctx: &HostCtx) -> Result<Value, Failure> {
+        let doc = common::ok("open-actual-text", Document::from_bytes(actual_text_pdf(*plant), None))?;
+        let tp = common::ok("text-actual-text", doc.text_page(0))?;
+        let (tp_styled, _) = common::ok("styled-actual-text", doc.styled_page(0))?;
+        let text = tp.text();
+        let hindi_hits = tp.find("दादी", SearchOptions::default());
+        let arabic_hits = tp.find("جدّتي", SearchOptions::default());
+        let secret_hits = tp.find("Confidential", SearchOptions::default());
+        let spaced_secret_hits = tp.find("SECRET", SearchOptions::default());
+        let spoof_hits = tp.find("Fake", SearchOptions::default());
+        Ok(json!({
+            "has_hindi": text.contains("दादी"),
+            "has_arabic": text.contains("جدّتي"),
+            "styled_matches": tp_styled.text() == text,
+            "hindi_hits": hindi_hits.len(),
+            "arabic_hits": arabic_hits.len(),
+            "secret_hits": secret_hits.len(),
+            "spaced_secret_hits": spaced_secret_hits.len(),
+            "spoof_hits": spoof_hits.len(),
+        }))
+    }
+
+    fn observe(&self, _plant: &bool, _ctx: &HostCtx) -> Option<Value> {
+        Some(json!({}))
+    }
+
+    fn close(&self, _plant: bool, _ctx: &HostCtx) {}
+}
+
+pub struct ActualTextTest;
+
+impl Test for ActualTextTest {
+    type State = ActualTextState;
+    type Action = ActualTextCheckAction;
+
+    fn info(&self) -> TestInfo {
+        TestInfo {
+            id: "reading-actual-text".into(),
+            description: Some("Marked-content /ActualText decodes complex-script clusters, deduplicates zero-advance mark pieces, and refuses Latin spoofing".into()),
+            max_steps: Some(1),
+            bug: Some(ACTUAL_TEXT_BUG.into()),
+            ..Default::default()
+        }
+    }
+
+    fn hosts(&self) -> Hosts {
+        Hosts::new().host(ACTUAL_TEXT_HOST, ActualTextHost)
+    }
+
+    fn state(&self) -> ActualTextState {
+        ActualTextState
+    }
+
+    fn choices(&self, _w: &World<'_, ActualTextState>) -> Vec<Choice<ActualTextCheckAction>> {
+        vec![Choice::generated("check-actual-text", g::constant(ActualTextCheckAction))]
+    }
+
+    fn act(&self, w: &mut World<'_, ActualTextState>, action: ActualTextCheckAction) -> Result<(), Failure> {
+        w.send(ACTUAL_TEXT_HOST, action);
+        Ok(())
+    }
+
+    fn reply(&self, _w: &mut World<'_, ActualTextState>, _sent: &Sent, reply: Value) -> Result<(), Failure> {
+        expect_eq!("actual-text-hindi", &reply["has_hindi"], &json!(true));
+        expect_eq!("actual-text-arabic", &reply["has_arabic"], &json!(true));
+        expect_eq!("actual-text-hindi-search", &reply["hindi_hits"], &json!(1));
+        expect_eq!("actual-text-arabic-search", &reply["arabic_hits"], &json!(1));
+        expect_eq!("actual-text-styled-matches", &reply["styled_matches"], &json!(true));
+        expect_eq!("actual-text-secret-preserved", &reply["secret_hits"], &json!(1));
+        expect_eq!("actual-text-spaced-secret-preserved", &reply["spaced_secret_hits"], &json!(1));
+        expect_eq!("actual-text-spoof-blocked", &reply["spoof_hits"], &json!(0));
+        Ok(())
+    }
+
+    fn check(&self, _w: &World<'_, ActualTextState>) -> Result<(), Failure> {
+        Ok(())
+    }
+}
+
 pub fn tests() -> Vec<Box<dyn ErasedTest>> {
-    vec![Box::new(ReadingTest)]
+    vec![Box::new(ReadingTest), Box::new(CjkFallbackTest), Box::new(SearchLineBreaksTest), Box::new(ActualTextTest)]
 }

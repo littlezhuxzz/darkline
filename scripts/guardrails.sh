@@ -71,9 +71,9 @@ ftl=$(perl -CSD -e '
     print "$f: " . @miss . " missing: " . join(", ", @miss[0 .. ($#miss < 7 ? $#miss : 7)]) . (@miss > 8 ? ", ..." : "") . "\n" if @miss } ')
 [ -z "$ftl" ] || fail "locales: every one parses and translates every message in en.ftl" "$ftl"
 english=$(git ls-files 'apps/desktop/src/*.rs' | xargs perl -CSD -ne '
-  BEGIN { @sinks = (".help(", ".label(", ".description(", ".placeholder(", "text(", "Button::new(", "IconButton::new(", "Dialog::new(", "PopupItem::new(",
+  BEGIN { @sinks = (".help(", ".label(", ".description(", ".placeholder(", "text(", "Button::new(", "IconButton::new(", "Dialog::new(", "chrome::dialog(", "chrome::dialog_closable(", "PopupItem::new(",
     "SegmentedControl::new(&[", "Popover::new(", "error = Some(", "set_error(s, ", "notes.push(", ".submenu(", "Failure::new(", "notice(");
-    %id_first = map { $_ => 1 } ("Dialog::new(", "PopupItem::new(", "Popover::new(") }
+    %id_first = map { $_ => 1 } ("Dialog::new(", "chrome::dialog(", "chrome::dialog_closable(", "PopupItem::new(", "Popover::new(") }
   $in_test = 1 if /^\s*#\[cfg\(test\)\]/; if ($in_test) { $in_test = 0, close ARGV if eof; next }
   if (/^\s*\/\//) { close ARGV if eof; next }
   for my $s (@sinks) { my $from = 0;
@@ -154,6 +154,8 @@ version=$(pkg_version apps/desktop/Cargo.toml)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $version = "$(pkg_version apps/cli/Cargo.toml)" ]] ||
   fail "apps/desktop and apps/cli must have the same X.Y.Z version"
 [ -s "docs/releases/$version.md" ] || fail "missing or empty release notes: docs/releases/$version.md"
+[ "$(sed -n 's/.*<release version="\([^"]*\)".*/\1/p' packaging/*.metainfo.xml | head -1)" = "$version" ] ||
+  fail "metainfo's first release is not $version"
 notes=$(perl -CSD -e '
   my $brand = shift;
   for my $file (glob "docs/releases/*.md") {

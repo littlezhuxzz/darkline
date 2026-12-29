@@ -96,7 +96,9 @@ impl Pixmap {
     ///
     /// All pixels are initialized to transparent black.
     pub fn new(width: u16, height: u16) -> Self {
-        let buf = vec![PremulRgba8::from_u32(0); width as usize * height as usize];
+        // `zeroed_vec` routes through `alloc_zeroed` (calloc) so large targets stay
+        // backed by OS zero pages until rasterizer workers write them in parallel.
+        let buf = bytemuck::zeroed_vec(width as usize * height as usize);
         Self {
             width,
             height,
@@ -616,7 +618,10 @@ fn premultiply_rgba8_impl<S: Simd>(simd: S, data: &mut [u8]) -> bool {
     for pixel in tail.chunks_exact_mut(4) {
         let alpha = u16::from(pixel[3]);
         may_have_transparency |= alpha != 255;
-        let premultiply = |component| ((u16::from(component) * alpha + 255) >> 8) as u8;
+        let premultiply = |component| {
+            let t = u16::from(component) * alpha + 128;
+            ((t + (t >> 8)) >> 8) as u8
+        };
         pixel[0] = premultiply(pixel[0]);
         pixel[1] = premultiply(pixel[1]);
         pixel[2] = premultiply(pixel[2]);

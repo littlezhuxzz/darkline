@@ -31,8 +31,8 @@ impl Renderer<'_> {
         // zero to a nonzero alpha. Keep that constant rather than clipping the paint.
         let mut outside = [0];
         if mask.mask_type() == MaskType::Luminosity {
-            let [r, g, b, _] = mask.background_color().to_rgba().to_rgba8().map(f32::from);
-            outside[0] = (0.2126 * r + 0.7152 * g + 0.0722 * b).round() as u8;
+            let [r, g, b, _] = mask.background_color().to_rgba().to_rgba8();
+            outside[0] = rgb_luminosity(r, g, b);
         }
         if let Some(transfer) = mask.transfer_function() {
             transfer.apply_to(&mut outside);
@@ -59,7 +59,7 @@ impl Renderer<'_> {
         blend_mode: BlendMode,
     ) {
         self.groups.push(super::Group { layer: true, knockout: false });
-        self.push_group_layer(opacity, mask, blend_mode);
+        self.push_group_layer(opacity, mask, blend_mode, false);
     }
 
     /// A form XObject's transparency group.
@@ -79,13 +79,17 @@ impl Renderer<'_> {
             !isolated && (self.shape != 0 || (opacity == 1.0 && mask.is_none() && blend_mode == BlendMode::Normal));
         // A knockout group's elements composite with its initial backdrop, which for a
         // non-isolated one is what's under it: left out (docs/plans.md), its elements blend.
+        // A non-isolated, non-knockout group with Normal outer blend and opacity < 1 or a soft
+        // mask starts from a copy of the backdrop so inner blend modes see it, then interpolates
+        // back with opacity * mask (ISO 32000-1 §11.4.3–11.4.4, §11.6.5.2).
+        let backdrop = !isolated && !knockout && blend_mode == BlendMode::Normal;
         self.groups.push(super::Group { layer: !direct, knockout: knockout && isolated });
         if !direct {
-            self.push_group_layer(opacity, mask, blend_mode);
+            self.push_group_layer(opacity, mask, blend_mode, backdrop);
         }
     }
 
-    fn push_group_layer(&mut self, opacity: f32, mask: Option<SoftMask<'_>>, blend_mode: BlendMode) {
+    fn push_group_layer(&mut self, opacity: f32, mask: Option<SoftMask<'_>>, blend_mode: BlendMode, backdrop: bool) {
         // A knockout shape is all coverage.
         let (opacity, mask, blend_mode) =
             if self.shape != 0 { (1.0, None, BlendMode::Normal) } else { (opacity, mask, blend_mode) };
@@ -96,11 +100,15 @@ impl Renderer<'_> {
             mask
         };
         let blend = convert_blend_mode(blend_mode, self.theme);
-        if self.highlight_depth != 0 || blend.mix == vello_cpu::peniko::Mix::Screen {
+        if self.theme.is_dark() && (self.highlight_depth != 0 || blend.mix == vello_cpu::peniko::Mix::Screen) {
             self.highlight_depth += 1;
         }
         let coverage = mask.as_ref().map(|m| self.draw_soft_mask(m));
-        self.ctx.push_layer(None, Some(blend), Some(opacity), coverage, None);
+        if backdrop && self.shape == 0 {
+            self.ctx.push_backdrop_layer(Some(opacity), coverage);
+        } else {
+            self.ctx.push_layer(None, Some(blend), Some(opacity), coverage, None);
+        }
     }
 
     pub(super) fn pop_transparency_group(&mut self) {
@@ -150,26 +158,31 @@ fn raster_mask(
     let mut resources = vello_cpu::Resources::default();
     renderer.ctx.render_to(&mut pix, &mut resources);
 
-    let mut rendered_mask = match mask.mask_type() {
-        MaskType::Luminosity => Mask::new_luminance(&pix),
-        MaskType::Alpha => Mask::new_alpha(&pix),
+    let mut data: Vec<u8> = match mask.mask_type() {
+        // Use PDF's DeviceRGB-to-DeviceGray weights rather than
+        // Mask::new_luminance's CSS Rec.709 coefficients.
+        MaskType::Luminosity => pix.data().iter().map(|p| rgb_luminosity(p.r, p.g, p.b)).collect(),
+        MaskType::Alpha => {
+            if mask.transfer_function().is_none() {
+                return Mask::new_alpha(&pix);
+            }
+            pix.data().iter().map(|p| p.a).collect()
+        }
     };
 
     if let Some(transfer_function) = mask.transfer_function() {
-        // TODO: Allow deconstructing a mask in Vello CPU.
-        let mut map = Vec::with_capacity(
-            usize::from(rendered_mask.width()) * usize::from(rendered_mask.height()),
-        );
-
-        for y in 0..rendered_mask.height() {
-            for x in 0..rendered_mask.width() {
-                map.push(rendered_mask.sample(x, y));
-            }
-        }
-
-        transfer_function.apply_to(&mut map);
-        rendered_mask = Mask::from_parts(map, rendered_mask.width(), rendered_mask.height());
+        transfer_function.apply_to(&mut data);
     }
 
-    rendered_mask
+    Mask::from_parts(data, pix.width(), pix.height())
+}
+
+/// Convert a premultiplied (over black) or opaque RGB triple to PDF luminosity
+/// per ISO 32000-1 §11.5.3 and §10.3.2 (`0.30 * R + 0.59 * G + 0.11 * B`).
+/// Note: §11.5.3 specifies CIE Y for CIE-based group spaces; here all mask
+/// groups are already rasterized into RGB, so these weights are applied
+/// uniformly as in common PDF viewers.
+#[inline]
+fn rgb_luminosity(r: u8, g: u8, b: u8) -> u8 {
+    (0.3 * f32::from(r) + 0.59 * f32::from(g) + 0.11 * f32::from(b) + 0.5) as u8
 }

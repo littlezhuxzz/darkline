@@ -1,5 +1,6 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { display, window } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { activatePersistedPermissions, persistAndResolveUri } from '../common/FileBridge';
@@ -23,6 +24,11 @@ export default class EntryAbility extends UIAbility {
     );
     NativeBridge.setDarkMode(this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
     NativeBridge.setDensity(this.readDensity());
+    try {
+      NativeBridge.setDeviceModel(deviceInfo.productModel);
+    } catch (_err) {
+      // Ignore if the product model cannot be queried.
+    }
     activatePersistedPermissions(this.context).catch((err: Object) => {
       hilog.warn(DOMAIN, TAG, 'activatePersistedPermissions failed: %{public}s', JSON.stringify(err));
     }).finally(() => {

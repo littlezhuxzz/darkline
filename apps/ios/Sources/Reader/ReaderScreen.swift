@@ -2,7 +2,7 @@ import PhotosUI
 import SwiftUI
 
 extension EnvironmentValues {
-    @Entry var darkPages = false
+    @Entry var pageTheme = PageTheme.original
 }
 
 /// A document's screen: the pages, with the bars and sheets around them. The top bar has Share,
@@ -27,10 +27,45 @@ struct ReaderScreen: View {
     @SceneStorage("sidebar") private var sidebarShown = true
     /// The sidebar's width as dragged, for the window (shown as it fits: `sidebarWidth`).
     @SceneStorage(DocumentSidebar.widthKey) private var sidebarAsked = Double(DocumentSidebar.width)
-    @AppStorage(Tiles.darkPagesKey) private var defaultDarkPages = false
-    private var darkPages: Bool { session.darkPagesOverride ?? defaultDarkPages }
-    private var darkPagesOn: Binding<Bool> {
-        Binding(get: { darkPages }, set: { session.darkPagesOverride = $0 == defaultDarkPages ? nil : $0 })
+    @AppStorage(PageThemePrefs.themeKey) private var themeRaw = ""
+    @AppStorage(PageThemePrefs.legacyDarkKey) private var legacyDark = false
+    @AppStorage(PageThemePrefs.paperKey) private var paperRaw = ""
+    @AppStorage(PageThemePrefs.inkKey) private var inkRaw = ""
+    @AppStorage(PageThemePrefs.keepImagesKey) private var keepImagesStored = true
+    /// Bumped on PageThemePrefs.didChange so changes saved elsewhere land in the same frame.
+    @State private var prefsTick = 0
+    /// The global default appearance: @AppStorage observes its keys, the prefs read the fresh values.
+    private var defaultAppearance: PageAppearance {
+        _ = themeRaw; _ = legacyDark
+        return PageThemePrefs.appearance
+    }
+    /// The custom pair and image switch, observed through @AppStorage so edits update live.
+    private var customPaper: UInt32 {
+        _ = paperRaw
+        return PageThemePrefs.customPaper
+    }
+    private var customInk: UInt32 {
+        _ = inkRaw
+        return PageThemePrefs.customInk
+    }
+    private var keepImages: Bool {
+        _ = keepImagesStored
+        return PageThemePrefs.keepImages
+    }
+    private var defaultPageTheme: PageTheme {
+        _ = prefsTick
+        return defaultAppearance.resolve(appDark: scheme == .dark, paper: customPaper, ink: customInk, keepImages: keepImages)
+    }
+    private var pageTheme: PageTheme {
+        _ = prefsTick
+        if let preset = session.pageThemeOverride {
+            return preset.resolve(paper: customPaper, ink: customInk, keepImages: keepImages)
+        }
+        return defaultPageTheme
+    }
+    /// Any open document pinned to Custom: its Settings editor shows too.
+    private var anyDocumentUsesCustom: Bool {
+        session.pageThemeOverride == .custom || (tabs?.sessions.values.contains { $0.pageThemeOverride == .custom } ?? false)
     }
     /// Dim original pages only, keeping the preference when switching paper.
     @AppStorage("dim-pages") private var dimmed = false
@@ -99,10 +134,8 @@ struct ReaderScreen: View {
     // Xcode 27, and Xcode 26's gave up ("unable to type-check this expression in reasonable time").
     var body: some View {
         sharing
-            .environment(\.darkPages, darkPages)
-            .onChange(of: defaultDarkPages) { _, dark in
-                if session.darkPagesOverride == dark { session.darkPagesOverride = nil }
-            }
+            .environment(\.pageTheme, pageTheme)
+            .onReceive(NotificationCenter.default.publisher(for: PageThemePrefs.didChange)) { _ in prefsTick &+= 1 }
             .onChange(of: readingStyle) { _, s in s.save() }
             // Another tab's document: what this screen had open over the last one goes.
             .onChange(of: ObjectIdentifier(session)) {
@@ -411,6 +444,11 @@ struct ReaderScreen: View {
         editing
             .sheet(isPresented: $session.resultsShown) { ResultsSheet(session: session) }
             .sheet(isPresented: $pagesShown) { PagesSheet(session: session) }
+            // Change page colours…: Settings with the custom colour editor open; it changes no preset.
+            .sheet(isPresented: $session.settingsShown) {
+                SettingsView(revealCustomColours: true, anyDocumentUsesCustom: anyDocumentUsesCustom)
+                    .presentationSizing(.page)
+            }
             // Share's export: its progress over the reader (the Export sheet's is in its button).
             .overlay { if let job = session.exporting, !job.toFiles { ExportProgress(job: job) { session.cancelExport() } } }
             .sheet(isPresented: $exportShown) { ExportSheet(session: session) }
@@ -516,8 +554,8 @@ struct ReaderScreen: View {
 
     private var moreMenuReady: some View {
         // Every platform's ⋯ alike (Android's android-export c1cb5d26): an icon on every command, the
-        // same symbols for the same commands, groups between dividers, the view's toggles and the fit's
-        // two words each marked while on, and only what applies.
+        // same symbols for the same commands, groups between dividers, the view's toggles and fit
+        // choices each marked while on, and only what applies.
         Menu {
             // iOS 26 stops a bar button's menu at about 520 points, however tall the screen, and cuts
             // the row there: the commands and the view's toggles go three to a row (a fourth and more
@@ -564,25 +602,57 @@ struct ReaderScreen: View {
             if regular, !session.readingText {
                 Section { Menu(Strings.add, systemImage: "plus.circle") { AddItems(session: session) } }
             }
-            ControlGroup {
-                if !readingInBar {
-                    Toggle(isOn: readingOn) { Label(Strings.readingMode, systemImage: "doc.plaintext") }
-                }
-                if !session.readingText {
-                    Toggle(isOn: darkPagesOn) { Label(Strings.darkPages, systemImage: "moon") }
-                        .accessibilityIdentifier("dark-pages")
-                    if !darkPages {
-                        Toggle(isOn: $dimmed) { Label(Strings.dimPages, systemImage: "sun.min") }
+            if !readingInBar || !session.readingText {
+                ControlGroup {
+                    if !readingInBar {
+                        Toggle(isOn: readingOn) { Label(Strings.readingMode, systemImage: "doc.plaintext") }
                     }
-                    // Notes' markers on the pages (highlights stay: they're the page's marks).
-                    Toggle(isOn: $showNotes) { Label(Strings.showNotes, systemImage: "text.bubble") }
+                    if !session.readingText {
+                        if !pageTheme.isDark {
+                            Toggle(isOn: $dimmed) { Label(Strings.dimPages, systemImage: "sun.min") }
+                        }
+                        // Notes' markers on the pages (highlights stay: they're the page's marks).
+                        Toggle(isOn: $showNotes) { Label(Strings.showNotes, systemImage: "text.bubble") }
+                    }
+                }
+                // Per-tab page appearance: a radio group of its own, outside any ControlGroup.
+                if !session.readingText {
+                    Menu {
+                        Button {
+                            session.pageThemeOverride = nil
+                        } label: {
+                            if session.pageThemeOverride == nil { Label(Strings.pageAppearanceUseDefault, systemImage: "checkmark") } else { Text(Strings.pageAppearanceUseDefault) }
+                        }
+                        Divider()
+                        ForEach(PagePreset.allCases) { preset in
+                            Button {
+                                session.pageThemeOverride = preset
+                            } label: {
+                                if session.pageThemeOverride == preset { Label(preset.name, systemImage: "checkmark") } else { Text(preset.name) }
+                            }
+                        }
+                        Divider()
+                        Button(Strings.pageAppearanceChangeColours, systemImage: "paintpalette") { session.settingsShown = true }
+                    } label: {
+                        Label(Strings.pageAppearance, systemImage: "circle.lefthalf.filled")
+                    }
+                    .accessibilityIdentifier("page-appearance")
                 }
             }
-            Picker(selection: $fitPage) {
-                Text(Strings.fitWidth).tag(false)
-                Text(Strings.fitPage).tag(true)
-            } label: { EmptyView() }
-                .pickerStyle(.palette)
+            // Complementary toggles in a ControlGroup rather than .pickerStyle(.palette): iOS 26's
+            // palette menu sizes a text-only selected item's backdrop as a ~38×38 icon square on
+            // open instead of wrapping the button, whereas ControlGroup gives each choice an equal
+            // full-width cell and matching full-cell selection pill.
+            ControlGroup {
+                Toggle(isOn: Binding(get: { !fitPage }, set: { if $0 { fitPage = false } })) {
+                    Label(Strings.fitWidth, systemImage: "arrow.left.and.right")
+                }
+                .accessibilityIdentifier("fit-width")
+                Toggle(isOn: Binding(get: { fitPage }, set: { if $0 { fitPage = true } })) {
+                    Label(Strings.fitPage, systemImage: "doc")
+                }
+                .accessibilityIdentifier("fit-page")
+            }
             if regular, let tabs {
                 Button(tabs.strip.layout.vertical ? TabText.switchHorizontalTabs : TabText.switchVerticalTabs, systemImage: tabs.strip.layout.vertical ? "rectangle.split.2x1" : "rectangle.split.1x2") {
                     tabs.setLayout(vertical: !tabs.strip.layout.vertical)
@@ -686,6 +756,7 @@ private struct ToolGroup: ViewModifier {
 /// pages steps through what it found.
 private struct SearchPanel: View {
     @Bindable var session: ReaderSession
+    @Environment(\.colorScheme) private var scheme
     /// A panel came up over the pages (Aa's): the keyboard goes, or it would hide it.
     var covered = false
     /// The field's height, for the pages' room under it.
@@ -714,7 +785,7 @@ private struct SearchPanel: View {
             .padding(.trailing, 2)
             .surface(in: .capsule, interactive: true)
             .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: fieldHeight)
-            let found = focused ? session.commands(matching: session.query) : []
+            let found = focused ? session.commands(matching: session.query, appDark: scheme == .dark) : []
             if !found.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(Strings.commands)

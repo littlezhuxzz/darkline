@@ -11,7 +11,7 @@ use reader_core::{CancelToken, Rect, Size};
 use reader_i18n::t;
 use rune::{Color, Cursor, Drag, El, Icon, Live, Phase, Pixels, PointerEvent, Tx, col, el, row, text};
 use rune_kit::shell::SidebarRow;
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, channel};
@@ -632,6 +632,7 @@ fn put(s: &mut App, side: usize, g: f32, fx: Option<f32>) -> bool {
         return false;
     }
     let vp = if focused { app_vp } else { v.viewport };
+    v.stop_coast();
     v.scroll[1] = target.0;
     if let Some(x) = target.1 {
         v.scroll[0] = x;
@@ -649,6 +650,9 @@ pub fn realign(s: &mut App) {
     let lead = sp.focus;
     let Some(tab) = s.tab() else { return };
     let g = m.across(lead, view_g(m, lead, &tab.view, tab.view.scroll[1] + s.viewport[1] * 0.5));
+    if let Some(v) = side_view_mut(s, 1 - lead) {
+        v.stop_coast();
+    }
     if let Some(c) = &mut s.compare {
         c.glide = Some((1 - lead, g));
     }
@@ -877,6 +881,7 @@ pub fn change_map(app: &App, k: &Kit, dark: bool, v: &View) -> Option<El> {
         .child(el().key("change-box").absolute(0.0, 0.0).live_rect(&c.view_box).fill(c_.text_faint.alpha(if c.drag.is_some() { 0.35 } else { 0.15 })))
         .on_drag(move |s: &mut App, d: &mut Drag, _tx: &mut Tx| map_drag(s, d, h))
         .on_wheel(|s: &mut App, e: rune::WheelEvent, tx: &mut Tx| {
+            s.alt_tap = None;
             let (dx, dy) = if e.mods.shift && e.dx == 0.0 { (e.dy, 0.0) } else { (e.dx, e.dy) };
             let moved = crate::split::route(s, Some(1), |s| s.pan(-dx, -dy));
             place_box(s);
@@ -1126,6 +1131,15 @@ pub fn toolbar(s: &App, k: &Kit) -> Vec<El> {
         out.push(tool(&DOWN, t::next_change(), crate::keymap::label("next-change")).on_press(next).build(k).key("change-next").preserve_focus_on_press(true));
     }
     out.push(text(words).font(k.ty.ui.features(crate::chrome::TNUM)).color(k.c.text_muted).ml(4.0).single_line().key("change-count"));
+    out.push(
+        Button::new(t::overlay_toggle())
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(crate::overlay::toggle_from_compare)
+            .build(k)
+            .key("compare-overlay")
+            .preserve_focus_on_press(true),
+    );
     out
 }
 

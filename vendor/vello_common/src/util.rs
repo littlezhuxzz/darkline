@@ -102,11 +102,19 @@ where
 
 impl<T> Div255Ext for T
 where
-    T: private::Sealed + core::ops::Add<u16, Output = T> + core::ops::Shr<u32, Output = T>,
+    T: private::Sealed
+        + Copy
+        + core::ops::Add<u16, Output = T>
+        + core::ops::Add<T, Output = T>
+        + core::ops::Shr<u32, Output = T>,
 {
     #[inline(always)]
     fn div_255(self) -> Self {
-        (self + 255_u16) >> 8_u32
+        // Exact round-to-nearest division by 255 for all values in 0..=65152
+        // without u16 overflow (65152 + 128 + 255 == 65535), avoiding the
+        // +0.5 LSB upward bias of `(x + 255) >> 8` across nested blends.
+        let t = self + 128_u16;
+        (t + (t >> 8_u32)) >> 8_u32
     }
 }
 
@@ -359,6 +367,20 @@ impl<T: Clear> RetainVec<T> {
     /// Clear the elements in this vector.
     pub fn clear(&mut self) {
         self.len = 0;
+    }
+
+    /// Patched: drop retained elements past `max_len` and trim the remaining entries with `trim`.
+    pub fn shrink_retained(&mut self, max_len: usize, mut trim: impl FnMut(&mut T)) {
+        let keep = max_len.max(self.len);
+        if self.inner.len() > keep {
+            self.inner.truncate(keep);
+        }
+        if self.inner.capacity() > keep.saturating_mul(2).max(64) {
+            self.inner.shrink_to(keep);
+        }
+        for item in &mut self.inner {
+            trim(item);
+        }
     }
 
     /// Resize the vector.

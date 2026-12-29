@@ -32,12 +32,18 @@ pub fn open_document(path: &Path, password: Option<&str>) -> Result<Document> {
     Document::open_with_password(path, password)
 }
 
-/// A tab must outlive an in-place rewrite. Mapping the file would let a truncation change the
-/// pages under the renderer or fault on a later read, even before the watcher hears about it.
-pub(crate) fn tab_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Tabs up to this size are copied into memory on open so an in-place rewrite or truncation by
+/// another app (such as a typesetter) cannot fault a mapping on Unix or fail with
+/// `ERROR_USER_MAPPED_FILE` on Windows. Larger files are memory-mapped through `Document::open_file`
+/// so large PDFs do not consume their full file size in private RAM or pay a full-file copy on open.
+pub(crate) const TAB_COPY_MAX: u64 = 64 << 20;
+
+/// Trailing bytes inspected to verify `%%EOF` on a large mapped file without reading the whole file
+/// (matching the last-1024-byte trailer window in PDF 1.7 Appendix H and `hayro`).
+const EOF_TAIL_LEN: u64 = 1024;
+
+fn read_exact_file(file: std::fs::File, len: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{ErrorKind, Read};
-    let file = reader_ops::pdf::durable::open_nofollow(path)?;
-    let len = file.metadata()?.len();
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(usize::try_from(len).map_err(|_| ErrorKind::FileTooLarge)?).map_err(|_| ErrorKind::OutOfMemory)?;
     file.take(len).read_to_end(&mut bytes)?;
@@ -45,6 +51,44 @@ pub(crate) fn tab_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
         return Err(ErrorKind::UnexpectedEof.into());
     }
     Ok(bytes)
+}
+
+pub(crate) fn open_tab(path: &Path, password: Option<&str>) -> Result<Document> {
+    open_tab_with_limit(path, password, false, TAB_COPY_MAX)
+}
+
+/// Like `open_tab`, but requires a trailing `%%EOF` marker so an interrupted rewrite is rejected
+/// with `InvalidPdf` instead of opening via repair during live reload.
+pub(crate) fn open_tab_complete(path: &Path, password: Option<&str>) -> Result<Document> {
+    open_tab_with_limit(path, password, true, TAB_COPY_MAX)
+}
+
+pub(crate) fn open_tab_with_limit(path: &Path, password: Option<&str>, require_eof: bool, copy_max: u64) -> Result<Document> {
+    use std::io::{ErrorKind, Read, Seek, SeekFrom};
+    let io = |e: std::io::Error| reader_core::Error::new(reader_core::ErrorKind::Io, format!("{}: {e}", path.display()));
+    let mut file = reader_ops::pdf::durable::open_nofollow(path).map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    if len <= copy_max {
+        let bytes = read_exact_file(file, len).map_err(io)?;
+        if require_eof && !bytes.trim_ascii_end().ends_with(b"%%EOF") {
+            return Err(reader_core::Error::new(reader_core::ErrorKind::InvalidPdf, "missing %%EOF trailer"));
+        }
+        return Document::from_bytes(bytes, password);
+    }
+    if require_eof {
+        let tail_start = len.saturating_sub(EOF_TAIL_LEN);
+        let expect = (len - tail_start) as usize;
+        file.seek(SeekFrom::Start(tail_start)).map_err(io)?;
+        let mut tail = Vec::with_capacity(expect);
+        file.by_ref().take(expect as u64).read_to_end(&mut tail).map_err(io)?;
+        if tail.len() != expect || file.metadata().map_err(io)?.len() != len {
+            return Err(io(std::io::Error::from(ErrorKind::UnexpectedEof)));
+        }
+        if !tail.trim_ascii_end().ends_with(b"%%EOF") {
+            return Err(reader_core::Error::new(reader_core::ErrorKind::InvalidPdf, "missing %%EOF trailer"));
+        }
+    }
+    Document::open_file(file, &path.display().to_string(), password)
 }
 
 /// Quick inspection of `path`'s leading bytes to classify an open failure.
@@ -128,7 +172,7 @@ pub fn write(target: &Target, bytes: &[u8]) -> std::result::Result<(), String> {
         Err(e) => return Err(e.to_string()),
     };
     std::io::Write::write_all(&mut f, bytes)
-        .and_then(|_| f.sync_all())
+        .and_then(|_| reader_ops::pdf::durable::sync_file(&f))
         .and_then(|_| {
             drop(f);
             reader_ops::pdf::durable::replace(&temp, target)
@@ -167,12 +211,12 @@ pub fn put(from: &Path, target: &Target) -> std::io::Result<PathBuf> {
                 let mut src = std::fs::File::open(from)?;
                 let mut dst = std::fs::OpenOptions::new().write(true).truncate(true).open(target)?;
                 std::io::copy(&mut src, &mut dst)?;
-                dst.sync_all()?;
+                reader_ops::pdf::durable::sync_file(&dst)?;
                 return Ok(());
             }
             Err(e) => return Err(e),
         };
-        let r = std::fs::File::open(from).and_then(|mut from| std::io::copy(&mut from, &mut f)).and_then(|_| f.sync_all()).and_then(|_| {
+        let r = std::fs::File::open(from).and_then(|mut from| std::io::copy(&mut from, &mut f)).and_then(|_| reader_ops::pdf::durable::sync_file(&f)).and_then(|_| {
             drop(f);
             reader_ops::pdf::durable::replace(&near, target)
         });
@@ -260,11 +304,16 @@ fn recents(mut options: FileDialogOptions) -> FileDialogOptions {
     options
 }
 
+/// The system's Save dialog; `then` on every outcome, with `None` when cancelled or failed.
+pub fn ask_save_result(tx: &mut Tx, options: FileDialogOptions, then: impl FnOnce(&mut App, Option<Target>, &mut Tx) + 'static) {
+    tx.save_file(recents(options), move |s: &mut App, result, tx| then(s, result.ok().flatten(), tx));
+}
+
 /// The system's Save dialog; `then` when a place was chosen.
 pub fn ask_save(tx: &mut Tx, options: FileDialogOptions, then: impl FnOnce(&mut App, Target, &mut Tx) + 'static) {
-    tx.save_file(recents(options), move |s: &mut App, result, tx| {
-        if let Ok(Some(path)) = result {
-            then(s, path, tx);
+    ask_save_result(tx, options, move |s, target, tx| {
+        if let Some(target) = target {
+            then(s, target, tx);
         }
     });
 }

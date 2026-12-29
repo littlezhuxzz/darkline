@@ -8,6 +8,7 @@ pub mod autosave;
 pub mod bookmarks;
 pub mod crop;
 pub mod document;
+pub mod elements;
 pub mod flatten;
 pub mod forms;
 pub mod greyscale;
@@ -15,22 +16,28 @@ pub mod image_pages;
 pub mod impose;
 pub mod interleave;
 pub mod markup;
+pub mod markups_list;
+pub mod measure;
 pub mod notes;
 pub mod page_commands;
 pub mod pages;
 pub mod pdfa;
 pub mod picture;
+pub(crate) mod placement;
 pub mod redact;
 pub(crate) mod reload;
 pub mod replace;
 pub mod sign;
+pub mod replace_pages;
 pub mod split_merge;
 pub mod stamping;
 pub mod stamps;
+pub mod table_edit;
 pub mod text_box;
 pub mod text_edit;
 #[cfg(target_arch = "wasm32")]
 pub mod text_fonts;
+pub mod tool_palette;
 pub mod watermarks;
 
 use reader_i18n::t;
@@ -97,6 +104,8 @@ pub struct TabEdit {
     /// Revisions of editors before this one (a save starts the history again), so the document's
     /// rev never comes round to one an agent read before.
     revs: u64,
+    /// Cached `flatten::can_flatten` result so per-poll menu-bar sync stays O(1).
+    pub(crate) flatten_cache: std::cell::Cell<Option<flatten::FlattenCache>>,
 }
 
 impl TabEdit {
@@ -127,6 +136,8 @@ pub enum Panel {
     Layers,
     /// A plugin's panel (plugins), listed only when an enabled plugin contributes one.
     Plugins,
+    /// The tool palette (tool_palette.rs), listed only when enabled.
+    ToolPalette,
 }
 
 impl Panel {
@@ -135,6 +146,7 @@ impl Panel {
         match self {
             Panel::Outline => "outline",
             Panel::Layers => "layers",
+            Panel::ToolPalette => "tool-palette",
             Panel::Pages | Panel::Changes | Panel::Plugins => "",
         }
     }
@@ -143,6 +155,7 @@ impl Panel {
         match s {
             "outline" => Panel::Outline,
             "layers" => Panel::Layers,
+            "tool-palette" => Panel::ToolPalette,
             _ => Panel::Pages,
         }
     }
@@ -205,8 +218,14 @@ pub struct Edit {
     pub error: Option<String>,
     /// Marking up: the tool armed, the colours, the picked annotation.
     pub mk: markup::State,
+    /// The markups list drawer: open state, height, filters and inline editing.
+    pub ml: markups_list::State,
+    /// Measuring: the tool, drafts and scale.
+    pub ms: measure::State,
     /// The notes sidebar, its search, a note pointed at.
     pub nt: notes::State,
+    /// The tool palette sidebar, its sets, dialogs and placing mode.
+    pub tp: tool_palette::State,
     /// Areas marked for redaction.
     pub rd: redact::State,
     /// The form field being filled.
@@ -219,6 +238,9 @@ pub struct Edit {
     pub sg: sign::State,
     /// Stamps (the Stamp tool): the library, one being made, placed or turned.
     pub sp: stamping::State,
+    /// What the Edit tool has picked of the page's own: text, a table's cell.
+    pub el: elements::State,
+    pub(crate) placement: placement::State,
     /// A line of text being edited.
     pub te: text_edit::State,
     /// A text box being typed in.
@@ -233,8 +255,8 @@ pub struct Edit {
     pub rp: replace::State,
     /// Flatten forms and markup.
     pub fl: flatten::State,
-    /// Split PDF, merge PDFs and related page operations.
-    pub sm: split_merge::State,
+    /// Replacing pages: replace pages from a revised PDF while keeping their markups.
+    pub rpg: replace_pages::State,
     /// Watermarks.
     pub wm: watermarks::State,
     /// PDF/A conversion.
@@ -266,10 +288,11 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         }
     }
     sign_changed
-        | document::poll(s)
+        | document::poll(s, tx)
         | stamps::poll(s)
         | bookmarks::poll(s)
         | text_edit::poll(s)
+        | elements::poll(s, tx)
         | replace::poll(s)
         | crop::poll(s)
         | flatten::poll(s)
@@ -279,6 +302,10 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         | pdfa::poll(s)
         | greyscale::poll(s)
         | accessibility::poll(s)
+        | markups_list::poll(s)
+        | measure::poll(s)
+        | tool_palette::poll(s)
+        | replace_pages::poll(s)
 }
 
 /// A document dialog owns the keyboard.
@@ -287,7 +314,7 @@ pub fn dialog_open(s: &App) -> bool {
         return true;
     }
     let e = &s.edit;
-    e.signed_save.is_some() || e.st.open.is_some() || e.dc.open.is_some() || e.rd.confirm || sign::dialog_open(s) || stamping::dialog_open(s) || e.cr.size_open || e.fl.open || e.sm.split.open || e.sm.merge.open || impose::is_open() || e.wm.open || e.pa.open || greyscale::is_open() || e.a11y.open
+    e.signed_save.is_some() || e.st.open.is_some() || e.dc.open.is_some() || e.rd.confirm || sign::dialog_open(s) || stamping::dialog_open(s) || e.cr.size_open || e.fl.open || split_merge::is_open() || impose::is_open() || e.wm.open || e.pa.open || greyscale::is_open() || e.a11y.open || tool_palette::dialog_open(s) || replace_pages::dialog_open(s)
 }
 
 pub fn dialogs(s: &App, k: &Kit, layer: &mut Vec<El>) {
@@ -301,6 +328,8 @@ pub fn dialogs(s: &App, k: &Kit, layer: &mut Vec<El>) {
     pdfa::layers(s, k, layer);
     greyscale::layers(s, k, layer);
     accessibility::layers(s, k, layer);
+    tool_palette::dialog(s, k, layer);
+    replace_pages::dialog(s, k, layer);
 }
 
 // ---- The sidebar ----
@@ -313,7 +342,7 @@ pub fn shows_outline(s: &App) -> bool {
 pub fn toggle_sidebar(s: &mut App) {
     s.sidebar = !s.sidebar;
     // A narrow window has room for one sidebar.
-    if s.sidebar && notes::cramped(s) {
+    if s.sidebar && notes::cramped_for(s, crate::chrome::clamp_sidebar_w(s.sidebar_w)) {
         s.edit.nt.open = false;
     }
     s.mark_dirty();
@@ -347,7 +376,7 @@ pub fn show_panel_transient(s: &mut App, panel: Panel) {
 
 fn show_panel_only(s: &mut App, panel: Panel) {
     s.edit.panel = panel;
-    if !s.sidebar && notes::cramped(s) {
+    if !s.sidebar && notes::cramped_for(s, crate::chrome::clamp_sidebar_w(s.sidebar_w)) {
         s.edit.nt.open = false;
     }
     s.sidebar = true;
@@ -381,6 +410,14 @@ pub fn sync_panel(s: &mut App) -> bool {
         }
         return true;
     }
+    // The tool palette is available only while enabled.
+    if s.edit.panel == Panel::ToolPalette && !tool_palette::enabled(s) {
+        s.edit.panel = Panel::Pages;
+        if s.edit.panel_override_tab == Some(id) {
+            s.edit.panel_override_tab = None;
+        }
+        return true;
+    }
     // Respect an explicit override on this tab (such as opening Outline on an outline-less PDF
     // to add or generate bookmarks, or a transient presentation exit) until switching away.
     if s.edit.panel_override_tab == Some(id) {
@@ -390,6 +427,7 @@ pub fn sync_panel(s: &mut App) -> bool {
         return false;
     }
     let desired = match s.edit.preferred_panel {
+        Panel::ToolPalette if tool_palette::enabled(s) => Panel::ToolPalette,
         Panel::Layers if layered => Panel::Layers,
         Panel::Plugins if crate::plugins::has_panels(s) => Panel::Plugins,
         Panel::Outline if outlined => Panel::Outline,
@@ -405,9 +443,9 @@ pub fn sync_panel(s: &mut App) -> bool {
 
 /// The sidebar's column: the switch between its panels (in a row level with the frame's
 /// toolbar) over the pages, or over `outline` (the outline, the layers or the changes).
-pub fn sidebar(s: &App, k: &Kit, dark: bool, outline: Option<El>) -> El {
+pub fn sidebar(s: &App, k: &Kit, dark: bool, outline: Option<El>, width: f32) -> El {
     // F6's region for the pages and the outline.
-    let mut side = col().key("sidebar").role("navigation").label(t::sidebar()).w(crate::chrome::SIDEBAR_W).h_full().min_h(0.0);
+    let mut side = col().key("sidebar").role("navigation").label(t::sidebar()).w(width).h_full().min_h(0.0);
     {
         // Pages and Outline; Layers for a document that has some; comparing, the changes;
         // Plugins while one is enabled with a panel. Each with its icon for where the words
@@ -419,6 +457,9 @@ pub fn sidebar(s: &App, k: &Kit, dark: bool, outline: Option<El>) -> El {
         if layered {
             panels.push((Panel::Layers, t::layers(), &crate::layers::ICON, "layers"));
         }
+        if tool_palette::enabled(s) {
+            panels.push((Panel::ToolPalette, t::tool_palette_tab(), &tool_palette::ICON, "tool-palette"));
+        }
         if comparing {
             panels.push((Panel::Changes, t::changes(), &ic::REVIEW, ""));
         }
@@ -427,6 +468,7 @@ pub fn sidebar(s: &App, k: &Kit, dark: bool, outline: Option<El>) -> El {
         }
         let shown = match s.edit.panel {
             _ if outline.is_none() => Panel::Pages,
+            Panel::ToolPalette if tool_palette::enabled(s) => Panel::ToolPalette,
             Panel::Changes if comparing => Panel::Changes,
             Panel::Layers if layered => Panel::Layers,
             Panel::Plugins if plugin_panels => Panel::Plugins,
@@ -435,7 +477,7 @@ pub fn sidebar(s: &App, k: &Kit, dark: bool, outline: Option<El>) -> El {
         let picked = panels.iter().position(|p| p.0 == shown).unwrap_or(0);
         let labels: Vec<&str> = panels.iter().map(|p| p.1).collect();
         let tabs = |labels: &[&str]| {
-            let mut pick = SegmentedControl::new(labels, Some(picked)).width(Some(crate::chrome::SIDEBAR_W - 16.0)).label(t::sidebar());
+            let mut pick = SegmentedControl::new(labels, Some(picked)).width(Some((width - 16.0).max(0.0))).label(t::sidebar());
             for (i, p) in panels.iter().enumerate().filter(|(_, p)| !p.3.is_empty()) {
                 pick = pick.shortcut(i, crate::keymap::label(p.3));
             }
@@ -532,6 +574,8 @@ pub(crate) fn editor_at(s: &mut App, i: usize) -> Option<&mut Editor> {
             eprintln!("trace: editor opened for {} in {:.1} ms", tab.title, t0.elapsed().as_secs_f32() * 1000.0);
         }
         tab.edit.signed = doc.is_signed();
+        let warm = doc.clone();
+        let _ = crate::background::spawn("page-keys", move || warm.warm_keys());
         tab.edit.editor = Some(Editor::new(doc, base, keys, ckeys));
     }
     tab.edit.editor.as_mut()
@@ -552,6 +596,7 @@ pub(crate) fn restore_with_saved(s: &mut App, i: usize, doc: EditDoc, saved: u64
     let Some(tab) = s.tabs.get_mut(i) else { return false };
     tab.edit.signed = doc.is_signed();
     tab.edit.editor = Some(Editor { saved, rebased, saved_file, ..Editor::new(doc, base, keys, ckeys) });
+    tab.edit.flatten_cache.set(None);
     show(s, i);
     true
 }
@@ -622,10 +667,12 @@ pub(crate) fn apply_to(s: &mut App, i: usize, op: Op) -> Result<reader_ops::edit
 /// thread), left as applying those operations here (`apply_to`) would. The history's length
 /// before them.
 pub(crate) fn take_applied(s: &mut App, i: usize, doc: EditDoc) -> Option<usize> {
-    let ed = s.tabs.get_mut(i)?.edit.editor.as_mut()?;
+    let te = &mut s.tabs.get_mut(i)?.edit;
+    let ed = te.editor.as_mut()?;
     let before = ed.doc.history().len();
     ed.groups.retain(|g| g.end <= before);
     ed.doc = doc;
+    te.flatten_cache.set(None);
     Some(before)
 }
 
@@ -655,6 +702,8 @@ pub(crate) fn apply_ops(s: &mut App, i: usize, rev: u64, first_source: usize, af
 
 /// Apply an operation to the active tab and show the result.
 pub fn apply(s: &mut App, op: Op) -> Option<reader_ops::edit::OpResult> {
+    // What the arrow keys moved comes first, as its own edit.
+    elements::settle(s);
     // A new edit ends the generated outline's Undo note (`bookmarks::accept` sets it after).
     s.edit.ol.applied = None;
     let ed = editor(s)?;
@@ -663,6 +712,7 @@ pub fn apply(s: &mut App, op: Op) -> Option<reader_ops::edit::OpResult> {
         Ok(r) => {
             ed.groups.retain(|g| g.end <= before);
             s.edit.error = None;
+            s.edit.el.error = None;
             show(s, s.active);
             Some(r)
         }
@@ -731,7 +781,7 @@ pub fn undo(s: &mut App) {
     // Toolbar presses keep focus. Finish typing first so Undo takes back those words and
     // Redo can restore them; keep an open editor showing an inline error or overflow decision.
     markup::close_note(s);
-    if !forms::leave_focused(s) || !text_edit::commit(s) || !text_box::commit(s) {
+    if !forms::leave_focused(s) || !text_edit::commit(s) || !text_box::commit(s) || !elements::commit(s) {
         return;
     }
     s.edit.ol.renaming = None;
@@ -754,7 +804,7 @@ pub fn redo(s: &mut App) {
     // What's being typed is kept, never dropped: changed, it's a new edit, which leaves nothing
     // to redo; untouched, it closes and the redo goes ahead.
     markup::close_note(s);
-    if !forms::leave_focused(s) || !text_edit::commit(s) || !text_box::commit(s) || !can_redo(s) {
+    if !forms::leave_focused(s) || !text_edit::commit(s) || !text_box::commit(s) || !elements::commit(s) || !can_redo(s) {
         return;
     }
     s.edit.ol.renaming = None;
@@ -857,6 +907,7 @@ pub(crate) fn show(s: &mut App, i: usize) {
     }
     // The pick and the rename are the tab in view's; an edit to a tab behind leaves them.
     if i == s.active {
+        let _ = markup::left(s);
         let keep_selected = s.edit.ol.selected.filter(|i| *i < rows);
         bookmarks::select(s, keep_selected);
         s.edit.ol.renaming = s.edit.ol.renaming.filter(|i| *i < rows);
@@ -894,6 +945,7 @@ pub(crate) fn show(s: &mut App, i: usize) {
             }
         }
         s.ocr.carry(o, n, &ocr_pairs);
+        crate::link_preview::forget_doc(s, o);
         s.prefetch.forget(o);
         s.prefetched.retain(|(d, _)| *d != o);
     }
@@ -1128,7 +1180,10 @@ fn redactions(doc: &EditDoc) -> Vec<(usize, Vec<[f64; 4]>)> {
         if let Op::Redact { areas, .. } = op
             && !h[i + 1..].iter().any(|o| matches!(o, Op::SetPages { .. } | Op::Rotate { .. } | Op::Crop { .. } | Op::Uncrop { .. } | Op::Resize { .. }))
         {
-            out.extend(areas.iter().cloned());
+            // Keep checking unreplaced pages when a later ReplacePages swaps only some sheets.
+            out.extend(areas.iter().filter(|(page, _)| {
+                !h[i + 1..].iter().any(|o| matches!(o, Op::ReplacePages { mappings, .. } if mappings.iter().any(|(b, _)| b == page)))
+            }).cloned());
         }
     }
     out
@@ -1199,7 +1254,7 @@ enum Unsaved {
 /// Whether an inline edit or a signature in progress must hold off an automatic restart.
 #[cfg(any(test, feature = "updates"))]
 pub(crate) fn has_uncommitted(s: &App) -> bool {
-    sign::dialog_open(s) || forms::has_uncommitted(s) || text_edit::has_uncommitted(s) || text_box::has_uncommitted(s) || markup::has_uncommitted(s)
+    sign::dialog_open(s) || forms::has_uncommitted(s) || text_edit::has_uncommitted(s) || text_box::has_uncommitted(s) || elements::has_uncommitted(s) || markup::has_uncommitted(s)
 }
 
 /// Whether tab `tab_id` holds uncommitted inline typing (form field, text edit, text box, or note).
@@ -1208,14 +1263,15 @@ pub(crate) fn has_uncommitted_in(s: &App, tab_id: u64) -> bool {
     forms::has_uncommitted_in(s, tab_id)
         || text_edit::has_uncommitted_in(s, tab_id)
         || text_box::has_uncommitted_in(s, tab_id)
+        || elements::has_uncommitted_in(s, tab_id)
         || markup::has_uncommitted_in(s, tab_id)
 }
 
-/// What's being typed into a form field, a text edit, a text box or a note, taken into the
+/// What's being typed into a form field, a text edit, a table's cell, a text box or a note, taken into the
 /// document before a save or close. Returns false if any active editor refused to commit (e.g. an
 /// overflowing paragraph, a form script refusal, or unrepresentable text-box characters).
 pub(crate) fn commit_typing(s: &mut App) -> bool {
-    let ok = forms::commit(s) & text_edit::commit(s) & text_box::commit(s);
+    let ok = forms::commit(s) & text_edit::commit(s) & text_box::commit(s) & elements::commit(s);
     markup::close_note(s);
     ok
 }
@@ -1354,7 +1410,8 @@ fn save_to(s: &mut App, i: usize, to: Option<PathBuf>, over: bool) -> bool {
         ed.mark_saved(mode == "rewrite", file_stamp(&path));
         #[cfg(feature = "fs")]
         {
-            // Capture it as an owned snapshot now, never by mapping or re-reading a potentially replaced path.
+            // Capture the saved revision now through open_tab (copied when small, mapped when large),
+            // never re-reading the path later after another process may have replaced it.
             ed.saved_pdf = Some(crate::files::open_tab(&path, document::password(&path).as_deref()));
             forms::refresh_targets(ed, &path, &mut tab.edit.fields);
         }
@@ -1448,6 +1505,7 @@ pub(crate) fn reopen(s: &mut App, i: usize, path: PathBuf) {
             }
         }
         s.ocr.carry(o, nid, &pairs);
+        crate::link_preview::forget_doc(s, o);
         s.prefetch.forget(o);
         s.prefetched.retain(|(d, _)| *d != o);
     }
@@ -1498,7 +1556,7 @@ pub fn save_as_then(s: &mut App, tx: &mut Tx, then: fn(&mut App, &mut Tx)) {
 
 /// "Save changes to …?" while closing a tab or the window with unsaved edits.
 pub fn closing_dialog(s: &App, k: &rune_kit::Kit, layer: &mut Vec<rune::El>) {
-    use rune_kit::{Button, ButtonVariant, Dialog};
+    use rune_kit::{Button, ButtonVariant};
     if let Some(id) = s.edit.signed_save
         && let Some(tab) = s.tabs.iter().find(|t| t.id == id)
     {
@@ -1518,8 +1576,8 @@ pub fn closing_dialog(s: &App, k: &rune_kit::Kit, layer: &mut Vec<rune::El>) {
                         }
                     });
                 }).build(k).key("signed-save-copy").default_button());
-        let mut dialog = Dialog::new("signed-save", t::save_changes(&tab.title)).close_button(false)
-            .description(t::signed_save_about()).width(440.0).fit().open(true).on_close(cancel);
+        let mut dialog = crate::chrome::dialog("signed-save", t::save_changes(&tab.title), Some(t::signed_save_about().into()), k)
+            .width(440.0).fit().open(true).on_close(cancel);
         if let Some(e) = &s.edit.error {
             dialog = dialog.child(row().w_full().px(16.0).child(crate::chrome::inline_error("signed-error", e.clone(), k).grow(1.0)));
         }
@@ -1541,7 +1599,7 @@ pub fn closing_dialog(s: &App, k: &rune_kit::Kit, layer: &mut Vec<rune::El>) {
         .child(rune::el().grow(1.0))
         .child(Button::new(t::cancel()).variant(ButtonVariant::Ghost).on_press(|s: &mut App, tx: &mut Tx| settle(s, None, tx)).build(k).key("cancel"))
         .child(Button::new(t::save()).variant(ButtonVariant::Submit).shortcut("↩").on_press(|s: &mut App, tx: &mut Tx| settle(s, Some(true), tx)).build(k).key("save").default_button());
-    let mut d = Dialog::new("closing", title).close_button(false).description(t::save_changes_about()).width(420.0).fit().open(true).on_close(|s: &mut App| {
+    let mut d = crate::chrome::dialog("closing", title, Some(t::save_changes_about().into()), k).width(420.0).fit().open(true).on_close(|s: &mut App| {
         // Esc or a click outside cancels as Cancel does (`settle`).
         cancel_closing(s);
     }).child(actions);
@@ -1603,6 +1661,11 @@ pub fn ask_before_closing(s: &mut App, i: usize) -> bool {
         return true;
     }
     let Some(tab) = s.tabs.get(i) else { return false };
+    // Typing in it that couldn't be kept: shown, rather than lost with it.
+    if elements::held_in(s, Some(tab.id)).is_some() {
+        s.activate(i);
+        return true;
+    }
     let closing = Closing::Tab(tab.id);
     let dirty = tab.edit.dirty();
     if defer_for_signing(s, closing) {
@@ -1617,17 +1680,26 @@ pub fn ask_before_closing(s: &mut App, i: usize) -> bool {
     dirty
 }
 
+/// A tab behind has typing that couldn't be kept: it's shown, with why. True when one has.
+fn show_held(s: &mut App) -> bool {
+    let Some(i) = elements::held_in(s, None) else { return false };
+    s.activate(i);
+    true
+}
+
 /// The window's close button: commit active typing, then ask when any tab has unsaved changes.
 pub fn on_close_request(s: &mut App, _tx: &mut Tx) -> rune::CloseResponse {
     if s.edit.closing.is_none() {
         s.edit.discarding.clear();
     }
-    if !commit_typing(s) || defer_for_signing(s, Closing::Window) {
+    if !commit_typing(s) || show_held(s) || defer_for_signing(s, Closing::Window) {
         return rune::CloseResponse::Defer;
     }
     match next_unsaved(s) {
         Some(i) => {
-            s.edit.closing = Some(Closing::Window);
+            if s.edit.closing != Some(Closing::Quit) {
+                s.edit.closing = Some(Closing::Window);
+            }
             s.activate(i);
             rune::CloseResponse::Defer
         }
@@ -1644,7 +1716,7 @@ pub fn on_quit_request(s: &mut App, _tx: &mut Tx) -> rune::QuitResponse {
     if s.edit.closing.is_none() {
         s.edit.discarding.clear();
     }
-    if !commit_typing(s) {
+    if !commit_typing(s) || show_held(s) {
         crate::updater::view::quit_cancelled(s);
         return rune::QuitResponse::Defer;
     }
@@ -1678,19 +1750,27 @@ pub fn settle(s: &mut App, save_first: Option<bool>, tx: &mut Tx) {
     };
     let Some(i) = asked(s, closing) else { return };
     if keep && (s.tabs[i].edit.untitled || !crate::files::has_place(&s.tabs[i].path)) {
-        // Where to, first; the closing goes on once it's saved (cancelling keeps the tab). A
-        // cancelled picker never calls back, so the rest of a closing group waits with the
-        // callback rather than in `rail.closing`, where a later close would pick it up.
+        // Where to, first; the closing goes on once it's saved (cancelling keeps the tab). The
+        // rest of a closing group waits with the callback rather than in `rail.closing`, where a
+        // later close would pick it up.
         let id = s.tabs[i].id;
         let queue = std::mem::take(&mut s.rail.closing);
         let options = FileDialogOptions { title: t::save_as_title().into(), file_name: Some(crate::files::pdf_file_name(&s.tabs[i].title)), ..Default::default() }.filter("PDF", &["pdf"]);
-        crate::files::ask_save(tx, options, move |s: &mut App, target, tx| {
-            if let Some(i) = s.tabs.iter().position(|t| t.id == id) {
-                s.rail.closing = queue;
-                if save(s, i, Some(crate::files::path_of(&target))) {
-                    go_on(s, closing, tx);
-                } else if !crate::scan::defer_closing(s, id, closing) {
-                    s.edit.closing = Some(closing);
+        crate::files::ask_save_result(tx, options, move |s: &mut App, target, tx| {
+            match (target, s.tabs.iter().position(|t| t.id == id)) {
+                (Some(target), Some(i)) => {
+                    s.rail.closing = queue;
+                    if save(s, i, Some(crate::files::path_of(&target))) {
+                        go_on(s, closing, tx);
+                    } else if !crate::scan::defer_closing(s, id, closing) {
+                        s.edit.closing = Some(closing);
+                    }
+                }
+                _ => {
+                    s.edit.discarding.clear();
+                    if matches!(closing, Closing::Quit) {
+                        crate::updater::view::quit_cancelled(s);
+                    }
                 }
             }
         });
@@ -1737,6 +1817,7 @@ pub fn go_on(s: &mut App, closing: Closing, tx: &mut Tx) {
             if !s.tabs.iter().any(|t| t.id == id) {
                 crate::groups::continue_close(s);
             }
+            s.flush_quit(tx);
         }
         // The window asks about each edited tab in turn.
         Closing::Window => match next_unsaved(s) {
@@ -1786,6 +1867,28 @@ mod tests {
         let base = doc.engine_document(0).unwrap();
         let (keys, ckeys) = (doc.page_keys(), doc.content_keys());
         TabEdit { editor: Some(Editor::new(doc, base, keys, ckeys)), ..Default::default() }
+    }
+
+    /// #867: a window close during an update-restart quit prompt keeps Closing::Quit, so
+    /// cancelling clears s.updates.restarting instead of leaving the restart flag set.
+    #[test]
+    fn window_close_does_not_downgrade_quit_and_cancel_clears_update_restart() {
+        let mut s = crate::app::init_headless();
+        s.tabs.clear();
+        let mut tab = crate::tab::Tab::new(1, PathBuf::from("/a.pdf"));
+        tab.edit = editor();
+        turn(&mut tab.edit);
+        assert!(tab.edit.dirty());
+        s.tabs.push(tab);
+        s.active = 0;
+        s.edit.closing = Some(Closing::Quit);
+        s.updates.restarting = true;
+        let mut tx = rune::Tx::default();
+        assert_eq!(on_close_request(&mut s, &mut tx), rune::CloseResponse::Defer);
+        assert_eq!(s.edit.closing, Some(Closing::Quit), "window close must not downgrade an update-restart quit");
+        cancel_closing(&mut s);
+        assert!(s.edit.closing.is_none());
+        assert!(!s.updates.restarting, "cancelling the quit clears the update restart");
     }
 
     /// Save As over a file another tab shows: that tab closes when it's clean (one file, one tab;
@@ -1916,7 +2019,7 @@ mod tests {
         s.open_path(original.clone());
         assert!(s.tabs[0].edit.signed);
         let doc = &mut super::editor(&mut s).unwrap().doc;
-        doc.apply(Op::EditText { page: 0, index: 0, text: "New line".into(), font: None }).unwrap();
+        doc.apply(Op::EditText { page: 0, index: 0, text: "New line".into(), font: None, size: None, color: None }).unwrap();
         assert!(!save(&mut s, 0, None));
         assert_eq!(s.edit.signed_save, Some(s.tabs[0].id));
         assert!(s.tabs[0].edit.dirty());
@@ -2097,6 +2200,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #740: `close-app-on-last-tab` off returns to the start screen; on, closing 1 of 2 tabs
+    /// stays open, closing the last clean tab quits, and closing the last dirty tab asks first
+    /// (Cancel stays open; Don't Save and Save close and request quit).
+    #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+    #[test]
+    fn close_app_on_last_tab_respects_setting_and_unsaved_changes() {
+        let dir = test_dir("close-last-tab");
+        let a = dir.join("a.pdf");
+        let b = dir.join("b.pdf");
+        std::fs::write(&a, edit::blank_pdf(200.0, 300.0)).unwrap();
+        std::fs::write(&b, edit::blank_pdf(200.0, 300.0)).unwrap();
+
+        let make_rt = || {
+            let mut s = crate::app::init_headless();
+            s.tabs.clear();
+            rune::Runtime::new(s, |_: &App, _: &mut rune::Cx<App>| rune::el(), (800.0, 600.0), rune::Env::new(false, 1.0))
+        };
+
+        // Default (off): closing the last PDF leaves the start screen open without quitting.
+        crate::config::with_test("version = 1\n", || {
+            let mut rt = make_rt();
+            rt.state.open_path(a.clone());
+            rt.update(|s, tx| {
+                s.close_tab(0);
+                s.flush_quit(tx);
+            });
+            assert!(rt.state.tabs.is_empty());
+            assert!(!rt.state.quit_requested);
+            assert_eq!(rt.take_shell_request(), None);
+        });
+
+        // On: closing 1 of 2 PDFs stays open; closing the last clean PDF requests quit.
+        crate::config::with_test("version = 1\nclose-app-on-last-tab = true\n", || {
+            let mut rt = make_rt();
+            rt.state.open_path(a.clone());
+            rt.state.open_path(b.clone());
+            assert_eq!(rt.state.tabs.len(), 2);
+
+            rt.update(|s, tx| {
+                s.close_tab(0);
+                s.flush_quit(tx);
+            });
+            assert_eq!(rt.state.tabs.len(), 1);
+            assert_eq!(rt.take_shell_request(), None);
+
+            rt.update(|s, tx| {
+                s.close_tab(0);
+                s.flush_quit(tx);
+            });
+            assert!(rt.state.tabs.is_empty());
+            assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+            // Flushing recents on quit keeps the just-closed last tab's thumbnail name.
+            crate::recents::flush(&mut rt.state);
+            #[cfg(feature = "threads")]
+            assert!(rt.state.recent.first().and_then(|p| rt.state.recents.meta.get(p)).and_then(|m| m.thumb.as_ref()).is_some());
+
+            // Dirty last PDF: prompt first; Cancel keeps it open; Don't Save quits.
+            let mut rt = make_rt();
+            rt.state.open_path(a.clone());
+            super::apply(&mut rt.state, Op::Rotate { pages: vec![0], degrees: 90, absolute: false }).unwrap();
+            assert!(rt.state.tabs[0].edit.dirty());
+            let id = rt.state.tabs[0].id;
+
+            rt.update(|s, tx| {
+                s.close_tab(0);
+                s.flush_quit(tx);
+            });
+            assert_eq!(rt.state.tabs.len(), 1, "dirty tab must stay open while asking");
+            assert_eq!(rt.state.edit.closing, Some(Closing::Tab(id)));
+            assert_eq!(rt.take_shell_request(), None);
+
+            rt.update(|s, tx| settle(s, None, tx));
+            assert_eq!(rt.state.tabs.len(), 1);
+            assert!(rt.state.tabs[0].edit.dirty());
+            assert_eq!(rt.take_shell_request(), None);
+
+            rt.update(|s, tx| {
+                s.close_tab(0);
+                assert_eq!(s.edit.closing, Some(Closing::Tab(id)));
+                settle(s, Some(false), tx);
+            });
+            assert!(rt.state.tabs.is_empty());
+            assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+
+            // Dirty last PDF: Save writes the file, closes the tab, and quits.
+            let mut rt = make_rt();
+            rt.state.open_path(b.clone());
+            super::apply(&mut rt.state, Op::Rotate { pages: vec![0], degrees: 90, absolute: false }).unwrap();
+            rt.update(|s, tx| {
+                s.close_tab(0);
+                settle(s, Some(true), tx);
+            });
+            assert!(rt.state.tabs.is_empty());
+            assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+
+            // PDF + Start tab: closing the PDF keeps the Start tab; closing the lone Start tab quits.
+            let mut rt = make_rt();
+            rt.state.open_path(a.clone());
+            rt.state.new_start_tab(None);
+            assert_eq!(rt.state.tabs.len(), 2);
+            rt.update(|s, tx| {
+                s.close_tab(0);
+                s.flush_quit(tx);
+            });
+            assert_eq!(rt.state.tabs.len(), 1);
+            assert!(rt.state.tabs[0].start);
+            assert_eq!(rt.take_shell_request(), None);
+
+            // Also verify callers without a Tx (e.g. group close) quit on the next poll.
+            rt.state.close_tab(0);
+            assert!(rt.state.tabs.is_empty() && rt.state.quit_requested);
+            rt.update(|s, tx| {
+                crate::app::poll(s, 0.0, tx);
+            });
+            assert!(!rt.state.quit_requested);
+            assert_eq!(rt.take_shell_request(), Some(rune::Shell::Quit));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// D-03 & D-04: Window close / quit commits focused form typing so it prompts to save, and a
     /// failed inline commit (e.g. unrepresentable text-box character) blocks save and close.
     #[cfg(feature = "fs")]
@@ -2258,5 +2482,109 @@ mod tests {
         assert_eq!(runs[1].text.trim(), "any word in the document.");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "fs")]
+    #[test]
+    fn window_document_edited_tracks_all_open_tabs() {
+        use crate::app::{sync_document_edited, window_document_edited};
+
+        let dir = test_dir("window-doc-edited");
+        let a_path = dir.join("a.pdf");
+        let b_path = dir.join("b.pdf");
+        std::fs::write(&a_path, edit::blank_pdf(200.0, 300.0)).unwrap();
+        std::fs::write(&b_path, edit::blank_pdf(200.0, 300.0)).unwrap();
+
+        let mut s = crate::app::init_headless();
+        let mut tx = rune::Tx::default();
+        s.tabs.clear();
+        assert!(!window_document_edited(&s), "no tabs");
+        assert!(!s.document_edited);
+
+        // Start tab alone is never edited.
+        s.tabs.push(crate::tab::Tab::start(999));
+        s.active = 0;
+        assert!(!window_document_edited(&s), "start tab");
+        sync_document_edited(&mut s, &mut tx);
+        assert!(!s.document_edited);
+
+        // Clean document tab.
+        s.tabs.clear();
+        s.open_path(a_path);
+        assert!(!window_document_edited(&s), "clean tab");
+
+        // Edit -> true; undo -> false.
+        super::apply(&mut s, Op::Rotate { pages: vec![0], degrees: 90, absolute: false }).unwrap();
+        assert!(window_document_edited(&s), "edited tab");
+        sync_document_edited(&mut s, &mut tx);
+        assert!(s.document_edited);
+
+        super::undo(&mut s);
+        assert!(!window_document_edited(&s), "after undo");
+        sync_document_edited(&mut s, &mut tx);
+        assert!(!s.document_edited);
+
+        // Edit -> true; switching to a clean tab or a Start tab keeps the window edited because
+        // closing the window closes all tabs and prompts for any dirty tab.
+        super::apply(&mut s, Op::Rotate { pages: vec![0], degrees: 90, absolute: false }).unwrap();
+        s.open_path(b_path);
+        s.activate(1);
+        assert!(!s.tabs[1].edit.dirty());
+        assert!(window_document_edited(&s), "background tab dirty while clean tab active");
+
+        s.tabs.push(crate::tab::Tab::start(1000));
+        s.activate(2);
+        assert!(window_document_edited(&s), "background tab dirty while start tab active");
+
+        // Saving the dirty background tab clears the window edited state.
+        assert!(save(&mut s, 0, None));
+        assert!(!window_document_edited(&s), "after saving last dirty tab");
+        sync_document_edited(&mut s, &mut tx);
+        assert!(!s.document_edited);
+
+        // Untitled tab counts as edited until discarded (matching on_close_request).
+        s.tabs[1].edit.untitled = true;
+        assert!(window_document_edited(&s), "untitled tab");
+        s.tabs[1].edit.discarded = true;
+        assert!(!window_document_edited(&s), "discarded untitled tab");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_pdf_doc_icns_and_bundle_wiring() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let icns = std::fs::read(manifest.join("assets/icon/pdf-doc.icns")).expect("read pdf-doc.icns");
+        assert!(icns.len() >= 8, "icns header");
+        assert_eq!(&icns[..4], b"icns", "icns magic");
+        let total = u32::from_be_bytes(icns[4..8].try_into().unwrap()) as usize;
+        assert_eq!(total, icns.len(), "icns declared length matches file size");
+
+        let mut types = Vec::new();
+        let mut off = 8;
+        while off < icns.len() {
+            assert!(off + 8 <= icns.len(), "truncated icns chunk header at {off}");
+            let kind: [u8; 4] = icns[off..off + 4].try_into().unwrap();
+            let len = u32::from_be_bytes(icns[off + 4..off + 8].try_into().unwrap()) as usize;
+            assert!(len > 8 && off + len <= icns.len(), "invalid icns chunk {kind:?} len {len} at {off}");
+            types.push(kind);
+            off += len;
+        }
+        assert_eq!(off, icns.len());
+        // 16, 32, 128, 256, 512 at 1x and 2x (up to 1024 px).
+        for expected in [b"ic04", b"ic05", b"ic07", b"ic08", b"ic09", b"ic10", b"ic11", b"ic12", b"ic13", b"ic14"] {
+            assert!(types.contains(expected), "pdf-doc.icns missing {}", std::str::from_utf8(expected).unwrap());
+        }
+
+        let bundle = std::fs::read_to_string(manifest.join("../../scripts/bundle-macos.sh")).expect("read bundle-macos.sh");
+        assert!(bundle.contains(r#"cp apps/desktop/assets/icon/pdf-doc.icns "$APP/Contents/Resources/pdf-doc.icns""#));
+        let doc_types = bundle.split("<key>CFBundleDocumentTypes</key>").nth(1).expect("CFBundleDocumentTypes");
+        let pdf_dict = doc_types.split("</dict>").next().expect("PDF document type dict");
+        assert!(pdf_dict.contains("<string>com.adobe.pdf</string>"));
+        assert!(pdf_dict.contains("<key>CFBundleTypeIconFile</key><string>pdf-doc.icns</string>"));
+
+        let verify = std::fs::read_to_string(manifest.join("../../scripts/verify-macos-release.sh")).expect("read verify-macos-release.sh");
+        assert!(verify.contains("Contents/Resources/pdf-doc.icns"));
+        assert!(verify.contains("CFBundleTypeIconFile"));
     }
 }

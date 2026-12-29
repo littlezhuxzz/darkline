@@ -113,10 +113,28 @@ pub(crate) fn place(
     limit: usize,
 ) -> Option<Option<(Arc<CachedGlyph>, i32, i32)>> {
     let [a, b, c, d, e, f] = transform.as_coeffs();
-    let steps = (e * SUBPIXEL_STEPS).round() as i64;
-    let x = steps.div_euclid(SUBPIXEL_STEPS as i64) as i32;
-    let subpixel = steps.rem_euclid(SUBPIXEL_STEPS as i64) as u8;
-    let y = f.round() as i32;
+    // Unhinted display-size glyphs are not grid-fitted; fill their exact vector
+    // outline rather than quantizing their position to a subpixel bin. Keep small
+    // unhinted glyphs (including rotated ones) cached so dense rotated text runs
+    // reuse bitmaps and blank-phase stamps instead of re-flattening every glyph.
+    if !hinted && a.hypot(b).max(c.hypot(d)) * 1000.0 > super::glyph::MAX_HINTING_PPEM {
+        return None;
+    }
+    let steps_x = (e * SUBPIXEL_STEPS).round() as i64;
+    let x = steps_x.div_euclid(SUBPIXEL_STEPS as i64) as i32;
+    let sx = steps_x.rem_euclid(SUBPIXEL_STEPS as i64) as u8;
+    // Hinted glyphs align horizontal stems to integer pixel rows; unhinted small
+    // upright glyphs keep fractional vertical phase to avoid up to 0.5 px jitter.
+    let (y, sy) = if hinted {
+        (f.round() as i32, 0)
+    } else {
+        let steps_y = (f * SUBPIXEL_STEPS).round() as i64;
+        (
+            steps_y.div_euclid(SUBPIXEL_STEPS as i64) as i32,
+            steps_y.rem_euclid(SUBPIXEL_STEPS as i64) as u8,
+        )
+    };
+    let subpixel = (sx << 4) | sy;
     let key = GlyphKey {
         glyph,
         hinted,
@@ -127,8 +145,9 @@ pub(crate) fn place(
     let cached = match cache.map.get(&key) {
         Some(cached) => cached.clone(),
         None => {
-            let offset = f64::from(subpixel) / SUBPIXEL_STEPS;
-            let rasterized = rasterize(outline, Affine::new([a, b, c, d, offset, 0.0]))?.map(Arc::new);
+            let offset_x = f64::from(sx) / SUBPIXEL_STEPS;
+            let offset_y = f64::from(sy) / SUBPIXEL_STEPS;
+            let rasterized = rasterize(outline, Affine::new([a, b, c, d, offset_x, offset_y]))?.map(Arc::new);
             if cache.bytes > limit {
                 *cache = GlyphCache::default();
             }
@@ -138,6 +157,61 @@ pub(crate) fn place(
         }
     };
     Some(cached.map(|g| (g, x, y)))
+}
+
+/// Look up an already-rasterized glyph bitmap without touching its outline.
+/// Returns `Some(Some((glyph, x, y)))` on a hit, `Some(None)` for a cached
+/// empty glyph, and `None` on a cache miss (or when ineligible for caching).
+#[inline]
+pub(crate) fn lookup(
+    cache: &GlyphCache,
+    glyph: u128,
+    hinted: bool,
+    transform: Affine,
+) -> Option<Option<(Arc<CachedGlyph>, i32, i32)>> {
+    let [a, b, c, d, e, f] = transform.as_coeffs();
+    if !hinted && a.hypot(b).max(c.hypot(d)) * 1000.0 > super::glyph::MAX_HINTING_PPEM {
+        return None;
+    }
+    let steps_x = (e * SUBPIXEL_STEPS).round() as i64;
+    let x = steps_x.div_euclid(SUBPIXEL_STEPS as i64) as i32;
+    let sx = steps_x.rem_euclid(SUBPIXEL_STEPS as i64) as u8;
+    let (y, sy) = if hinted {
+        (f.round() as i32, 0)
+    } else {
+        let steps_y = (f * SUBPIXEL_STEPS).round() as i64;
+        (
+            steps_y.div_euclid(SUBPIXEL_STEPS as i64) as i32,
+            steps_y.rem_euclid(SUBPIXEL_STEPS as i64) as u8,
+        )
+    };
+    let key = GlyphKey {
+        glyph,
+        hinted,
+        linear: [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()],
+        subpixel: (sx << 4) | sy,
+    };
+    cache.map.get(&key).map(|entry| entry.clone().map(|g| (g, x, y)))
+}
+
+/// A placed glyph's bitmap drawn in `color`, assuming `paint_transform` is
+/// already `Affine::IDENTITY` (as in `fill_outline_run`).
+#[inline]
+pub(crate) fn draw_placed_identity_paint(ctx: &mut dyn Canvas, cached: &CachedGlyph, x: i32, y: i32, color: AlphaColor<Srgb>) {
+    let r = cached.rect(x, y);
+    ctx.set_transform(Affine::translate((r.x0, r.y0)));
+    ctx.set_paint(cached.image());
+    let tint = color != BLACK;
+    if tint {
+        ctx.set_tint(Some(Tint {
+            color,
+            mode: TintMode::AlphaMask,
+        }));
+    }
+    ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(cached.pixmap.width()), f64::from(cached.pixmap.height())));
+    if tint {
+        ctx.set_tint(None);
+    }
 }
 
 /// A placed glyph's bitmap drawn in `color`, after `base` (a tile's offset).
@@ -172,6 +246,10 @@ pub(super) const REPLAYED_BYTES: usize = 16 << 20;
 
 #[derive(Default)]
 struct Replayed {
+    /// Document whose rescaled glyphs are stored; cleared when another document
+    /// replays on this thread so non-cryptographic font content hashes can never
+    /// collide across documents.
+    doc: u64,
     glyphs: GlyphCache,
 }
 
@@ -193,9 +271,13 @@ fn replayed() -> &'static Mutex<Vec<Weak<Mutex<Replayed>>>> {
 
 /// A list's glyph drawn at another scale than it was recorded at: from its unhinted `outline`
 /// under `transform`, after `base` (a tile's offset).
-pub(crate) fn draw_rescaled(ctx: &mut dyn Canvas, glyph: u128, outline: &BezPath, transform: Affine, color: AlphaColor<Srgb>, base: Affine) {
+pub(crate) fn draw_rescaled(ctx: &mut dyn Canvas, doc: u64, glyph: u128, outline: &BezPath, transform: Affine, color: AlphaColor<Srgb>, base: Affine) {
     REPLAYED.with(|r| {
         let mut r = r.lock().unwrap_or_else(|e| e.into_inner());
+        if r.doc != doc {
+            r.doc = doc;
+            r.glyphs = GlyphCache::default();
+        }
         let placed = place(&mut r.glyphs, glyph, false, outline, transform, REPLAYED_BYTES.min(glyph_budget()));
         match placed {
             Some(Some((g, x, y))) => draw_placed(ctx, &g, x, y, color, base),

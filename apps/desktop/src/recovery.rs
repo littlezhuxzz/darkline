@@ -500,7 +500,7 @@ fn restore_now(s: &mut App, i: usize, found: Found, dir: &Path) {
 fn reason(e: &reader_core::Error, op: Option<&Op>, pages: usize) -> String {
     use reader_core::ErrorKind as K;
     let touched: Vec<usize> = match op {
-        Some(Op::Rotate { pages, .. } | Op::Uncrop { pages } | Op::Resize { pages, .. } | Op::StampImage { pages, .. }) => pages.clone(),
+        Some(Op::Rotate { pages, .. } | Op::Uncrop { pages } | Op::Resize { pages, .. } | Op::StampImage { pages, .. } | Op::SetPageScale { pages, .. }) => pages.clone(),
         Some(Op::Crop { boxes }) => boxes.iter().map(|b| b.0).collect(),
         Some(Op::Stamp { items, .. }) => items.iter().map(|i| i.0).collect(),
         Some(Op::RepeatStamp { page, pages: p, .. }) => std::iter::once(*page).chain(p.iter().copied()).collect(),
@@ -509,6 +509,7 @@ fn reason(e: &reader_core::Error, op: Option<&Op>, pages: usize) -> String {
         Some(
             Op::AddMarkup { page, .. }
             | Op::EditMarkup { page, .. }
+            | Op::SetAnnotMeta { page, .. }
             | Op::AddSignature { page, .. }
             | Op::SetAnnotRect { page, .. }
             | Op::AddImage { page, .. }
@@ -519,6 +520,11 @@ fn reason(e: &reader_core::Error, op: Option<&Op>, pages: usize) -> String {
             | Op::EditText { page, .. }
             | Op::EditBlock { page, .. }
             | Op::CloseUp { page, .. }
+            | Op::MoveText { page, .. }
+            | Op::DeleteText { page, .. }
+            | Op::ReflowText { page, .. }
+            | Op::EditCell { page, .. }
+            | Op::EditTable { page, .. }
             | Op::Draw { page, .. }
             | Op::AddText { page, .. },
         ) => vec![*page],
@@ -533,6 +539,7 @@ fn reason(e: &reader_core::Error, op: Option<&Op>, pages: usize) -> String {
             _,
             Some(
                 Op::EditMarkup { .. }
+                | Op::SetAnnotMeta { .. }
                 | Op::DeleteAnnots { .. }
                 | Op::SetAnnotRect { .. }
                 | Op::MoveImage { .. }
@@ -542,6 +549,11 @@ fn reason(e: &reader_core::Error, op: Option<&Op>, pages: usize) -> String {
                 | Op::EditText { .. }
                 | Op::EditBlock { .. }
                 | Op::CloseUp { .. }
+                | Op::MoveText { .. }
+                | Op::DeleteText { .. }
+                | Op::ReflowText { .. }
+                | Op::EditCell { .. }
+                | Op::EditTable { .. }
                 | Op::SetFields { .. },
             ),
         ) => t::recovery_reason_gone().into(),
@@ -554,13 +566,10 @@ pub fn result_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let Some((title, words)) = &s.recovery.result else { return };
     let close = |s: &mut App| s.recovery.result = None;
     let actions = row().w_full().padding(16.0).gap(8.0).child(rune::el().grow(1.0)).child(Button::new(t::ok()).variant(ButtonVariant::Submit).shortcut("↩").on_press(close).build(k).key("result-ok").default_button());
-    Dialog::new("recovery-result", title.clone())
-        .close_label(t::close())
-        .description(words.clone())
+    crate::chrome::dialog_closable("recovery-result", title.clone(), Some(words.clone()), t::close(), close, k)
         .width(460.0)
         .fit()
         .open(true)
-        .on_close(close)
         .child(actions)
         .build(k, layer);
 }
@@ -634,9 +643,7 @@ pub fn changed_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .child(rune::el().grow(1.0))
         .child(Button::new(t::save_anyway()).variant(ButtonVariant::Ghost).on_press(|s: &mut App, tx: &mut Tx| changed_answer(s, tx, Answer::Over)).build(k).key("changed-save-anyway"))
         .child(Button::new(t::save_copy()).variant(ButtonVariant::Submit).shortcut("↩").on_press(|s: &mut App, tx: &mut Tx| changed_answer(s, tx, Answer::Copy)).build(k).key("changed-save-copy").default_button().autofocus());
-    let mut d = Dialog::new("file-changed", t::file_changed(&tab.title))
-        .close_button(false)
-        .description(t::file_changed_about())
+    let mut d = crate::chrome::dialog("file-changed", t::file_changed(&tab.title), Some(t::file_changed_about().into()), k)
         .width(500.0)
         .fit()
         .open(true)
@@ -732,12 +739,10 @@ pub fn failed_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .key("failed-save-as"),
         )
         .child(Button::new(t::ok()).variant(ButtonVariant::Submit).shortcut("↩").on_press(close).build(k).key("failed-ok").default_button());
-    Dialog::new("save-failed", t::save_failed(&tab.title)).close_label(t::close())
-        .description(t::save_failed_about())
+    crate::chrome::dialog_closable("save-failed", t::save_failed(&tab.title), Some(t::save_failed_about().into()), t::close(), close, k)
         .width(460.0)
         .fit()
         .open(true)
-        .on_close(close)
         .child(text(why.clone()).font(k.ty.small).color(k.c.text_muted).wrap_anywhere().w_full().px(16.0).key("failed-why"))
         .child(actions)
         .build(k, layer);

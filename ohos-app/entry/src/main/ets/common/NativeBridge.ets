@@ -30,6 +30,17 @@ export class NativeBridge {
     }
   }
 
+  static setDeviceModel(model: string): void {
+    if (!NativeBridge.isReady() || model.length === 0) {
+      return;
+    }
+    try {
+      runeNapi.setDeviceModel(model);
+    } catch (err) {
+      console.error(`[NativeBridge] setDeviceModel failed: ${JSON.stringify(err)}`);
+    }
+  }
+
   static setDensity(density: number): void {
     if (!NativeBridge.isReady() || !(density > 0)) {
       return;

@@ -122,6 +122,10 @@ pub struct RasterizerSettings {
     ///
     /// See [`RenderContext::render_with`] for more information.
     pub offset: (u16, u16),
+    /// Patched: when `true` and `target_init` is `TargetInit::Clear(c)`, the
+    /// caller guarantees every pixel of the target region already holds the
+    /// premultiplied RGBA8 value of `c`, so empty strip rows skip clearing.
+    pub target_precleared: bool,
 }
 
 impl Default for RasterizerSettings {
@@ -131,6 +135,7 @@ impl Default for RasterizerSettings {
             target_init: TargetInit::Clear(AlphaColor::TRANSPARENT),
             pixel_format: PixelFormat::Rgba8,
             offset: (0, 0),
+            target_precleared: false,
         }
     }
 }
@@ -244,19 +249,21 @@ impl RenderContext {
 
     /// Returns `None` if the current paint cannot cover any pixels (see [`Self::paint_has_area`]).
     fn encode_current_paint(&mut self) -> Option<Paint> {
-        match self.state.paint.clone() {
-            PaintType::Solid(s) => Some(s.into()),
+        // Patched: borrow `self.state.paint` instead of cloning it (avoids an
+        // atomic `Arc` increment/decrement per image or cached-glyph draw).
+        match &self.state.paint {
+            PaintType::Solid(s) => Some((*s).into()),
             PaintType::Gradient(g) => {
                 let transform = self
                     .root_transforms
-                    .effective_paint_transform(self.transforms());
+                    .effective_paint_transform(&self.state.transforms);
                 // TODO: Add caching?
                 g.encode_into(&mut self.encoded_paints, transform, None)
             }
             PaintType::Image(i) => {
                 let transform = self
                     .root_transforms
-                    .effective_paint_transform(self.transforms());
+                    .effective_paint_transform(&self.state.transforms);
                 i.encode_into(&mut self.encoded_paints, transform, self.state.tint)
             }
         }
@@ -281,7 +288,9 @@ impl RenderContext {
 
     /// Fill a path.
     pub fn fill_path(&mut self, path: &BezPath) {
-        if !self.paint_has_area() {
+        // Patched: `encode_current_paint` already rejects singular transforms;
+        // only pre-check when a filter layer would otherwise be pushed empty.
+        if self.filter.is_some() && !self.paint_has_area() {
             return;
         }
 
@@ -308,7 +317,9 @@ impl RenderContext {
 
     /// Stroke a path.
     pub fn stroke_path(&mut self, path: &BezPath) {
-        if !self.paint_has_area() {
+        // Patched: `encode_current_paint` already rejects singular transforms;
+        // only pre-check when a filter layer would otherwise be pushed empty.
+        if self.filter.is_some() && !self.paint_has_area() {
             return;
         }
 
@@ -333,7 +344,9 @@ impl RenderContext {
 
     /// Fill a rectangle.
     pub fn fill_rect(&mut self, rect: &Rect) {
-        if !self.paint_has_area() {
+        // Patched: `encode_current_paint` already rejects singular transforms;
+        // only pre-check when a filter layer would otherwise be pushed empty.
+        if self.filter.is_some() && !self.paint_has_area() {
             return;
         }
 
@@ -375,7 +388,9 @@ impl RenderContext {
 
     /// Stroke a rectangle.
     pub fn stroke_rect(&mut self, rect: &Rect) {
-        if !self.paint_has_area() {
+        // Patched: `encode_current_paint` already rejects singular transforms;
+        // only pre-check when a filter layer would otherwise be pushed empty.
+        if self.filter.is_some() && !self.paint_has_area() {
             return;
         }
 
@@ -508,6 +523,34 @@ impl RenderContext {
         mask: Option<Mask>,
         filter: Option<Filter>,
     ) {
+        self.push_layer_inner(clip_path, blend_mode, opacity, mask, filter, false);
+    }
+
+    /// Push a non-isolated layer initialized from a copy of the current backdrop
+    /// and composited back with Normal blending as `(1 - t) * B + t * L`, where
+    /// `t = opacity * mask` (ISO 32000-1 §11.4.3–11.4.4).
+    pub fn push_backdrop_layer(&mut self, opacity: Option<f32>, mask: Option<Mask>) {
+        self.push_layer_inner(None, Some(BlendMode::default()), opacity, mask, None, true);
+    }
+
+    /// Push a backdrop-seeded clip layer using the current fill rule and transform.
+    ///
+    /// Unlike `push_clip_path`, which multiplies each draw's coverage by the clip mask
+    /// (double-compositing overlapping shapes along antialiased clip edges), this draws
+    /// onto a copy of the backdrop and interpolates back once on `pop_layer`.
+    pub fn push_backdrop_clip_layer(&mut self, clip_path: &BezPath) {
+        self.push_layer_inner(Some(clip_path), Some(BlendMode::default()), None, None, None, true);
+    }
+
+    fn push_layer_inner(
+        &mut self,
+        clip_path: Option<&BezPath>,
+        blend_mode: Option<BlendMode>,
+        opacity: Option<f32>,
+        mask: Option<Mask>,
+        filter: Option<Filter>,
+        non_isolated: bool,
+    ) {
         let mask = mask.and_then(|m| {
             if m.width() != self.width || m.height() != self.height {
                 None
@@ -544,6 +587,7 @@ impl RenderContext {
             self.aliasing_threshold,
             mask,
             filter_data,
+            non_isolated,
         );
     }
 
@@ -746,10 +790,14 @@ impl RenderContext {
     pub fn reset(&mut self) {
         self.dispatcher.reset(self.width, self.height);
         self.encoded_paints.clear();
+        if self.encoded_paints.capacity() > 4096 {
+            self.encoded_paints.shrink_to(4096);
+        }
         self.mask = None;
         self.root_transforms.reset();
         self.state.reset();
         self.aliasing_threshold = None;
+        self.filter = None;
     }
 
     /// Push a new clip path to the clip stack.

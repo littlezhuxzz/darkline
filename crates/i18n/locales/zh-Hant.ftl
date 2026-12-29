@@ -77,6 +77,7 @@ start-more-recent = { $count ->
    *[other] 另有 { $count } 個在「打開最近使用」中
 }
 start-recent-detail = { $folder } · { $pages } 頁
+start-recent-pages-short = { $pages } 頁
 start-recent-pages = { $count ->
    *[other] { $count } 頁
 }
@@ -176,6 +177,7 @@ encrypt = 加密…
 properties = 屬性…
 save-as-pdf = 儲存為 PDF…
 print = 列印…
+print-all-tabs = 列印所有標籤頁…
 export = 匯出
 export-text = 文字…
 export-markdown = Markdown…
@@ -293,6 +295,13 @@ markup-redact = 塗黑
 markup-edit-text = 編輯文字
 markup-text-size = 大小
 markup-text-font = 字型
+markup-format-painter = 複製格式
+markup-sample-style = 從頁面取樣
+markup-sample-prompt = 按一下文字以取樣樣式
+markup-painter-pick-prompt = 按一下文字以複製樣式
+markup-painter-apply-prompt = 按一下文字以套用
+markup-painter-pick-another = 選擇樣式
+markup-style-summary = { $font } · { $size } pt
 markup-text-box = 文字方塊
 markup-move-left = 左移
 markup-move-right = 右移
@@ -568,6 +577,32 @@ text-fit = 縮小以符合（{ $size } pt）
 text-fit-none = 縮小一成也放不下
 text-overlap = 允許重疊
 text-close-up = 去除空白
+# 編輯頁面：工具名稱與長名稱、提示、表格操作與錯誤。$alt 是按鍵名稱，$why 是編輯器的原因。
+edit-page = 編輯
+edit-page-long = 編輯文字、影像和表格
+edit-hint = 按一下以選取 · 按兩下以輸入 · 按住 { $alt } 選取單行
+edit-hint-mac = 按一下以選取 · 按兩下以輸入 · 按住 ⌥ 選取單行
+edit-scan-hint = 此頁面是掃描件：其中的文字是圖片的一部分
+edit-image = 編輯影像
+edit-table = 編輯表格
+edit-select-image = 選取影像
+table-add-row-above = 在上方新增列
+table-add-row-below = 在下方新增列
+table-delete-row = 刪除列
+table-add-column-left = 在左側新增欄
+table-add-column-right = 在右側新增欄
+table-delete-column = 刪除欄
+table-delete = 刪除表格
+table-clear-cell = 清除儲存格
+table-next-cell = 下一個儲存格
+table-previous-cell = 上一個儲存格
+edit-couldnt-move-text = 無法移動文字：{ $why }
+edit-couldnt-move-image = 無法移動影像：{ $why }
+edit-couldnt-resize-image = 無法調整影像大小：{ $why }
+edit-couldnt-delete = 無法刪除：{ $why }
+edit-couldnt-change-table = 無法變更表格：{ $why }
+edit-fonts-missing = 無法載入這些字元的字型
+
 signed-notice = 偵測到數位簽章，尚未驗證。編輯頁面內容會使簽章失效。
 signed-save-about = 儲存這些變更會使數位簽章失效。請儲存副本以保留已簽署的原始檔案。
 signed-copy-name = { $name }（副本）.pdf
@@ -605,6 +640,7 @@ ocr-web-downloading-size = 正在下載文字辨識 { $loaded } / { $total }
 ocr-web-recognising = 正在辨識第 { $done } 頁，共 { $total } 頁
 ocr-web-preparing = 正在準備可搜尋的 PDF · { $done } / { $total }
 ocr-web-saving = 正在儲存可搜尋的 PDF
+ocr-web-saving-progress = 正在儲存可搜尋的 PDF · { $done } / { $total }
 ocr-web-download-failed = 無法下載文字辨識
 ocr-web-offline = 請檢查網際網路連線，然後再試一次。
 ocr-web-damaged = 收到的檔案已損毀。
@@ -614,6 +650,7 @@ ocr-web-find = 辨識文字
 ocr-recognize-all = 辨識所有頁面
 ocr-recognize-page = 辨識此頁的文字
 ocr-save-searchable = 儲存為可搜尋的 PDF…
+ocr-saved-searchable = 已儲存可搜尋的 PDF「{ $name }」
 ocr-models-row-title = 辨識模型
 ocr-models-download = 下載
 ocr-models-try-again = 再試一次
@@ -650,6 +687,14 @@ print-markups = 註解與標示
 print-as-image = 以影像列印
 print-on = 開啟
 print-off = 關閉
+print-all-tabs-title = 列印所有標籤頁
+print-all-tabs-about = 將打開的 PDF 標籤頁（{ $count } 個）合併為一個列印工作。自動模式會旋轉各頁以符合紙張方向。
+print-all-tabs-preparing = 正在準備第 { $done } 個標籤頁，共 { $total } 個…
+print-all-tabs-partial = { $total } 個標籤頁中有 { $included } 個可以列印；已略過 { $failed } 個
+print-all-tabs-partial-about = 打開詳細資料查看無法列印的標籤頁
+print-all-tabs-failed = 無法列印任何打開的標籤頁
+print-all-tabs-job-title = 所有打開的標籤頁（{ $count } 個）
+print-all-tabs-not-open = 此標籤頁尚未打開或無法讀取
 general = 一般
 language = 語言
 language-about = App 的選單、按鈕與訊息
@@ -996,8 +1041,7 @@ mobile-default-reader-is = { $app } 會開啟 PDF 檔案。
 mobile-default-reader-other = 目前由其他應用程式開啟 PDF 檔案。請開啟該應用程式的設定，並清除其預設值。
 mobile-default-reader-ask = Android 會詢問要用哪個應用程式開啟 PDF 檔案。
 mobile-reading = 閱讀
-mobile-dim-pages-dark = 在深色模式下調暗頁面
-mobile-dim-pages-about = 降低白色紙張的亮度。
+mobile-dim-pages-about = 降低淺色頁面的亮度。
 mobile-fit = 縮放以符合
 mobile-fit-width-choice = 寬度
 mobile-fit-page-choice = 頁面
@@ -1144,11 +1188,35 @@ mobile-password-empty = 請輸入密碼
 mobile-password-wrong = 密碼不正確，請再試一次。
 mobile-open = 開啟
 mobile-language = 語言
-mobile-dark-pages = 深色頁面
-mobile-dark-pages-about = 在深色紙張上顯示淺色文字，不變更檔案。
 use-dark-pages = 使用深色頁面
-dark-pages-default = 預設使用深色頁面
 mobile-dim-pages = 調暗頁面
+page-appearance = 頁面外觀
+page-appearance-about = 變更頁面在螢幕上的顯示方式，不會變更檔案。列印和匯出會保留原始顏色。
+page-appearance-follow-app = 跟隨 App
+page-appearance-original = 原始
+page-appearance-sepia = 棕褐色
+page-appearance-sage = 鼠尾草
+page-appearance-dark = 深色
+page-appearance-custom = 自訂
+page-appearance-use-default = 使用預設
+page-appearance-change-colours = 變更頁面顏色…
+page-appearance-named = 頁面外觀：{ $name }
+app-appearance-named = App 外觀：{ $name }
+page-theme-sample = 文A
+keep-image-colours = 在深色頁面上保留影像顏色
+keep-image-colours-about = 照片和彩色圖形維持不變。黑白掃描檔仍會變成深色。
+page-colours = 自訂顏色
+page-colours-paper = 紙張
+page-colours-text = 文字
+page-colours-invalid = 請輸入十六進位顏色，例如 #F6EEDB
+page-colours-low-contrast = 對比度低（{ $ratio }:1）。文字可能難以閱讀。
+page-colours-improve = 改善對比度
+page-colours-cream = 奶油色
+page-colours-soft-green = 柔和綠
+page-colours-pale-blue = 淡藍色
+page-colours-warm-dark = 暖深色
+page-colours-dark-slate = 深石板色
+page-colours-black = 黑色
 mobile-matches = 符合項目
 mobile-show-matches = 顯示所有符合項目
 mobile-from = 來自 { $place }
@@ -1470,6 +1538,8 @@ default-app-failed = 無法將 { $name } 設為 PDF 閱讀器：{ $reason }
 default-app-toast = 以 { $name } 打開 PDF
 default-app-toast-about = PDF 檔案現在會以其他 App 打開。
 ocr-models = 文字辨識
+ocr-auto = 自動文字辨識
+ocr-auto-about = 閱讀時辨識掃描頁面中的文字。關閉時，可在「檔案」選單中視需要辨識頁面。
 ocr-models-about = 讓掃描檔的辨識更準確。31 MB，首次需要時下載。
 all-commands = 所有指令…
 mark-up = 標示
@@ -2109,8 +2179,12 @@ settings-3d-open = 自動開啟 3D 模型
 settings-3d-open-about = 文件標記為隨頁面開啟的模型，會在頁面開啟片刻後自動開啟。關閉時，需按一下才會開啟。
 settings-reopen = 啟動時重新開啟文件
 settings-reopen-about = 重新開啟上次仍開著的文件。關閉時，只會顯示你開啟的檔案；未儲存的變更仍會提供復原。
+settings-close-on-last-tab = 關閉最後一個標籤頁時結束
+settings-close-on-last-tab-about = 關閉最後一個開啟的標籤頁時直接結束應用程式，而不是顯示開始畫面。若有未儲存的變更，仍會先詢問。
 settings-recent-files = 記住最近使用的檔案
 settings-recent-files-about = 在未開啟文件時以及「打開最近使用」中顯示最近關閉的檔案。關閉時，不再記住任何檔案，並會清除列表。
+settings-smooth-scroll = 平滑捲動
+settings-smooth-scroll-about = 讓滑鼠滾輪的每一步平滑滑動到位。關閉時，每一步會立即移動。
 
 mobile-scripts-setting = 執行文件腳本
 mobile-scripts-setting-about = 表單可以檢查輸入內容、計算總計並提出問題。腳本在隔離環境中執行：無法存取你的檔案，列印或打開連結前都會先詢問你。
@@ -2588,6 +2662,11 @@ kw-pdfa = 封存, 典藏, PDF/A-2b, 長期保存
 kw-watermarks = 刪除浮水印, 印章, 背景文字
 kw-header-footer = 頁眉, 頁尾, 日期, 頁碼
 kw-size = 分析, 為什麼這麼大, 佔用空間
+kw-format-painter = 複製樣式, 符合字型, 字級, 顏色, 刷子, 滴管
+kw-print-all-tabs = 批次列印, 列印所有標籤頁, 列印打開的文件
+kw-ocr-page = ocr, 文字辨識, 光學字元辨識, 辨識此頁, 掃描轉文字
+kw-ocr-all = ocr, 文字辨識, 光學字元辨識, 辨識所有頁面, 掃描轉文字
+kw-ocr-save = ocr, ocr pdf, 文字辨識, 光學字元辨識, 文字圖層, 設為可搜尋
 
 # Arrange on sheets (N-up and booklet) dialog.
 impose-title = 多頁排列
@@ -3160,3 +3239,259 @@ synctex-choose-editor = 選擇編輯器
 synctex-confirm-title = 要在 TeX 編輯器中打開 { $name } 嗎？
 synctex-confirm-body = { $name } 位於此文件所在資料夾之外。
 synctex-confirm-open = 在編輯器中打開
+
+start-from-images = 從影像建立…
+all-tools = 所有工具…
+menu-tools = 工具
+tools-organize = 整理頁面
+tools-protect = 最佳化與保護
+tools-convert = 轉換與匯出
+tools-inspect = 檢查
+task-merge = 拖放要合併的 PDF
+task-images-to-pdf = 拖放影像以建立 PDF
+task-split = 拖放要分割的 PDF
+task-compress = 拖放要壓縮的 PDF
+task-sign = 拖放要簽名的 PDF
+task-redact = 拖放要塗黑的 PDF
+task-check-redaction = 拖放要檢查塗黑內容的 PDF
+task-edit = 拖放要編輯文字的 PDF
+task-word = 拖放要匯出為 Word 的 PDF
+task-excel = 拖放要匯出為 Excel 的 PDF
+task-export-images = 拖放要將頁面匯出為影像的 PDF
+task-flatten = 拖放要平面化的 PDF
+task-metadata = 拖放要移除中繼資料的 PDF
+task-encrypt = 拖放要加密的 PDF
+task-booklet = 拖放要製作成小冊子的 PDF
+task-watermark = 拖放要加入浮水印的 PDF
+task-pdfa = 拖放要儲存為 PDF/A 的 PDF
+task-split-one-page = 「{ $name }」只有一頁，沒有可分割的內容。
+task-flatten-nothing = 「{ $name }」中沒有可平面化的表單或標示。
+# 桌面測量工具與校準繪圖比例。
+
+measure-tool = 測量
+measure-length = 長度
+measure-perimeter = 周長
+measure-area = 面積
+measure-count = 計數
+measure-set-scale = 設定比例…
+measure-scale-title = 圖面比例
+measure-scale-this-page = 此頁面
+measure-scale-all-pages = 所有頁面
+measure-scale-presets-arch = 建築
+measure-scale-presets-metric = 公制
+measure-scale-clear = 清除比例
+measure-calibrate = 在頁面上校準…
+measure-calibrate-first = 按一下第一個點
+measure-calibrate-second = 按一下第二個點
+measure-calibrate-distance = 已知距離
+measure-calibrate-unit = 單位
+measure-calibrate-apply = 套用比例
+measure-calibrate-invalid = 輸入大於零的數字。
+measure-depth = 深度
+measure-depth-placeholder = 選填（用於體積）
+measure-depth-invalid = 輸入零或正數。
+measure-subject = 主旨
+measure-label = 標籤
+measure-unit-pt = pt
+measure-unit-in = in
+measure-unit-ft = ft
+measure-unit-ft-in = ft-in
+measure-unit-mm = mm
+measure-unit-cm = cm
+measure-unit-m = m
+measure-unit-yd = yd
+measure-updated = { $count ->
+   *[other] 已更新 { $count } 項測量
+}
+measure-scale-applied = 已套用比例
+measure-scale-cleared = 已清除比例
+measure-finish-shape = 完成測量
+measure-remove-point = 移除最後一個點
+measure-export-csv = 匯出數量計算 CSV…
+measure-export-csv-menu = 數量計算 CSV…
+measure-export-saved = 已將數量計算儲存至 { $name }
+measure-export-failed = 無法匯出數量計算。
+measure-more-tools = 測量選項
+measure-keywords = 比例 尺規 長度 周長 面積 體積 計數 數量計算 尺寸
+
+# 桌面標示清單底部面板。
+
+markups-title = 標示
+markups-keywords = 註解 留言 清單 表格 檢閱 狀態 數量計算 摘要
+markups-count = { $count ->
+   *[other] { $count } 個標示
+}
+markups-count-filtered = { $shown }／{ $total }
+markups-search-placeholder = 篩選標示…
+markups-filter-page = 頁面
+markups-filter-page-all = 所有頁面
+markups-filter-page-current = 目前頁面
+markups-filter-type = 類型
+markups-filter-type-all = 所有類型
+markups-filter-type-measurements = 測量
+markups-filter-type-drawings = 圖形
+markups-filter-type-text = 文字
+markups-filter-type-notes = 註記
+markups-filter-status = 狀態
+markups-filter-status-all = 所有狀態
+markups-filter-clear = 清除篩選
+markups-col-page = 頁面
+markups-col-type = 類型
+markups-col-subject = 主旨
+markups-col-label = 標籤
+markups-col-value = 數值
+markups-col-author = 作者
+markups-col-status = 狀態
+markups-col-colour = 顏色
+markups-col-modified = 修改日期
+markups-status-none = 無
+markups-status-accepted = 已接受
+markups-status-rejected = 已拒絕
+markups-status-completed = 已完成
+markups-status-cancelled = 已取消
+markups-export-csv = 匯出 CSV…
+markups-export-summary = 匯出摘要…
+markups-export-summary-menu = 標示摘要（PDF）…
+markups-summary-saved = 已將標示摘要儲存至 { $name }
+markups-summary-failed = 無法匯出標示摘要。
+markups-empty = 此文件沒有標示。
+markups-empty-action = 測量
+markups-empty-filtered = 沒有符合目前篩選條件的標示。
+markups-total-length = 長度 { $value }
+markups-total-area = 面積 { $value }
+markups-total-volume = 體積 { $value }
+markups-total-count = { $count ->
+   *[other] { $count } 個計數
+}
+markups-total-unscaled = { $count ->
+   *[other] { $count } 項未依比例
+}
+markups-resize-help = 拖曳以調整標示面板大小
+markups-sort-asc = 已依遞增排序
+markups-sort-desc = 已依遞減排序
+
+# 桌面已儲存的工具側邊欄面板。
+
+tool-palette-title = 已儲存的工具
+tool-palette-tab = 工具
+tool-palette-keywords = 調色盤 已儲存 標示 預設 印章 可重複使用 符號
+tool-palette-new-set = 新增工具組…
+tool-palette-new-set-title = 建立工具組
+tool-palette-new-set-placeholder = 工具組名稱
+tool-palette-new-set-create = 建立工具組
+tool-palette-new-set-default = 自訂工具
+tool-palette-import = 匯入工具組…
+tool-palette-export = 匯出工具組…
+tool-palette-save-selection = 將選取項目另存為工具
+tool-palette-saved-hint = 已儲存至 { $set }
+tool-palette-empty-hint = 選取標示即可儲存於此。
+tool-palette-empty-set = 此工具組中沒有工具。
+tool-palette-mode-properties = 以此樣式繪製新項目
+tool-palette-mode-drawing = 放置完全相同的副本
+tool-palette-switch-properties = 使用樣式模式
+tool-palette-switch-drawing = 使用完全複製模式
+tool-palette-rename = 重新命名…
+tool-palette-rename-title = 重新命名工具
+tool-palette-rename-save = 儲存名稱
+tool-palette-duplicate = 製作副本
+tool-palette-move-up = 上移
+tool-palette-move-down = 下移
+tool-palette-remove = 移除工具
+tool-palette-delete-set = 刪除工具組
+tool-palette-rename-set = 重新命名工具組…
+tool-palette-export-set = 匯出工具組…
+tool-palette-import-failed = 無法匯入工具組。
+tool-palette-import-done = 已匯入 { $name }
+tool-palette-export-done = 已匯出 { $name }
+tool-palette-export-failed = 無法匯出工具組。
+tool-palette-starter-set = 檢閱與數量計算
+tool-palette-starter-wall = 牆面長度
+tool-palette-starter-room = 房間面積
+tool-palette-starter-door = 門的數量
+tool-palette-starter-issue = 問題註記
+tool-palette-starter-box = 修訂框
+tool-palette-starter-callout = 標註箭頭
+tool-palette-more = 已儲存的工具選項
+tool-palette-set-count = { $count ->
+   *[other] { $count } 個工具
+}
+tool-palette-place-hint = 按一下頁面以放置 { $name }
+
+# 桌面視覺修訂疊加與換頁取代。
+
+overlay-command = 疊加比對…
+overlay-keywords = 比較 修訂 藍圖 差異 紅色 藍色 對齊
+overlay-old = 舊版
+overlay-both = 兩者
+overlay-new = 新版
+overlay-adjust = 調整
+overlay-opacity-old = 舊版不透明度
+overlay-opacity-new = 新版不透明度
+overlay-offset-x = 水平位移（pt）
+overlay-offset-y = 垂直位移（pt）
+overlay-align-two = 以兩個點對齊
+overlay-align-first = 在舊圖上按一下參考點
+overlay-align-second = 在新圖上按一下對應點
+overlay-reset = 重設
+overlay-export = 匯出 PDF…
+overlay-export-done = 已將疊加結果儲存至 { $name }
+overlay-export-failed = 無法匯出疊加結果。
+overlay-open-failed = 無法打開比較檔案。
+overlay-pick-title = 選擇要疊加的檔案
+overlay-legend = 紅色：舊版（{ $old }），藍色：新版（{ $new }），中性色：未變更
+overlay-toggle = 疊加
+overlay-side-by-side = 並排
+
+replace-pages-command = 取代頁面…
+replace-pages-keywords = 換頁 修訂 頁面 更新 保留 標示
+replace-pages-title = 取代頁面
+replace-pages-choose = 選擇修訂版 PDF…
+replace-pages-change = 變更檔案…
+replace-pages-match-label = 依頁面標籤
+replace-pages-match-index = 依頁碼
+replace-pages-col-current = 目前頁面
+replace-pages-col-replace = 取代為
+replace-pages-col-markups = 標示
+replace-pages-keep-existing = 保留現有項目
+replace-pages-size-differs = 大小不同
+replace-pages-markups-kept = { $count ->
+   *[other] 已保留 { $count } 項
+}
+replace-pages-markups-none = 無
+replace-pages-summary = { $markups ->
+   *[other] { $total } 頁中符合 { $matched } 頁，已保留 { $markups } 項標示
+}
+replace-pages-append-unmatched = { $count ->
+   *[other] 在結尾新增 { $count } 個未符合的頁面
+}
+replace-pages-apply = { $count ->
+   *[other] 取代 { $count } 頁
+}
+replace-pages-no-match-hint = 選擇要取代的頁面。
+replace-pages-done = { $count ->
+   *[other] 已取代 { $count } 頁
+}
+replace-pages-failed = 無法取代頁面。
+replace-pages-empty-prompt = 選擇修訂版 PDF，與目前文件比對並保留其標示。
+replace-pages-unmatched-count = { $count ->
+   *[other] 有 { $count } 個修訂頁面未符合
+}
+replace-pages-page-n = 第 { $n } 頁
+tool-palette-rename-set-title = 重新命名工具組
+tool-palette-save-failed = 無法儲存已儲存的工具。
+overlay-render-failed = 無法算繪疊加檢視。
+replace-pages-open-failed = 無法開啟修訂後的 PDF。
+show-hidden-text = 顯示隱藏文字
+props-hidden-heading = 此文件中的隱藏文字
+props-hidden-check = 檢查隱藏文字
+props-hidden-about = 列出被裁剪、被覆蓋、位於已關閉圖層中或以不可見方式繪製的文字。
+props-hidden-empty = 未發現隱藏文字
+props-hidden-failed = 無法檢查隱藏文字。請再試一次。
+props-hidden-more = 顯示 { $shown } / { $total } 行
+props-hidden-col-page = 頁碼
+props-hidden-col-reason = 原因
+props-hidden-col-text = 文字
+props-hidden-clipped = 已裁剪
+props-hidden-painted-over = 已覆蓋
+props-hidden-layer-off = 圖層已關閉
+props-hidden-invisible = 不可見

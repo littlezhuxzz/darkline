@@ -5,7 +5,7 @@ use reader_core::display::{
         peniko::Color,
     },
 };
-use reader_core::{Document, PageTheme};
+use reader_core::{Bitmap, Document, PageTheme, Transform};
 use reader_render_gpu::{Clip, Gpu, PageScene, Placement, Presenter, Renderer, TARGET_FORMAT, target_texture, wgpu};
 use rune_core::task::block_on;
 
@@ -581,6 +581,482 @@ fn image_edge_frame_thickness_stays_even_at_fractional_placements() {
                     "GPU at {scale}x rect {i} {side}: {thick:.3} pt (expected ~1.00 pt)"
                 );
             }
+        }
+    }
+}
+
+/// Synthetic pixel-verifier checks (CPU-only, runs by default): proves the GPU self-test rejects
+/// all-white (blank page), all-black, all-transparent, missing Presenter blit, channel-swapped,
+/// missing nested layer, and missing anti-aliasing outputs.
+#[test]
+fn self_test_verifier_rejects_blank_corrupted_or_unpresented_output() {
+    use reader_render_gpu::{SELF_TEST_SIZE, verify_self_test_pixels};
+
+    let n = (SELF_TEST_SIZE * SELF_TEST_SIZE * 4) as usize;
+    let mut good = vec![255u8; n];
+    let set = |buf: &mut [u8], x: u32, y: u32, rgba: [u8; 4]| {
+        let i = ((y * SELF_TEST_SIZE + x) * 4) as usize;
+        buf[i..i + 4].copy_from_slice(&rgba);
+    };
+    // 1. Solid dark rect (6..26, 6..26).
+    for y in 6..26 {
+        for x in 6..26 {
+            set(&mut good, x, y, [16, 16, 16, 255]);
+        }
+    }
+    // 2. Curved navy blob centered at (46, 18), radius 10.
+    for y in 8..29 {
+        for x in 36..57 {
+            let dx = x as f32 - 46.0;
+            let dy = y as f32 - 18.0;
+            if dx * dx + dy * dy <= 9.5 * 9.5 {
+                set(&mut good, x, y, [18, 40, 80, 255]);
+            }
+        }
+    }
+    // 3. Nested 50% blue layer over white paper (10..34, 32..54).
+    for y in 32..54 {
+        for x in 10..34 {
+            set(&mut good, x, y, [138, 198, 238, 255]);
+        }
+    }
+    // 4. Diagonal stroke (38, 56) -> (58, 34) with core and AA edge pixels.
+    for y in 32..58 {
+        for x in 36..60 {
+            // Signed distance to segment (38, 56) -> (58, 34).
+            let (ax, ay, bx, by) = (38.0f32, 56.0f32, 58.0f32, 34.0f32);
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (vx, vy) = (bx - ax, by - ay);
+            let t = (((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+            let d = (px - (ax + t * vx)).hypot(py - (ay + t * vy));
+            let cov = (1.25 - d + 0.5).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let blend = |fg: f32| (fg * cov + 255.0 * (1.0 - cov)).round() as u8;
+                set(&mut good, x, y, [blend(128.0), blend(24.0), blend(24.0), 255]);
+            }
+        }
+    }
+
+    assert!(verify_self_test_pixels(&good, &good, SELF_TEST_SIZE, SELF_TEST_SIZE).is_ok(), "valid synthetic image must pass");
+
+    let all_white = vec![255u8; n];
+    assert!(verify_self_test_pixels(&all_white, &all_white, SELF_TEST_SIZE, SELF_TEST_SIZE).is_err(), "all-white must fail");
+
+    let mut all_black = vec![0u8; n];
+    for px in all_black.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    assert!(verify_self_test_pixels(&all_black, &all_black, SELF_TEST_SIZE, SELF_TEST_SIZE).is_err(), "all-black must fail");
+
+    let all_transparent = vec![0u8; n];
+    assert!(verify_self_test_pixels(&all_transparent, &all_transparent, SELF_TEST_SIZE, SELF_TEST_SIZE).is_err(), "all-transparent must fail");
+
+    // Target rendered properly, but Presenter left white background untouched.
+    assert!(verify_self_test_pixels(&good, &all_white, SELF_TEST_SIZE, SELF_TEST_SIZE).is_err(), "unpresented white output must fail");
+
+    // Channel swap (BGRA not converted to RGBA).
+    let mut swapped = good.clone();
+    for px in swapped.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    assert!(verify_self_test_pixels(&good, &swapped, SELF_TEST_SIZE, SELF_TEST_SIZE).is_err(), "swapped R/B channels must fail");
+
+    // Missing nested layer (e.g. broken blend_stack).
+    let mut no_layer = good.clone();
+    for y in 32..54 {
+        for x in 10..34 {
+            set(&mut no_layer, x, y, [255, 255, 255, 255]);
+        }
+    }
+    assert!(verify_self_test_pixels(&no_layer, &no_layer, SELF_TEST_SIZE, SELF_TEST_SIZE).is_err(), "missing nested layer must fail");
+
+    // Hard-aliased stroke with zero intermediate AA pixels.
+    let mut no_aa = good.clone();
+    for y in 32..58 {
+        for x in 36..60 {
+            let i = ((y * SELF_TEST_SIZE + x) * 4) as usize;
+            if no_aa[i + 1] > 45 && no_aa[i + 1] < 235 {
+                set(&mut no_aa, x, y, [255, 255, 255, 255]);
+            }
+        }
+    }
+    assert!(verify_self_test_pixels(&no_aa, &no_aa, SELF_TEST_SIZE, SELF_TEST_SIZE).is_err(), "missing anti-aliasing must fail");
+}
+
+/// Real GPU end-to-end self-test across all four standard 8-bit swapchain formats, plus isolated
+/// layer presentation (`Presenter::draw_isolated`). Opt-in via `READER_TEST_GPU=1`.
+#[test]
+fn gpu_self_test_passes_across_standard_surface_formats() {
+    if std::env::var_os("READER_TEST_GPU").is_none() {
+        return;
+    }
+    rune_render_core::register_wgsl_compiler();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+    let gpu = Gpu { device, queue, adapter: adapter.get_info().name };
+    let mut renderer = Renderer::new(&gpu.device).unwrap();
+    let mut presenter = Presenter::new(&gpu.device);
+
+    for fmt in [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ] {
+        renderer.self_test(&gpu, &mut presenter, fmt).unwrap_or_else(|e| panic!("self_test failed for {fmt:?}: {e}"));
+    }
+
+    // Verify isolated-layer presentation with non-zero layer origin matches direct target pixels.
+    let doc = test_pdf();
+    let scene = PageScene::build_with(&doc, 0, 1.0, ListOptions::default()).unwrap();
+    let target = target_texture(&gpu.device, 64, 64);
+    let target_view = target.create_view(&Default::default());
+    renderer
+        .render_complete(&gpu, &target_view, 64, 64, Color::TRANSPARENT, &[Placement { scene: &scene, transform: Affine::IDENTITY, clip: None }])
+        .unwrap();
+
+    // Layer covers window pixels [16..48, 12..44] (32x32 target, origin [16, 12]).
+    let layer = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("isolated-layer-dst"),
+        size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TARGET_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let layer_view = layer.create_view(&Default::default());
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("isolated-layer-test"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &layer_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        presenter.draw_isolated(
+            &gpu.device,
+            &mut pass,
+            &target_view,
+            TARGET_FORMAT,
+            [-16.0, -12.0, 48.0, 52.0],
+            Clip::NONE,
+            (32, 32),
+            [16.0, 12.0],
+            [16.0, 12.0],
+            false,
+            0,
+        );
+    }
+    gpu.queue.submit([enc.finish()]);
+    let layer_px = readback(&gpu, &layer, 32, 32);
+    let target_px = pixels(&gpu, &target);
+    let mut mismatches = 0usize;
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let l = &layer_px[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
+            let t = &target_px[((y + 12) * 64 + (x + 16)) * 4..((y + 12) * 64 + (x + 16)) * 4 + 4];
+            if l != t {
+                mismatches += 1;
+            }
+        }
+    }
+    assert_eq!(mismatches, 0, "draw_isolated must match window target pixels at non-zero layer origin");
+}
+
+/// Every Vello compute shader lowers to DX12 HLSL without a bare `-2147483648` literal, which
+/// Windows FXC silently compiles to `0x7fffffff` (#920).
+#[test]
+fn vello_shaders_emit_fxc_safe_i32_min_in_hlsl() {
+    let vello_shaders::Shaders {
+        backdrop,
+        backdrop_dyn,
+        bbox_clear,
+        binning,
+        clip_leaf,
+        clip_reduce,
+        coarse,
+        draw_leaf,
+        draw_reduce,
+        fine_area,
+        fine_msaa8,
+        fine_msaa16,
+        flatten,
+        path_count,
+        path_count_setup,
+        path_tiling,
+        path_tiling_setup,
+        pathtag_reduce,
+        pathtag_reduce2,
+        pathtag_scan1,
+        pathtag_scan_large,
+        pathtag_scan_small,
+        tile_alloc,
+    } = vello_shaders::SHADERS;
+
+    let all = [
+        backdrop,
+        backdrop_dyn,
+        bbox_clear,
+        binning,
+        clip_leaf,
+        clip_reduce,
+        coarse,
+        draw_leaf,
+        draw_reduce,
+        fine_area,
+        fine_msaa8,
+        fine_msaa16,
+        flatten,
+        path_count,
+        path_count_setup,
+        path_tiling,
+        path_tiling_setup,
+        pathtag_reduce,
+        pathtag_reduce2,
+        pathtag_scan1,
+        pathtag_scan_large,
+        pathtag_scan_small,
+        tile_alloc,
+    ];
+
+    let opts = rune_wgsl::HlslOptions::default();
+    let mut bad = Vec::new();
+    let mut bbox_hlsl = String::new();
+    let mut clip_leaf_hlsl = String::new();
+    for shader in &all {
+        let out = rune_wgsl::compile_to_hlsl(&shader.wgsl.code, &opts)
+            .unwrap_or_else(|e| panic!("{} failed to compile to HLSL: {e}", shader.name));
+        for (line_no, line) in out.source.lines().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            for needle in ["2147483648", "0x80000000"] {
+                let mut rest = lower.as_str();
+                while let Some(idx) = rest.find(needle) {
+                    let after = &rest[idx + needle.len()..];
+                    if !after.starts_with('u') {
+                        bad.push(format!("{}:{}: {}", shader.name, line_no + 1, line.trim()));
+                    }
+                    rest = after;
+                }
+            }
+        }
+        if shader.name == "bbox_clear" {
+            bbox_hlsl = out.source;
+        } else if shader.name == "clip_leaf" {
+            clip_leaf_hlsl = out.source;
+        }
+    }
+
+    assert!(bad.is_empty(), "bare i32::MIN literal in emitted HLSL (FXC reads -2147483648 as 0x7fffffff):\n{}", bad.join("\n"));
+
+    let has_safe_i32_min = |line: &str| {
+        line.contains("(-2147483647 - 1)") || line.contains("((-2147483647) - 1)")
+    };
+    for offset in ["+ 8u", "+ 12u"] {
+        let store = bbox_hlsl
+            .lines()
+            .find(|l| l.contains("path_bboxes.Store(") && l.contains(offset))
+            .unwrap_or_else(|| panic!("missing bbox_clear store at {offset}:\n{bbox_hlsl}"));
+        assert!(has_safe_i32_min(store), "bbox_clear store at {offset} must write i32::MIN safely, got: {store}");
+    }
+    let load_clip_path = clip_leaf_hlsl
+        .split_once("int load_clip_path(")
+        .map(|(_, rest)| rest.split("\n}").next().unwrap_or(rest))
+        .unwrap_or_else(|| panic!("missing load_clip_path in clip_leaf HLSL:\n{clip_leaf_hlsl}"));
+    assert!(
+        load_clip_path.lines().any(|l| {
+            matches!(l.trim(), "return (-2147483647 - 1);" | "return ((-2147483647) - 1);")
+        }),
+        "clip_leaf load_clip_path must return i32::MIN safely:\n{load_clip_path}"
+    );
+}
+
+/// Every theme a page can be rendered in, including light and dark Custom with and without
+/// image inversion.
+fn theme_variants() -> [PageTheme; 9] {
+    [
+        PageTheme::Original,
+        PageTheme::Sepia,
+        PageTheme::Sage,
+        PageTheme::Night,
+        PageTheme::NightInverted,
+        PageTheme::custom(PageTheme::DEFAULT_CUSTOM_PAPER, PageTheme::DEFAULT_CUSTOM_INK, true),
+        PageTheme::custom(PageTheme::DEFAULT_CUSTOM_PAPER, PageTheme::DEFAULT_CUSTOM_INK, false),
+        PageTheme::custom(PageTheme::DARK_PAPER, PageTheme::DARK_INK, true),
+        PageTheme::custom(PageTheme::DARK_PAPER, PageTheme::DARK_INK, false),
+    ]
+}
+
+/// A 64 x 64 page with white paper, a black vector rectangle, a four-colour RGB image
+/// (red/green/blue/yellow) and a 1-bit `/ImageMask` stencil painted in black.
+fn theme_pdf() -> Document {
+    let photo = "<< /Type /XObject /Subtype /Image /Width 4 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 25 >> stream\nFF000000FF000000FFFFFF00>\nendstream";
+    let stencil = "<< /Type /XObject /Subtype /Image /Width 8 /Height 4 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length 9 >> stream\n0F0F0F0F>\nendstream";
+    let content = "0 0 0 rg 4 44 12 12 re f\n0 g\nq 16 0 0 16 4 24 cm /Im2 Do Q\nq 32 0 0 16 24 4 cm /Im1 Do Q";
+    page_pdf("/XObject << /Im1 5 0 R /Im2 6 0 R >>", content, &[photo, stencil])
+}
+
+/// CPU-only: both constructors keep the theme they were given.
+#[test]
+fn page_scene_preserves_theme_for_every_variant() {
+    let bmp = Bitmap {
+        width: 2,
+        height: 2,
+        data: vec![255; 16],
+        page_to_pixel: Transform::scale(1.0),
+        truncated: false,
+        provisional: false,
+    };
+    let doc = theme_pdf();
+    for theme in theme_variants() {
+        assert_eq!(PageScene::from_bitmap_themed(&bmp, 1.0, theme).theme(), theme);
+        let scene = PageScene::build_with(&doc, 0, 1.0, ListOptions { theme, ..ListOptions::default() }).unwrap();
+        assert!(scene.fallback().is_none(), "{theme:?}: built from the display list");
+        assert_eq!(scene.theme(), theme);
+    }
+}
+
+/// Every theme draws the same picture on the GPU display-list path as on the CPU, and the
+/// dark themes adapt vector ink and the stencil mask while Night preserves the photo and
+/// NightInverted inverts it without changing which hue it is.
+#[test]
+fn page_themes_draw_the_same_on_the_gpu_and_cpu() {
+    if std::env::var_os("READER_TEST_GPU").is_none() {
+        return;
+    }
+    rune_render_core::register_wgsl_compiler();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+    let gpu = Gpu { device, queue, adapter: adapter.get_info().name };
+    let mut renderer = Renderer::new(&gpu.device).unwrap();
+    let target = target_texture(&gpu.device, 64, 64);
+    let view = target.create_view(&Default::default());
+    let doc = theme_pdf();
+
+    let px = |data: &[u8], x: usize, y: usize| {
+        let i = 4 * (y * 64 + x);
+        [data[i], data[i + 1], data[i + 2], data[i + 3]]
+    };
+    let lum = |p: [u8; 4]| 0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2]);
+    // Interior pixels away from anti-aliased edges: paper, vector rect, stencil set/clear halves
+    // and the four photo cells (red, green, blue, yellow).
+    let regions = [
+        ("paper", 58..64, 0..6),
+        ("rect", 6..14, 10..18),
+        ("stencil set", 5..11, 26..38),
+        ("stencil clear", 13..19, 26..38),
+        ("red", 26..30, 46..58),
+        ("green", 34..38, 46..58),
+        ("blue", 42..46, 46..58),
+        ("yellow", 50..54, 46..58),
+    ];
+    let cpu_of = |theme: PageTheme| {
+        doc.render(
+            &reader_core::RenderRequest { theme, ..reader_core::RenderRequest::page(0, 1.0) },
+            &reader_core::CancelToken::new(),
+        )
+        .unwrap()
+    };
+    let original_cpu = cpu_of(PageTheme::Original);
+    let orig_red = px(&original_cpu.data, 28, 52);
+    let orig_stencil = px(&original_cpu.data, 8, 32);
+    let orig_paper = px(&original_cpu.data, 60, 3);
+    assert!(orig_stencil[..3].iter().all(|&v| v < 8), "original stencil mask is black, got {orig_stencil:?}");
+    assert!(orig_paper[..3].iter().all(|&v| v > 247), "original paper is white, got {orig_paper:?}");
+
+    for theme in theme_variants() {
+        let cpu = cpu_of(theme);
+        let scene = PageScene::build_with(&doc, 0, 1.0, ListOptions { theme, ..ListOptions::default() }).unwrap();
+        assert!(scene.fallback().is_none(), "{theme:?}: must use the GPU display list, not CPU fallback");
+        assert_eq!(scene.theme(), theme);
+        renderer
+            .render_complete(&gpu, &view, 64, 64, Color::TRANSPARENT, &[Placement { scene: &scene, transform: Affine::IDENTITY, clip: None }])
+            .unwrap();
+        let gpu_px = pixels(&gpu, &target);
+        for (name, xs, ys) in &regions {
+            for y in ys.start..ys.end {
+                for x in xs.start..xs.end {
+                    let c = px(&cpu.data, x, y);
+                    let g = px(&gpu_px, x, y);
+                    for ch in 0..4 {
+                        assert!(
+                            c[ch].abs_diff(g[ch]) <= 2,
+                            "{theme:?} {name} at ({x},{y}) channel {ch}: CPU {c:?}, GPU {g:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let paper = px(&cpu.data, 60, 3);
+        let want = theme.paper();
+        for ch in 0..3 {
+            assert!(paper[ch].abs_diff(want[ch]) <= 2, "{theme:?} paper: {paper:?}, want {want:?}");
+        }
+        let rect = px(&cpu.data, 10, 14);
+        let stencil = px(&cpu.data, 8, 32);
+        let clear = px(&cpu.data, 16, 32);
+        if theme.is_original() {
+            assert!(rect[..3].iter().all(|&v| v < 8), "original rect is black: {rect:?}");
+            assert!(stencil[..3].iter().all(|&v| v < 8), "original stencil is black: {stencil:?}");
+        }
+        if theme.is_dark() {
+            assert!(lum(paper) < 80.0, "{theme:?}: dark paper, got {paper:?}");
+            assert!(
+                lum(stencil) > lum(paper) + 80.0,
+                "{theme:?}: stencil mask inverts to light ink: {stencil:?} over {paper:?}"
+            );
+            assert!(stencil[..3].iter().all(|&v| v > 150), "{theme:?}: stencil light: {stencil:?}");
+            assert!(clear[..3].iter().all(|&v| v < 80), "{theme:?}: stencil clear paper: {clear:?}");
+        }
+        if theme == PageTheme::Night || theme == PageTheme::custom(PageTheme::DARK_PAPER, PageTheme::DARK_INK, true) {
+            for (name, x, want) in [
+                ("red", 28, [255, 0, 0]),
+                ("green", 36, [0, 255, 0]),
+                ("blue", 44, [0, 0, 255]),
+                ("yellow", 52, [255, 255, 0]),
+            ] {
+                let got = px(&cpu.data, x, 52);
+                for ch in 0..3 {
+                    assert!(got[ch].abs_diff(want[ch]) <= 3, "{theme:?} {name}: photo preserved, got {got:?}, want {want:?}");
+                }
+            }
+        }
+        if theme == PageTheme::NightInverted || theme == PageTheme::custom(PageTheme::DARK_PAPER, PageTheme::DARK_INK, false) {
+            let red = px(&cpu.data, 28, 52);
+            let green = px(&cpu.data, 36, 52);
+            let blue = px(&cpu.data, 44, 52);
+            let yellow = px(&cpu.data, 52, 52);
+            assert!(
+                u16::from(red[0]) > u16::from(red[1]) + 40 && u16::from(red[0]) > u16::from(red[2]) + 40,
+                "{theme:?} red stays red-dominant: {red:?}"
+            );
+            assert!(
+                u16::from(green[1]) > u16::from(green[0]) + 40 && u16::from(green[1]) > u16::from(green[2]) + 40,
+                "{theme:?} green stays green-dominant: {green:?}"
+            );
+            assert!(
+                u16::from(blue[2]) > u16::from(blue[0]) + 40 && u16::from(blue[2]) > u16::from(blue[1]) + 40,
+                "{theme:?} blue stays blue-dominant: {blue:?}"
+            );
+            // Bright yellow inverts to a dark yellow, so its channel gap is smaller.
+            assert!(
+                u16::from(yellow[0]) > u16::from(yellow[2]) + 20 && u16::from(yellow[1]) > u16::from(yellow[2]) + 20,
+                "{theme:?} yellow stays yellow-dominant: {yellow:?}"
+            );
+            assert!(
+                red.iter().zip(orig_red).any(|(a, b)| a.abs_diff(b) > 10),
+                "{theme:?}: photo red inverted from {orig_red:?}: {red:?}"
+            );
         }
     }
 }

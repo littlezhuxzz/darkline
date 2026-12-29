@@ -19,6 +19,7 @@ use self::device_gray::DeviceGray;
 use self::device_n::DeviceN;
 use self::device_rgb::DeviceRgb;
 use self::icc::ICCProfile;
+pub use self::icc::with_color_workers;
 use self::indexed::Indexed;
 use self::lab::Lab;
 use self::pattern::Pattern;
@@ -256,6 +257,21 @@ impl ColorSpaceType {
     }
 }
 
+/// The result of a speculative bulk run of opaque device-gray/device-RGB fills.
+#[derive(Clone, Copy, Debug)]
+pub struct FillBytesResult {
+    /// Bytes consumed from the start of the parsed range.
+    pub consumed: usize,
+    /// Whether the fill colour or colour space changed.
+    pub color_changed: bool,
+    /// Device colour space kind at the end of the run (`1` gray, `3` RGB).
+    pub end_cs: u8,
+    /// Raw colour components at the end of the run.
+    pub end_components: [f32; 3],
+    /// Resolved RGBA8 fill colour at the end of the run.
+    pub end_rgba: [u8; 4],
+}
+
 /// A PDF color space.
 #[derive(Debug, Clone)]
 pub struct ColorSpace(Arc<ColorSpaceType>);
@@ -271,7 +287,8 @@ impl ColorSpace {
         ColorSpaceType::new_from_name(name).map(|c| Self(Arc::new(c)))
     }
 
-    pub(crate) fn device_kind(&self) -> Option<u8> {
+    /// The device colour space kind: `1` for device gray, `3` for device RGB, `4` for CMYK.
+    pub fn device_kind(&self) -> Option<u8> {
         match self.0.as_ref() {
             ColorSpaceType::DeviceGray(_) => Some(1),
             ColorSpaceType::DeviceRgb(_) => Some(3),
@@ -377,8 +394,19 @@ impl ColorSpace {
     }
 
     pub(crate) fn convert_values(&self, input: &[f32], output: &mut [u8]) -> Option<()> {
-        let converted = self.encode_values(input);
-        self.convert(&converted, output)
+        // Tint transforms take the exact f32 component values, so avoid the
+        // 8-bit encode step until the alternate space produces RGB.
+        match self.0.as_ref() {
+            ColorSpaceType::Separation(separation) => separation.convert_values(input, output),
+            ColorSpaceType::DeviceN(device_n) => device_n.convert_values(input, output),
+            ColorSpaceType::Pattern(pattern) => {
+                pattern.color_space().convert_values(input, output)
+            }
+            _ => {
+                let converted = self.encode_values(input);
+                self.convert(&converted, output)
+            }
+        }
     }
 
     pub(crate) fn encode_values(&self, input: &[f32]) -> SmallVec<[u8; 4]> {
@@ -446,22 +474,35 @@ impl ColorSpace {
         }
     }
 
+    /// Whether [`Self::to_rgba`] quantizes its output channels through 8-bit `u8`
+    /// (`1/255` step size) rather than returning continuous floats.
+    #[inline]
+    pub(crate) fn is_quantized_u8(&self) -> bool {
+        !matches!(
+            self.0.as_ref(),
+            ColorSpaceType::DeviceGray(_) | ColorSpaceType::DeviceRgb(_)
+        )
+    }
+
     /// Turn the given component values and opacity into an RGBA color.
     #[inline]
     pub fn to_rgba(&self, c: &[f32], opacity: f32) -> AlphaColor {
         let alpha = f32_to_u8(opacity);
 
+        let clamp01 = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        let alpha_f = clamp01(opacity);
+
         match self.0.as_ref() {
             ColorSpaceType::DeviceGray(_) => {
-                let gray = c.first().copied().map(f32_to_u8).unwrap_or(0);
-                AlphaColor::from_rgba8(gray, gray, gray, alpha)
+                let gray = c.first().copied().map(clamp01).unwrap_or(0.0);
+                AlphaColor::new([gray, gray, gray, alpha_f])
             }
-            ColorSpaceType::DeviceRgb(_) => AlphaColor::from_rgba8(
-                c.first().copied().map(f32_to_u8).unwrap_or(0),
-                c.get(1).copied().map(f32_to_u8).unwrap_or(0),
-                c.get(2).copied().map(f32_to_u8).unwrap_or(0),
-                alpha,
-            ),
+            ColorSpaceType::DeviceRgb(_) => AlphaColor::new([
+                c.first().copied().map(clamp01).unwrap_or(0.0),
+                c.get(1).copied().map(clamp01).unwrap_or(0.0),
+                c.get(2).copied().map(clamp01).unwrap_or(0.0),
+                alpha_f,
+            ]),
             ColorSpaceType::DeviceCmyk(device_cmyk) if c.len() == 4 => {
                 let input = [
                     f32_to_u8(c[0]),
@@ -604,6 +645,19 @@ impl Color {
     #[inline]
     pub fn to_rgba(&self) -> AlphaColor {
         self.color_space.to_rgba(&self.components, self.opacity)
+    }
+
+    /// Patched: whether `self.to_rgba().components()[3] == 1.0`, without running
+    /// ICC/Separation/DeviceN/function color conversion in the common opaque case.
+    #[inline]
+    pub(crate) fn is_opaque(&self) -> bool {
+        if self.opacity >= 1.0 && !self.color_space.is_none() {
+            return true;
+        }
+        match self.color_space.0.as_ref() {
+            ColorSpaceType::DeviceGray(_) | ColorSpaceType::DeviceRgb(_) => false,
+            _ => self.to_rgba().components()[3] == 1.0,
+        }
     }
 
     /// Create a color from RGBA.

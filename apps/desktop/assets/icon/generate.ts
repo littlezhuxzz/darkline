@@ -33,16 +33,23 @@ for (const size of SIZES) {
 }
 
 // macOS: 16 to 512 px at 1x and 2x, as iconutil names them (Deadbolt's and Knife's .icns).
-const scratch = mkdtempSync(join(tmpdir(), "icon-"))
-const set = join(scratch, "icon.iconset")
-mkdirSync(set)
-for (const size of [16, 32, 128, 256, 512]) {
-  await Bun.write(join(set, `icon_${size}x${size}.png`), png.get(size)!)
-  await Bun.write(join(set, `icon_${size}x${size}@2x.png`), png.get(size * 2)!)
+const writeIcns = async (images: Map<number, Uint8Array>, outFile: string) => {
+  const scratch = mkdtempSync(join(tmpdir(), "icon-"))
+  const set = join(scratch, "icon.iconset")
+  mkdirSync(set)
+  for (const size of [16, 32, 128, 256, 512]) {
+    await Bun.write(join(set, `icon_${size}x${size}.png`), images.get(size)!)
+    await Bun.write(join(set, `icon_${size}x${size}@2x.png`), images.get(size * 2)!)
+  }
+  const iconutil = Bun.spawnSync(["/usr/bin/iconutil", "-c", "icns", set, "-o", join(dir, outFile)], { stderr: "pipe" })
+  rmSync(scratch, { recursive: true })
+  if (iconutil.exitCode !== 0) throw new Error(`iconutil (macOS) could not make ${outFile}: ${iconutil.stderr}`)
 }
-const iconutil = Bun.spawnSync(["/usr/bin/iconutil", "-c", "icns", set, "-o", join(dir, "icon.icns")], { stderr: "pipe" })
-rmSync(scratch, { recursive: true })
-if (iconutil.exitCode !== 0) throw new Error(`iconutil (macOS) could not make icon.icns: ${iconutil.stderr}`)
+await writeIcns(png, "icon.icns")
+// macOS PDF document icon (CFBundleTypeIconFile in scripts/bundle-macos.sh).
+const pdfDoc = new Map<number, Uint8Array>()
+for (const size of [16, 32, 64, 128, 256, 512, 1024]) pdfDoc.set(size, await render("pdf-doc.svg", size))
+await writeIcns(pdfDoc, "pdf-doc.icns")
 
 // Windows: 16 to 256 px, each a PNG, which Windows Vista and later read in an .ico. 20, 24 and 36
 // are small icons and the taskbar at 125, 100 and 150 %, 48 the taskbar at 200 %: drawn for
@@ -65,7 +72,28 @@ sizes.forEach((size, i) => {
   header.setUint32(at + 12, offset, true)
   offset += bytes.length
 })
+const writeIco = async (svgFile: string, outFile: string) => {
+  const imgs = new Map<number, Uint8Array>()
+  for (const size of sizes) imgs.set(size, await render(svgFile, size))
+  const hdr = new DataView(new ArrayBuffer(6 + 16 * sizes.length))
+  hdr.setUint16(2, 1, true)
+  hdr.setUint16(4, sizes.length, true)
+  let off = hdr.byteLength
+  sizes.forEach((size, i) => {
+    const at = 6 + 16 * i, bytes = imgs.get(size)!
+    hdr.setUint8(at, size % 256)
+    hdr.setUint8(at + 1, size % 256)
+    hdr.setUint16(at + 4, 1, true)
+    hdr.setUint16(at + 6, 32, true)
+    hdr.setUint32(at + 8, bytes.length, true)
+    hdr.setUint32(at + 12, off, true)
+    off += bytes.length
+  })
+  await Bun.write(join(dir, outFile), new Blob([hdr.buffer, ...sizes.map(size => imgs.get(size)!)]))
+}
 await Bun.write(join(dir, "icon.ico"), new Blob([header.buffer, ...sizes.map(size => win.get(size)!)]))
+// Windows fallback PDF document icon (resource 2 in apps/desktop/build.rs, ProgID DefaultIcon).
+await writeIco("pdf-doc.svg", "pdf-doc.ico")
 const svg = (file: string) => Bun.file(join(dir, file)).text()
 /** The SVG `drawing` at `size` px on `background`, as a PNG with no alpha channel (App Store
  * Connect turns down an app icon that has one, opaque or not). */
@@ -107,4 +135,4 @@ await Bun.write(join(dir, "png", "apple-touch-icon.png"), await opaque(await svg
 const maskable = (await svg("icon-bleed.svg")).replace("translate(61.44 184.32) scale(3.1744)", "translate(151.552 249.856) scale(2.53952)")
 if (!maskable.includes("scale(2.53952)")) throw new Error("icon-bleed.svg's stroke moved: work out the maskable icon's transform again")
 for (const size of [192, 512]) await Bun.write(join(dir, "png", `icon-maskable-${size}.png`), await opaque(maskable, size, "#f2ead9"))
-console.log("Regenerated png/, icon.icns, icon.ico and iOS's app icon.")
+console.log("Regenerated png/, icon.icns, pdf-doc.icns, icon.ico, pdf-doc.ico and iOS's app icon.")

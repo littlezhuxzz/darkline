@@ -78,7 +78,9 @@ pub struct TextPage {
     pub page: usize,
     pub size: Size,
     pub chars: Vec<TextChar>,
+    /// Non-empty (`start < end <= chars.len()`), ordered by character range without overlap; lookup methods rely on this.
     pub words: Vec<TextWord>,
+    /// Non-empty (`start < end <= chars.len()`), ordered by character range and covering `chars` without overlap; lookup methods rely on this.
     pub lines: Vec<TextLine>,
     pub source: TextSource,
     /// Character styles (`TextChar::style`); empty unless read with styles.
@@ -90,7 +92,7 @@ fn is_arabic(c: char) -> bool {
     matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF)
 }
 
-fn is_rtl(c: char) -> bool {
+pub(crate) fn is_rtl(c: char) -> bool {
     !is_bidi_digit(c)
         && matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
 }
@@ -571,7 +573,9 @@ fn join_pieces(runs: Vec<Vec<G>>) -> Vec<Vec<G>> {
                 let (l, r) = if b.lo >= a.hi - 0.15 * s { (i, j) } else { (j, i) };
                 // Or, in a right-to-left line drawn in visual pieces, two that touch with no space between
                 // (issue11656's "סעיף 15(ב)(4)": its number and brackets drawn after the words to their
-                // right, each piece ending where the one before began).
+                // right, each piece ending where the one before began), or two pieces drawn right-to-left
+                // (the right piece earlier in the stream than the left, e.g. LibreOffice splitting an
+                // embedded LTR/digit run such as "Python 3.12" in an Arabic line across `3.12` -> `Python`).
                 let rtl = |k: usize| runs[k].iter().any(|g| is_rtl(g.c));
                 let word = match (edge(&runs[l], true), edge(&runs[r], false)) {
                     (Some((p, sp)), Some((q, sq))) => {
@@ -580,7 +584,8 @@ fn join_pieces(runs: Vec<Vec<G>>) -> Vec<Vec<G>> {
                     _ => false,
                 // Or a list's marker at a right-to-left line's start, a word space to the right of its
                 // words, drawn before them (the Arabic Wikipedia page's references: ".2" a line of its own).
-                } || rtl(l) && marker(&runs[r]);
+                } || rtl(l) && marker(&runs[r])
+                    || (r < l && (rtl(l) || rtl(r)));
                 joins.push((i, j, word));
             }
         }
@@ -842,6 +847,20 @@ impl TextPage {
         };
         // The page's characters, each with the direction it's drawn in.
         let mut items: Vec<(G, Point)> = Vec::with_capacity(glyphs.len());
+        let (mut glyph_rtl_n, mut glyph_ltr_n) = (0usize, 0usize);
+        for g in glyphs {
+            if glyph_name(&g.text) {
+                continue;
+            }
+            for c in g.text.chars() {
+                if is_rtl(c) {
+                    glyph_rtl_n += 1;
+                } else if is_strong_ltr(c) {
+                    glyph_ltr_n += 1;
+                }
+            }
+        }
+        let glyphs_rtl = glyph_rtl_n > 0 && glyph_rtl_n > glyph_ltr_n;
         for g in glyphs {
             if glyph_name(&g.text) {
                 continue;
@@ -859,9 +878,18 @@ impl TextPage {
             }
             let dir = g.quad.direction();
             let mut parts = if one.is_some() { Vec::new() } else { split_quad(&g.quad, chars.len()) };
-            // A right-to-left ligature's characters run from its right edge.
-            if chars.len() > 1 && is_rtl(chars[0]) {
-                parts.reverse();
+            // A multi-character glyph (ligature or `/ActualText`) holds characters in logical
+            // order, whereas `push_line` sorts visually left-to-right and then runs `to_logical`.
+            // When any character is right-to-left, assign quad slices in the visual order that
+            // `to_logical` inverts back to `chars` (handles leading neutrals and mixed RTL/LTR/digits).
+            if chars.len() > 1 && chars.iter().any(|&c| is_rtl(c)) {
+                let mut cells: Vec<(char, usize)> = chars.iter().copied().enumerate().map(|(i, c)| (c, i)).collect();
+                let _ = to_logical(&mut cells, |c| c.0, |_| 1.0, glyphs_rtl, &mut Vec::new());
+                let mut ordered = vec![parts[0]; chars.len()];
+                for (vis_pos, (_, idx)) in cells.into_iter().enumerate() {
+                    ordered[idx] = parts[vis_pos];
+                }
+                parts = ordered;
             }
             let style = style_of(g);
             let size = g.size.max(0.1);
@@ -1069,41 +1097,63 @@ impl TextPage {
     }
 
     /// The text of `range` (caret positions), lines joined by `\n`; a word hyphenated across
-    /// two lines is joined back without its hyphen.
-    pub fn text_range(&self, range: Range<usize>) -> String {
-        let mut s = String::new();
+    /// two lines is joined back without its hyphen. Appended to `out`.
+    pub fn text_range_into(&self, out: &mut String, range: Range<usize>) {
         let (a, b) = (range.start.min(self.chars.len()), range.end.min(self.chars.len()));
+        if a >= b {
+            return;
+        }
+        // Lines are contiguous and ordered by their characters, so only overlapping lines matter.
         let mut join = false;
-        for line in &self.lines {
+        let mut written = false;
+        let start = self.lines.partition_point(|l| l.chars.end <= a);
+        for line in &self.lines[start..] {
+            if line.chars.start >= b {
+                break;
+            }
             let (la, lb) = (line.chars.start.max(a), line.chars.end.min(b));
             if la >= lb {
                 continue;
             }
             if join {
-                if s.ends_with('-') {
-                    s.pop();
+                if out.ends_with('-') {
+                    out.pop();
                 }
-            } else if !s.is_empty() {
-                s.push('\n');
+            } else if written {
+                out.push('\n');
             }
-            s.extend(self.chars[la..lb].iter().map(|c| c.c));
+            for c in &self.chars[la..lb] {
+                out.push(c.c);
+            }
+            written = true;
             join = line.hyphenated && lb == line.chars.end;
         }
+    }
+
+    /// The text of `range` (caret positions), lines joined by `\n`; a word hyphenated across
+    /// two lines is joined back without its hyphen.
+    pub fn text_range(&self, range: Range<usize>) -> String {
+        let mut s = String::new();
+        self.text_range_into(&mut s, range);
         s
     }
 
     /// All text of the page, lines joined by `\n`.
     pub fn text(&self) -> String {
-        self.text_range(0..self.chars.len())
+        let mut s = String::with_capacity(self.chars.len() + self.lines.len().saturating_sub(1));
+        self.text_range_into(&mut s, 0..self.chars.len());
+        s
     }
 
     pub fn line_of(&self, index: usize) -> Option<usize> {
         let i = index.min(self.chars.len().saturating_sub(1));
-        self.lines.iter().position(|l| l.chars.contains(&i))
+        let start = self.lines.partition_point(|l| l.chars.end <= i);
+        self.lines.get(start).filter(|l| l.chars.contains(&i)).map(|_| start)
     }
 
     pub fn word_of(&self, index: usize) -> Option<&TextWord> {
-        self.words.iter().find(|w| w.chars.contains(&index))
+        let start = self.words.partition_point(|w| w.chars.end <= index);
+        self.words.get(start).filter(|w| w.chars.contains(&index))
     }
 
     /// The character whose box contains `p`.
@@ -1163,8 +1213,16 @@ impl TextPage {
     /// Highlight rectangles for caret range `range`: one per line it touches.
     pub fn range_rects(&self, range: Range<usize>) -> Vec<Rect> {
         let mut out = Vec::new();
-        for line in &self.lines {
-            let (a, b) = (line.chars.start.max(range.start), line.chars.end.min(range.end));
+        let (ra, rb) = (range.start.min(self.chars.len()), range.end.min(self.chars.len()));
+        if ra >= rb {
+            return out;
+        }
+        let start = self.lines.partition_point(|l| l.chars.end <= ra);
+        for line in &self.lines[start..] {
+            if line.chars.start >= rb {
+                break;
+            }
+            let (a, b) = (line.chars.start.max(ra), line.chars.end.min(rb));
             if a >= b {
                 continue;
             }

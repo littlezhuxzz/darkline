@@ -29,6 +29,16 @@ pub(crate) trait Canvas {
     fn push_clip_rect(&mut self, r: &Rect);
     fn pop_clip(&mut self);
     fn push_layer(&mut self, clip: Option<&BezPath>, blend: Option<BlendMode>, opacity: Option<f32>, mask: Option<Mask>, filter: Option<Filter>);
+    /// Push a non-isolated Normal-blend layer seeded with the current backdrop (ISO 32000-1 §11.4.3–11.4.4).
+    fn push_backdrop_layer(&mut self, opacity: Option<f32>, mask: Option<Mask>) {
+        self.unsupported("non-isolated transparency group");
+        self.push_layer(None, Some(BlendMode::default()), opacity, mask, None);
+    }
+    /// Push a backdrop-seeded clip layer (paired with `pop_layer`) when supported,
+    /// avoiding AA-edge double-compositing of overlapping shapes inside a clip path.
+    fn push_backdrop_clip_layer(&mut self, _clip: &BezPath) -> bool {
+        false
+    }
     fn pop_layer(&mut self);
     fn set_mask(&mut self, m: Mask);
     fn reset_mask(&mut self);
@@ -66,10 +76,10 @@ pub(crate) trait Canvas {
         self.set_stroke(stroke);
     }
     /// A native gradient's paint transform, from the path transform's `inverse` and the
-    /// gradient's device transform (offset by half a device pixel); a recording keeps both, to
-    /// work it out at another scale.
+    /// gradient's device transform. `vello_cpu` already samples at pixel centers
+    /// (`PIXEL_CENTER_OFFSET = 0.5`), so no extra half-pixel shift is applied.
     fn set_gradient_transform(&mut self, inverse: Affine, gradient: Affine) {
-        self.set_paint_transform(inverse * Affine::translate((-0.5, -0.5)) * gradient);
+        self.set_paint_transform(inverse * gradient);
     }
     /// A single-segment stroke (from `ends`) filled as its outline for the current stroke; a
     /// recording keeps the ends too, to work the outline out again at another scale.
@@ -108,6 +118,13 @@ impl Canvas for RenderContext {
     fn push_layer(&mut self, clip: Option<&BezPath>, blend: Option<BlendMode>, opacity: Option<f32>, mask: Option<Mask>, filter: Option<Filter>) {
         RenderContext::push_layer(self, clip, blend, opacity, mask, filter)
     }
+    fn push_backdrop_layer(&mut self, opacity: Option<f32>, mask: Option<Mask>) {
+        RenderContext::push_backdrop_layer(self, opacity, mask)
+    }
+    fn push_backdrop_clip_layer(&mut self, clip: &BezPath) -> bool {
+        RenderContext::push_backdrop_clip_layer(self, clip);
+        true
+    }
     fn pop_layer(&mut self) { RenderContext::pop_layer(self) }
     fn set_mask(&mut self, m: Mask) { RenderContext::set_mask(self, m) }
     fn reset_mask(&mut self) { RenderContext::reset_mask(self) }
@@ -145,6 +162,14 @@ impl<'a> Tracked<'a> {
         Self { ctx, open: Vec::new() }
     }
 
+    pub(crate) fn with_open(ctx: &'a mut RenderContext, open: Vec<bool>) -> Self {
+        Self { ctx, open }
+    }
+
+    pub(crate) fn into_open(self) -> Vec<bool> {
+        self.open
+    }
+
     /// Close whatever a stopped render left open.
     pub(crate) fn close_all(&mut self) {
         while let Some(layer) = self.open.pop() {
@@ -177,6 +202,15 @@ impl Canvas for Tracked<'_> {
     fn push_layer(&mut self, clip: Option<&BezPath>, blend: Option<BlendMode>, opacity: Option<f32>, mask: Option<Mask>, filter: Option<Filter>) {
         self.open.push(true);
         self.ctx.push_layer(clip, blend, opacity, mask, filter)
+    }
+    fn push_backdrop_layer(&mut self, opacity: Option<f32>, mask: Option<Mask>) {
+        self.open.push(true);
+        self.ctx.push_backdrop_layer(opacity, mask)
+    }
+    fn push_backdrop_clip_layer(&mut self, clip: &BezPath) -> bool {
+        self.open.push(true);
+        self.ctx.push_backdrop_clip_layer(clip);
+        true
     }
     fn pop_layer(&mut self) { self.open.pop(); self.ctx.pop_layer() }
     fn set_mask(&mut self, m: Mask) { self.ctx.set_mask(m) }

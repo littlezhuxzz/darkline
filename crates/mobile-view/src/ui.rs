@@ -14,6 +14,7 @@ mod sheets;
 mod signature;
 mod tabs;
 mod whats_new;
+pub(super) use whats_new::ToastTimer;
 
 struct Ui<'a, H> {
     s: &'a MobileView,
@@ -89,7 +90,7 @@ impl<H: Host> Ui<'_, H> {
         }
         let message = s.error.as_ref().or(s.progress.as_ref());
         let recognition = s.ocr_prompt().filter(|_| !opening);
-        let toast = s.whats_new.notice && s.sheet.is_none();
+        let toast = s.whats_new.notice && !s.whats_new.open && s.sheet.is_none();
         if message.is_some() || recognition.is_some() {
             let [_, right, bottom, left] = s.view_insets();
             let width = (w - left - right - 32.).clamp(1., 560.);
@@ -124,10 +125,11 @@ impl<H: Host> Ui<'_, H> {
                     text(msg.clone())
                         .font(self.k.ty.ui)
                         .color(self.k.c.text_base)
-                        .wrap()
+                        .wrap_anywhere()
                         .grow(1.)
                         .min_w(0.)
-                        .px(8.),
+                        .px(8.)
+                        .py(8.),
                 );
                 if s.error.is_some() {
                     if let Some(retry) = s.retry {
@@ -322,10 +324,9 @@ impl<H: Host> Ui<'_, H> {
                 host.mobile().touch(phase, 0, Point::new(d.x, d.y), d.time);
                 tx.wake_after(std::time::Duration::ZERO);
             });
-        let selected = s.selected_rects();
         let z = s.zoom();
         let theme = s.page_theme();
-        let night = theme == PageTheme::Night;
+        let night = theme.is_dark();
         // The UI may still be light. Lift dark inks only for live overlays; translucent
         // fills need less opacity to leave the page's light text readable.
         let on_paper = |c: Color| if night && c.luminance() < 0.2 { c.mix(Color::WHITE, 0.35) } else { c };
@@ -369,11 +370,11 @@ impl<H: Host> Ui<'_, H> {
                     markup::Feedback::Stroke(ink, points) => page = page.child(stroke(points, *ink)),
                 }
             }
-            for (_, r) in selected.iter().filter(|(p, _)| *p == i) {
+            for r in s.selected_rects_on_page(i) {
                 let preview = match s.tool.filter(|_| s.marking()) {
-                    Some(t @ (Tool::Underline | Tool::Strikeout | Tool::Highlight)) => mark(t, *r, s.swatch(t).paint()),
-                    Some(Tool::Redact) => highlight(*r, (if night { Color::WHITE } else { Color::BLACK }).alpha(0.75)),
-                    _ => highlight(*r, wash(selection, 0.3)),
+                    Some(t @ (Tool::Underline | Tool::Strikeout | Tool::Highlight)) => mark(t, r, s.swatch(t).paint()),
+                    Some(Tool::Redact) => highlight(r, (if night { Color::WHITE } else { Color::BLACK }).alpha(0.75)),
+                    _ => highlight(r, wash(selection, 0.3)),
                 };
                 page = page.child(preview);
             }
@@ -398,10 +399,10 @@ impl<H: Host> Ui<'_, H> {
             canvas = canvas.child(self.committed(page, i, z));
         }
         if !s.marking()
-            && let (Some((p, first)), Some((q, last))) = (selected.first(), selected.last())
+            && let Some([first, last]) = s.handle_edges()
         {
             // Keep the knobs outside the glyphs. The stems show the actual text boundaries.
-            for (page, rect, start) in [(*p, first, true), (*q, last, false)] {
+            for (page, rect, start) in [(first.0, first.1, true), (last.0, last.1, false)] {
                 let edge = if start { rect.x0 } else { rect.x1 };
                 let pt = s.layout.to_view(page, Point::new(edge, rect.y0));
                 let x = pt.x - s.scroll[0];

@@ -7,7 +7,7 @@ use crate::plugins::{self, Hook};
 use reader_core::{CancelToken, Document, PageKind};
 use reader_i18n::t;
 use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, Dialog, Field, Kit, ScrollBar, SegmentedControl, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, Field, Kit, ScrollBar, SegmentedControl, TextInput};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
@@ -116,7 +116,10 @@ fn choose(s: &mut App, tx: &mut Tx) {
         Kind::Excel => t::export_as_excel(),
     };
     let options = FileDialogOptions { title: title.into(), file_name: Some(format!("{stem}.{ext}")), directory, ..Default::default() }.filter(filter, &[ext]);
-    crate::files::ask_save(tx, options, |s: &mut App, target, _tx| start(s, target));
+    crate::files::ask_export(s, tx, options, |s, result| match result {
+        Ok(target) => start(s, target),
+        Err(e) => s.export.error = Some(e),
+    });
 }
 
 fn start(s: &mut App, path: crate::files::Target) {
@@ -208,7 +211,12 @@ fn run(job: &Job, cancel: &CancelToken) -> Result<(), String> {
     let files = insp.as_ref().map(|i| {
         let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let href = format!("{name}_images");
-        reader_export::files::ImageFiles::new(i, path.with_file_name(&href), &href)
+        let mut blocked: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+        blocked.insert(source.clone());
+        if let Ok(path) = source.canonicalize() {
+            blocked.insert(path);
+        }
+        reader_export::files::ImageFiles::new(i, path.with_file_name(&href), &href).with_blocked(blocked)
     });
     #[cfg(feature = "fs")]
     let images = files.as_ref().map(|f| f as &dyn reader_export::ImageWriter);
@@ -221,6 +229,9 @@ fn run(job: &Job, cancel: &CancelToken) -> Result<(), String> {
     reader_export::export(doc, pages, opts, images, cancel, &mut out).map_err(|e| e.message)?;
     #[cfg(feature = "fs")]
     if let Some(files) = &files {
+        if files.refused().is_some() {
+            return Err(t::print_same_file().into());
+        }
         let errs = files.errors();
         if !errs.is_empty() {
             return Err(errs.join("; "));
@@ -342,5 +353,5 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .justify_end()
         .child(Button::new(t::cancel()).variant(ButtonVariant::Ghost).on_press(close).build(k).key("export-cancel"))
         .child(crate::chrome::busy_button(t::export_button(), busy, ButtonVariant::Submit, k).shortcut("↩").on_press(choose).build(k).key("export-ok"));
-    Dialog::new("export", title).close_button(false).description(name).width(440.0).fit().open(true).on_close(close).child(body).child(actions).build(k, layer);
+    crate::chrome::dialog("export", title, Some(name), k).width(440.0).fit().open(true).on_close(close).child(body).child(actions).build(k, layer);
 }

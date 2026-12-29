@@ -30,7 +30,20 @@ check=$(mktemp -d)
 trap 'hdiutil detach -quiet "$check/dmg" 2>/dev/null || true; rm -rf "$check"' EXIT
 
 developer_id() {
-  codesign -dv --verbose=2 "$1" 2>&1 | grep -q '^Authority=Developer ID Application:'
+  local info
+  info=$(codesign -dv --verbose=2 "$1" 2>&1) || return 1
+  grep -q '^Authority=Developer ID Application:' <<< "$info"
+}
+
+check_entitlements() {
+  local target=$1
+  shift
+  local xml="$check/entitlements.plist"
+  rm -f "$xml"
+  codesign -d --entitlements - --xml "$@" "$target" 2>/dev/null > "$xml" ||
+    die "Could not read entitlements from $target${*:+ ($*)}."
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.cs.disable-library-validation' "$xml" 2>/dev/null || true)" = "true" ] ||
+    die "$target${*:+ ($*)} is missing com.apple.security.cs.disable-library-validation."
 }
 
 check_app() {
@@ -39,10 +52,16 @@ check_app() {
   [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$v" ] || die "$app is not version $v."
   [ -s "$app/Contents/Resources/Assets.car" ] || die "$app has no Assets.car."
   [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$plist")" = "AppIcon" ] || die "$app has the wrong CFBundleIconName."
+  [ -s "$app/Contents/Resources/pdf-doc.icns" ] || die "$app has no pdf-doc.icns."
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeIconFile' "$plist")" = "pdf-doc.icns" ] || die "$app has the wrong CFBundleTypeIconFile."
   [ "$(lipo -archs "$app/Contents/MacOS/$NAME" | tr ' ' '\n' | LC_ALL=C sort | tr '\n' ' ')" = "arm64 x86_64 " ] ||
     die "$app is not universal (arm64 and x86_64)."
   codesign --verify --deep --strict --verbose=2 "$app"
   if developer_id "$app"; then
+    local arch
+    for arch in arm64 x86_64; do
+      check_entitlements "$app" --architecture "$arch"
+    done
     xcrun stapler validate "$app"
     spctl --assess --type execute --verbose=2 "$app"
   else
@@ -79,6 +98,9 @@ for pair in darwin-arm64=arm64 darwin-x64=x86_64; do
   [ "$(cd "$cli" && echo *)" = "$CLI" ] || die "$platform's tarball must hold exactly $CLI."
   [ "$(lipo -archs "$cli/$CLI")" = "$arch" ] || die "$platform/$CLI is not a thin $arch Mach-O."
   codesign --verify --strict "$cli/$CLI"
+  if developer_id "$cli/$CLI"; then
+    check_entitlements "$cli/$CLI"
+  fi
   if [ "$arch" = "$native" ]; then
     "$cli/$CLI" --version | grep -qxF "$CLI $v" || die "$platform/$CLI is not version $v."
   fi

@@ -13,8 +13,33 @@ pub trait Device<'a> {
         false
     }
 
+    /// Patched: return `true` when an XObject whose entire clipped device-space bounds lie
+    /// within `_device_bbox` cannot affect the device's output and may be skipped before
+    /// decoding or opening its enclosing group. Implementations that enforce a drawing budget
+    /// should still charge the skipped placement.
+    fn skip_offscreen(&mut self, _device_bbox: Rect) -> bool {
+        false
+    }
+
+    /// Patched: whether the device only extracts text, so the interpreter may skip resolving
+    /// paints and painting geometry: colour spaces (ICC profiles included), patterns,
+    /// shadings, soft masks and transfer functions are never resolved, and a painted path
+    /// reaches the device as an empty path, once per fill and once per stroke, with the
+    /// current transform in its props. Everything text extraction keeps is delivered
+    /// exactly as a full device receives it: clips (path clips, form `/BBox` clips and
+    /// text-rendering-mode clips at `ET`), glyph runs in every rendering mode, form
+    /// XObjects, marked content, and image placements at their declared size.
+    fn text_only(&self) -> bool {
+        false
+    }
+
     /// Draw a path.
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode);
+    /// Draw an owned path that the interpreter is done with, letting the device drop it
+    /// as soon as it has been flattened. Patched.
+    fn draw_path_owned(&mut self, path: BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
+        self.draw_path(&path, props, draw_mode);
+    }
     /// Push a new clip path to the clip stack.
     fn push_clip_path(&mut self, clip_path: &ClipPath);
     /// Push a rectangular clip to the clip stack.
@@ -79,6 +104,9 @@ pub trait Device<'a> {
     fn begin_marked_content(&mut self, _tag: &[u8], _properties: Option<&Dict<'_>>) {}
     /// Called at the end of a marked content sequence (EMC).
     fn end_marked_content(&mut self) {}
+    /// Called once for each unclosed marked content sequence when its content stream ends,
+    /// so devices unwind their marked-content stack without closing it as an EMC.
+    fn abort_marked_content(&mut self) {}
 }
 
 /// A device that discards all drawing operations.

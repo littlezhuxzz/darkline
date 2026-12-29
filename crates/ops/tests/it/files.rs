@@ -252,10 +252,140 @@ fn files_are_replaced_at_paths_past_max_path() {
         assert_eq!(std::fs::read(dest).unwrap(), b"new");
         let (tmp, mut f) = reader_ops::pdf::durable::create_beside(dest, "test").unwrap();
         std::io::Write::write_all(&mut f, b"replaced").unwrap();
-        f.sync_all().unwrap();
+        reader_ops::pdf::durable::sync_file(&f).unwrap();
         drop(f);
         reader_ops::pdf::durable::replace(&tmp, dest).unwrap();
         assert_eq!(std::fs::read(dest).unwrap(), b"replaced");
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #746: on macOS SMB/network shares, `F_FULLFSYNC` fails with `ENOTSUP` (os error 45,
+/// which Rust maps to `ErrorKind::Uncategorized` on Darwin) while `fsync()` succeeds.
+/// Verify the fallback policy accepts unsupported codes, falls back to `fsync`, never swallows
+/// real I/O errors (`EIO`, `ENOSPC`, `EDQUOT`, `ESTALE`, `ECONNRESET`, `EBADF`, `EROFS`),
+/// and on Apple systems verify real `sync_file` / `sync_data` succeed on `/dev/null` where
+/// `F_FULLFSYNC` fails with `ENODEV`.
+#[cfg(unix)]
+#[test]
+fn sync_falls_back_on_unsupported_fullfsync_and_propagates_io_errors() {
+    use reader_core::private::{fullfsync_unsupported, sync_with_fallback};
+    use reader_ops::pdf::durable;
+    use std::io;
+
+    #[cfg(target_vendor = "apple")]
+    {
+        assert_eq!(libc::ENOTSUP, 45);
+        // Live macOS kernel proof: `File::sync_all` (`F_FULLFSYNC`) fails on /dev/null with
+        // ENODEV (os error 19), while `durable::sync_file` and `durable::sync_data` fall back
+        // to `libc::fsync` and succeed.
+        let dev_null = std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let raw = dev_null.sync_all().expect_err("F_FULLFSYNC should fail on /dev/null");
+        assert_eq!(raw.raw_os_error(), Some(libc::ENODEV));
+        durable::sync_file(&dev_null).expect("sync_file should fall back to fsync on /dev/null");
+        durable::sync_data(&dev_null).expect("sync_data should fall back to fsync on /dev/null");
+    }
+
+    assert!(fullfsync_unsupported(&io::Error::from(io::ErrorKind::Unsupported)));
+    assert!(fullfsync_unsupported(&io::Error::from_raw_os_error(libc::ENOSYS)));
+
+    // Unsupported F_FULLFSYNC errors trigger fallback -> succeeds when fsync succeeds.
+    for code in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOTTY, libc::EINVAL, libc::ENODEV] {
+        let mut fell_back = false;
+        let res = sync_with_fallback(
+            || Err(io::Error::from_raw_os_error(code)),
+            || {
+                fell_back = true;
+                Ok(())
+            },
+            fullfsync_unsupported,
+        );
+        assert!(fell_back, "expected fallback for errno {code}");
+        assert!(res.is_ok(), "expected Ok after fallback for errno {code}: {res:?}");
+    }
+
+    // If fallback fsync itself fails with a real I/O error, that error MUST propagate.
+    for fatal in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::ESTALE, libc::ECONNRESET] {
+        let err = sync_with_fallback(
+            || Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+            || Err(io::Error::from_raw_os_error(fatal)),
+            fullfsync_unsupported,
+        )
+        .expect_err("fallback I/O failure must propagate");
+        assert_eq!(err.raw_os_error(), Some(fatal));
+    }
+
+    // Real I/O errors from F_FULLFSYNC MUST NOT trigger fallback or be swallowed.
+    for fatal in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::ESTALE, libc::ECONNRESET, libc::EBADF, libc::EROFS, libc::EACCES, libc::EPERM] {
+        let mut fell_back = false;
+        let err = sync_with_fallback(
+            || Err(io::Error::from_raw_os_error(fatal)),
+            || {
+                fell_back = true;
+                Ok(())
+            },
+            fullfsync_unsupported,
+        )
+        .expect_err("primary I/O failure must propagate");
+        assert!(!fell_back, "fatal errno {fatal} must not fall back");
+        assert_eq!(err.raw_os_error(), Some(fatal));
+    }
+
+    // Directory sync treats unsupported codes (including ENOTSUP=45 on macOS) as non-fatal,
+    // but still propagates real I/O failures.
+    for ignored in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOTTY, libc::ENODEV, libc::EROFS, libc::EBADF] {
+        assert!(
+            durable::dir_sync_unsupported(&io::Error::from_raw_os_error(ignored)),
+            "dir_sync_unsupported should ignore errno {ignored}"
+        );
+    }
+    for fatal in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::ESTALE, libc::ECONNRESET] {
+        assert!(
+            !durable::dir_sync_unsupported(&io::Error::from_raw_os_error(fatal)),
+            "dir_sync_unsupported must NOT ignore fatal errno {fatal}"
+        );
+    }
+}
+
+/// Saving in place over a file larger than `MAP_ABOVE` while an open `Document` and `EditDoc`
+/// still hold read-only memory mappings of it must succeed (on Unix via `rename`, on Windows via
+/// POSIX rename semantics fallback when `ReplaceFileW`/`MoveFileExW` reject the mapped target).
+#[test]
+fn saving_over_an_open_mapped_pdf_succeeds() {
+    let d = scratch("save-over-mapped");
+    let path = d.join("large.pdf");
+    let payload = vec![b' '; reader_core::document::MAP_ABOVE as usize + 4096];
+    let bytes = pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R >>".to_vec(),
+        stream("", &payload),
+    ]);
+    std::fs::write(&path, &bytes).unwrap();
+    let live_doc = reader_core::Document::open(&path).unwrap();
+    let mut ed = edit::open_engine(live_doc.engine_file().unwrap(), None, Some(&path)).unwrap();
+    ed.apply(Op::Rotate { pages: vec![0], degrees: 90, absolute: false }).unwrap();
+    ed.save(&path, true, &SaveOptions::default()).expect("save over actively mapped file");
+
+    // Existing open mapping remains valid and renderable after atomic replace.
+    let cancel = reader_core::CancelToken::new();
+    let bmp = live_doc.render(&reader_core::RenderRequest::page(0, 1.0), &cancel).expect("live mapped doc remains renderable");
+    assert!(bmp.width > 0 && bmp.height > 0);
+    let reopened = reader_core::Document::open(&path).unwrap();
+    let sz = reopened.page_size(0).unwrap();
+    assert!(sz.w > sz.h, "saved rotation should persist on disk (got {sz:?})");
+    // A second consecutive save over the same path also succeeds while both mappings are live.
+    let m = std::fs::metadata(&path).unwrap();
+    let at = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i128);
+    let opts = SaveOptions { saved_file: Some((m.len(), at)), ..Default::default() };
+    ed.apply(Op::Rotate { pages: vec![0], degrees: 90, absolute: false }).unwrap();
+    ed.save(&path, true, &opts).expect("second consecutive save over actively mapped file");
+    let reopened2 = reader_core::Document::open(&path).unwrap();
+    let sz2 = reopened2.page_size(0).unwrap();
+    assert!(sz2.h > sz2.w, "second rotation should persist on disk (got {sz2:?})");
+    drop(reopened2);
+    drop(ed);
+    drop(live_doc);
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&d);
 }
