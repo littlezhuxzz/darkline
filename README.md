@@ -16,7 +16,7 @@
 
 ## HarmonyOS 适配说明
 
-- **Rust 依赖**：`[patch."https://github.com/anomalyco/rune"]` 指向本地合并后的 Rune OHOS 工作树（相对路径 `../../../../darkline-work/rune-merge/merged`，由 [littlezhuxzz/rune](https://github.com/littlezhuxzz/rune) 的 `feat/openharmony` 与上游 `c9a780a8` 合并，并加入 Darkline HAP 桥接所需的 `rune_ohos_*` C ABI 适配层与模拟器 CPU 渲染回退），保留 OHOS 窗口/渲染表面、IME、输入法/输入事件、剪贴板、文件选择器、深链、系统字体等支持。该合并分支发布到 Rune Fork 后，可将 `Cargo.toml` 中对应的 `[patch]` 改为 `git = "https://github.com/littlezhuxzz/rune", rev = "<commit>"` 并刷新 `Cargo.lock`。
+- **Rust 依赖**：`[patch."https://github.com/anomalyco/rune"]` 指向 [littlezhuxzz/rune](https://github.com/littlezhuxzz/rune) 的 `feat/openharmony` 合并提交 `cab498f3`（由 fork 的 `feat/openharmony` 与上游 `c9a780a8` 合并，并加入 Darkline HAP 桥接所需的 `rune_ohos_*` C ABI 适配层与模拟器 CPU 渲染回退），保留 OHOS 窗口/渲染表面、IME、输入法/输入事件、剪贴板、文件选择器、深链、系统字体等支持。
 - **应用入口**：`apps/ohos` 提供 `libdarkline_ohos.so`（产物名 `librune_app.so`），与 `ohos-app/` 中的 ArkTS/C++ NAPI 桥接（XComponent + Vulkan `VK_OHOS_surface`、IME、文件/URI、打印、OCR、剪贴板、触控/鼠标/键盘/手写笔）协同运行。
 - **平台适配**：系统 OCR（CoreVisionKit）、系统打印、文件持久化与原子写入回退、系统字体回退扫描、媒体/外链、证书签名、本地 Agent 与 OpenCode 的 OHOS 行为适配均已保留，并排除了桌面 Linux 的 D-Bus/X11/Wayland 依赖。
 - **HAP 壳工程（`ohos-app/`）**：包含触摸惯性滚动、手写笔压感、多窗口、文件选择器、打印、系统 OCR 等桥接代码与资源。仓库不包含签名证书与密码，请按下方说明配置本机调试签名。

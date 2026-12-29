@@ -187,13 +187,12 @@ vello_shaders = { path = "vendor/vello_shaders" }
 
 # OpenHarmony Rune tree: littlezhuxzz/rune (feat/openharmony) merged with upstream
 # c9a780a851217699f86df478caa093a58716017d, plus the darkline OHOS C ABI adapters and the
-# CPU fallback for emulators. Local checkout (relative to the workspace); replace with
-# `git = "https://github.com/littlezhuxzz/rune", rev = "<branch commit>"` once published.
+# CPU fallback for emulators.
 [patch."https://github.com/anomalyco/rune"]
-rune = { path = "../../../../darkline-work/rune-merge/merged/crates/rune" }
-rune-kit = { path = "../../../../darkline-work/rune-merge/merged/crates/rune-kit" }
-rune-theme-opencode = { path = "../../../../darkline-work/rune-merge/merged/themes/opencode" }
-rune-gpu = { path = "../../../../darkline-work/rune-merge/merged/crates/rune-gpu" }
-rune-core = { path = "../../../../darkline-work/rune-merge/merged/crates/rune-core" }
-rune-render-core = { path = "../../../../darkline-work/rune-merge/merged/crates/rune-render-core" }
-rune-wgsl = { path = "../../../../darkline-work/rune-merge/merged/crates/rune-wgsl" }
+rune = { git = "https://github.com/littlezhuxzz/rune", rev = "cab498f3ff71339709513d79b0900bb01ded206c" }
+rune-kit = { git = "https://github.com/littlezhuxzz/rune", rev = "cab498f3ff71339709513d79b0900bb01ded206c" }
+rune-theme-opencode = { git = "https://github.com/littlezhuxzz/rune", rev = "cab498f3ff71339709513d79b0900bb01ded206c" }
+rune-gpu = { git = "https://github.com/littlezhuxzz/rune", rev = "cab498f3ff71339709513d79b0900bb01ded206c" }
+rune-core = { git = "https://github.com/littlezhuxzz/rune", rev = "cab498f3ff71339709513d79b0900bb01ded206c" }
+rune-render-core = { git = "https://github.com/littlezhuxzz/rune", rev = "cab498f3ff71339709513d79b0900bb01ded206c" }
+rune-wgsl = { git = "https://github.com/littlezhuxzz/rune", rev = "cab498f3ff71339709513d79b0900bb01ded206c" }
