@@ -206,7 +206,17 @@ fn cjk_lang_matches(name: &str, lang: &str) -> bool {
 }
 
 fn system() -> &'static Mutex<System> {
-    SYSTEM.get_or_init(|| Mutex::new(System { collection: Collection::new(CollectionOptions { shared: false, system_fonts: true }), sources: SourceCache::default(), chosen: HashMap::new(), families: None, named: HashMap::new() }))
+    SYSTEM.get_or_init(|| {
+        #[cfg(target_env = "ohos")]
+        let collection = {
+            let mut c = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+            c.load_fonts_from_paths(["/system/fonts"]);
+            c
+        };
+        #[cfg(not(target_env = "ohos"))]
+        let collection = Collection::new(CollectionOptions { shared: false, system_fonts: true });
+        Mutex::new(System { collection, sources: SourceCache::default(), chosen: HashMap::new(), families: None, named: HashMap::new() })
+    })
 }
 
 fn fast() -> &'static Mutex<FastFonts> {
@@ -891,7 +901,12 @@ fn cjk(f: &FallbackFontQuery) -> Option<(FontData, u32)> {
     }
     let System { collection, sources, chosen, .. } = &mut *s;
     let fallback = FallbackKey::new(Script::from_bytes(*b"Hani"), Language::parse(lang).ok().as_ref());
-    let preferred: Vec<_> = collection.fallback_families(fallback).collect();
+    let mut preferred: Vec<_> = collection.fallback_families(fallback).collect();
+    // On platforms without fontconfig/OS fallback maps (e.g. HarmonyOS `/system/fonts`),
+    // scan all registered families so non-embedded CJK PDF fonts resolve cleanly.
+    if preferred.is_empty() {
+        preferred = collection.family_ids().collect();
+    }
     let all: Vec<_> = collection.family_ids().collect();
     let style = if f.is_italic { FontStyle::Italic } else { FontStyle::Normal };
     let attrs = Attributes::new(FontWidth::NORMAL, style, if bold { FontWeight::BOLD } else { FontWeight::NORMAL });

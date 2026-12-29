@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/view-core", "crates/mobile-view", "crates/rune-view", "crates/export", "crates/i18n", "crates/js", "crates/plugins", "crates/release", "crates/plugin-gpu", "crates/ink", "crates/ink-gpu", "crates/ink-webgl", "crates/plugins-wasm", "crates/log", "crates/mcp", "crates/ocr", "crates/ocr-wasm", "crates/ops", "crates/pdf3d", "crates/render-3d", "crates/render-gpu", "crates/scan", "crates/sign", "crates/sign-wasm", "crates/ffi", "crates/win-shell", "apps/cli", "apps/desktop", "apps/setup"]
+members = ["crates/core", "crates/view-core", "crates/mobile-view", "crates/rune-view", "crates/export", "crates/i18n", "crates/js", "crates/plugins", "crates/release", "crates/plugin-gpu", "crates/ink", "crates/ink-gpu", "crates/ink-webgl", "crates/plugins-wasm", "crates/log", "crates/mcp", "crates/ocr", "crates/ocr-wasm", "crates/ops", "crates/pdf3d", "crates/render-3d", "crates/render-gpu", "crates/scan", "crates/sign", "crates/sign-wasm", "crates/ffi", "crates/win-shell", "apps/cli", "apps/desktop", "apps/ohos", "apps/setup"]
 exclude = ["vendor", "tear"]
 
 [workspace.package]
@@ -184,3 +184,16 @@ vello = { path = "vendor/vello" }
 # Write i32::MIN as -0x7fffffff - 1 / -2147483647 - 1 in bbox_clear and clip_leaf so FXC does not
 # compile a bare -2147483648 literal to 0x7fffffff (#920).
 vello_shaders = { path = "vendor/vello_shaders" }
+
+# OpenHarmony Rune tree: littlezhuxzz/rune (feat/openharmony) merged with upstream
+# c9a780a851217699f86df478caa093a58716017d, plus the darkline OHOS C ABI adapters and the
+# CPU fallback for emulators. Local checkout (relative to the workspace); replace with
+# `git = "https://github.com/littlezhuxzz/rune", rev = "<branch commit>"` once published.
+[patch."https://github.com/anomalyco/rune"]
+rune = { path = "../../../../darkline-work/rune-merge/merged/crates/rune" }
+rune-kit = { path = "../../../../darkline-work/rune-merge/merged/crates/rune-kit" }
+rune-theme-opencode = { path = "../../../../darkline-work/rune-merge/merged/themes/opencode" }
+rune-gpu = { path = "../../../../darkline-work/rune-merge/merged/crates/rune-gpu" }
+rune-core = { path = "../../../../darkline-work/rune-merge/merged/crates/rune-core" }
+rune-render-core = { path = "../../../../darkline-work/rune-merge/merged/crates/rune-render-core" }
+rune-wgsl = { path = "../../../../darkline-work/rune-merge/merged/crates/rune-wgsl" }

@@ -152,9 +152,25 @@ pub fn remove(path: &Path) {
 pub fn release(_path: &Path) {}
 
 /// `bytes` as the file at `target`: a new file beside it (never through anything planted
-/// there), renamed over it.
+/// there), renamed over it. On HarmonyOS, falls back to direct in-place write when the parent
+/// directory denies sibling temp creation (`PermissionDenied`).
 pub fn write(target: &Target, bytes: &[u8]) -> std::result::Result<(), String> {
-    let (temp, mut f) = reader_ops::pdf::durable::create_beside(target, "export").map_err(|e| e.to_string())?;
+    let (temp, mut f) = match reader_ops::pdf::durable::create_beside(target, "export") {
+        Ok(pair) => pair,
+        #[cfg(target_env = "ohos")]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(target)
+                .map_err(|err| err.to_string())?;
+            std::io::Write::write_all(&mut file, bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|err| err.to_string())?;
+            return Ok(());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     std::io::Write::write_all(&mut f, bytes)
         .and_then(|_| reader_ops::pdf::durable::sync_file(&f))
         .and_then(|_| {
@@ -188,7 +204,18 @@ thread_local! {
 /// that stands for it.
 pub fn put(from: &Path, target: &Target) -> std::io::Result<PathBuf> {
     reader_ops::pdf::durable::replace(from, target).or_else(|_| {
-        let (near, mut f) = reader_ops::pdf::durable::create_beside(target, "copy")?;
+        let (near, mut f) = match reader_ops::pdf::durable::create_beside(target, "copy") {
+            Ok(pair) => pair,
+            #[cfg(target_env = "ohos")]
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let mut src = std::fs::File::open(from)?;
+                let mut dst = std::fs::OpenOptions::new().write(true).truncate(true).open(target)?;
+                std::io::copy(&mut src, &mut dst)?;
+                reader_ops::pdf::durable::sync_file(&dst)?;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         let r = std::fs::File::open(from).and_then(|mut from| std::io::copy(&mut from, &mut f)).and_then(|_| reader_ops::pdf::durable::sync_file(&f)).and_then(|_| {
             drop(f);
             reader_ops::pdf::durable::replace(&near, target)
@@ -243,12 +270,18 @@ pub fn write_in_folder(dir: &Path, name: &str, bytes: &[u8]) -> std::result::Res
 
 /// Reveal `dir` in the system's file manager, without blocking.
 pub fn open_folder_in_shell(dir: &Path) {
+    #[cfg(target_env = "ohos")]
+    {
+        rune::__ohos::reveal_path(dir);
+        return;
+    }
     #[cfg(target_os = "macos")]
     let mut cmd = std::process::Command::new("open");
     #[cfg(windows)]
     let mut cmd = std::process::Command::new("explorer");
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_env = "ohos")))]
     let mut cmd = std::process::Command::new("xdg-open");
+    #[cfg(not(target_env = "ohos"))]
     if let Err(e) = cmd.arg(dir).spawn() {
         tracing::warn!("can't open folder {}: {e}", dir.display());
     }

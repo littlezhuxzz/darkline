@@ -25,10 +25,10 @@ mod system;
 #[allow(unsafe_code)] // CNG handles stay inside the platform provider.
 #[path = "windows.rs"]
 mod system;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", windows))]
 #[allow(unsafe_code)] // Only the PKCS#11 provider calls a user-selected driver.
 mod token;
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", windows)))]
 mod token {
     use super::*;
     pub fn tokens(_: &std::path::Path) -> Result<Vec<Token>> {
@@ -248,7 +248,7 @@ impl Algorithm {
     }
 
     // CNG and PKCS#11 return fixed-width r || s. CMS takes the ASN.1 ECDSA signature.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos", windows))]
     fn encode_signature(self, bytes: Vec<u8>) -> Result<Vec<u8>> {
         Ok(match self {
             Self::Rsa => bytes,

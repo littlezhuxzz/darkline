@@ -3090,6 +3090,24 @@ agents-opencode-not-started = OpenCode isn’t running. Start it and it connects
 agents-connect-silent = OpenCode didn’t answer. Check that it’s running, then try again.
 agents-open-settings = Open settings
 agents-try-again = Try again
+# Confirmation dialog on HarmonyOS when the local listener owner cannot be verified; $url is the loopback origin, $pid is the registered process ID (or "—"), $path is the service.json path.
+agents-trust-title = Trust local OpenCode server?
+agents-trust-about = HarmonyOS can’t verify which process owns a loopback port across app sandboxes. Trust and connect to { $url } (PID { $pid }) from { $path }? Credentials from that file will be sent to this local address.
+agents-trust-connect = Trust and connect
+agents-trust-row = Trusted local address
+# $url is the previously trusted loopback origin.
+agents-trust-row-about = Unverified loopback access allowed for { $url }.
+agents-trust-revoke = Revoke trust
+agents-service-file = OpenCode registration file
+# $path is the active service.json path.
+agents-service-file-found = Using { $path }.
+agents-service-file-missing = No service.json found automatically. Select the file written by OpenCode.
+agents-service-file-pick = Choose file…
+agents-service-file-clear = Clear
+agents-local-endpoint = Local HTTP endpoint
+# $url is the loopback MCP URL without the secret token.
+agents-local-endpoint-about = Listening on { $url } (token required). Use Copy setup to copy the full URL.
+agents-local-rotate-token = Reset token
 # Edit menu: stop the agent working in the window (its later calls are refused until Resume).
 agents-stop-menu = Stop the agent
 agents-resume-menu = Resume the agent

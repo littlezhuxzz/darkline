@@ -12,7 +12,7 @@ use rune_theme_opencode::icons as ic;
 
 pub(super) const GENERAL: Page = Page { id: "general", title: t::general, icon: &ic::SLIDERS, shown: |_| true, view: general };
 pub(super) const APPEARANCE: Page = Page { id: "appearance", title: t::mobile_appearance, icon: &ic::APPEARANCE, shown: |_| true, view: appearance };
-pub(super) const TEXT_RECOGNITION: Page = Page { id: "text-recognition", title: t::ocr_models, icon: &ic::OUTLINE_TEXT, shown: |_| cfg!(any(feature = "ocr-native", target_arch = "wasm32")), view: text_recognition };
+pub(super) const TEXT_RECOGNITION: Page = Page { id: "text-recognition", title: t::ocr_models, icon: &ic::OUTLINE_TEXT, shown: |_| cfg!(all(any(windows, all(target_os = "linux", not(target_env = "ohos"))), feature = "ocr-native")), view: text_recognition };
 pub(super) const TROUBLESHOOTING: Page = Page { id: "troubleshooting", title: t::troubleshooting, icon: &ic::HELP, shown: |_| true, view: troubleshooting };
 pub(super) const ABOUT: Page = Page { id: "about", title: t::about_back, icon: &ic::INFO, shown: |_| true, view: about };
 
@@ -62,7 +62,7 @@ fn default_app(k: &Kit) -> Option<El> {
 }
 
 /// Windows and Linux: text recognition's models, fetched when a scan first needs them, or here.
-#[cfg(all(any(windows, target_os = "linux"), feature = "ocr-native"))]
+#[cfg(all(any(windows, all(target_os = "linux", not(target_env = "ohos"))), feature = "ocr-native"))]
 fn ocr_models(k: &Kit) -> Option<El> {
     use crate::ocr_models::{Status, start, status};
     let button = |label: String| Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Regular).on_press(|_: &mut App| start()).build(k).key("ocr-models-get");
@@ -77,7 +77,7 @@ fn ocr_models(k: &Kit) -> Option<El> {
     Some(super::setting_with(k, "ocr-models", t::ocr_models_row_title(), Some(text(about).font(k.ty.small).color(color).wrap().w_full()), Some(control)))
 }
 
-#[cfg(not(all(any(windows, target_os = "linux"), feature = "ocr-native")))]
+#[cfg(not(all(any(windows, all(target_os = "linux", not(target_env = "ohos"))), feature = "ocr-native")))]
 fn ocr_models(_: &Kit) -> Option<El> {
     None
 }
@@ -850,7 +850,7 @@ mod tests {
                 let mut rt = rune::Runtime::new(app, view, (900.0, 800.0), rune::Env::new(false, 1.0));
                 rt.frame(0.0);
                 assert!(rt.find("auto-ocr-switch").is_some());
-                let expect_models = cfg!(all(any(windows, target_os = "linux"), feature = "ocr-native"));
+                let expect_models = cfg!(all(any(windows, all(target_os = "linux", not(target_env = "ohos"))), feature = "ocr-native"));
                 assert_eq!(rt.find("set-ocr-models").is_some(), expect_models);
             });
         });

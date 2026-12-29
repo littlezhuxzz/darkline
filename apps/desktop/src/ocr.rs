@@ -220,7 +220,7 @@ impl Ocr {
         let (tx, events) = channel();
         // One engine for both workers (built on first use), and the cache in the app's cache folder.
         let engine: Arc<Mutex<Option<Result<OcrEngine, String>>>> = Arc::default();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
         crate::ocr_models::set_engine(engine.clone());
         let dir = crate::app::app_dirs().map(|d| d.cache().join("ocr"));
         let cache = dir.clone().map(|d| OcrCache::new(d, OcrCache::DEFAULT_MAX_BYTES));
@@ -675,7 +675,7 @@ impl Ocr {
         if !in_batch {
             return;
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
         match crate::ocr_models::status() {
             crate::ocr_models::Status::Downloading(_) => {
                 if let Some(batch) = &mut self.batch {
@@ -728,7 +728,7 @@ impl Ocr {
             pages.sort_unstable();
             self.enqueue_batch_pages(&doc, &pages);
         } else {
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
             if let crate::ocr_models::Status::Failed(why) = crate::ocr_models::status() {
                 self.fail_batch(WebOcrErrorKind::DownloadFailed, why);
             }
@@ -975,7 +975,7 @@ fn worker(
                 Ok(false) => Event::Nothing(key),
                 Ok(true) => {
                     // Windows and Linux: PP-OCR's models come with the first scan that needs them.
-                    #[cfg(any(windows, target_os = "linux"))]
+                    #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
                     crate::ocr_models::needed();
                     // Without a recogniser the page isn't started (no "Recognising…" pill).
                     let generation = ENGINE_GEN.load(Ordering::Acquire);
@@ -1092,9 +1092,9 @@ pub(crate) fn bundled_dirs() -> Vec<PathBuf> {
 /// `None`: reader-ocr looks in `$READER_OCR_MODELS` or `~/.cache/reader-ocr/models`. On macOS
 /// Apple Vision needs no models.
 fn models_dir() -> Option<PathBuf> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
     return crate::ocr_models::found();
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, all(target_os = "linux", not(target_env = "ohos")))))]
     bundled_dirs().into_iter().find(|d| d.is_dir())
 }
 
@@ -1367,7 +1367,7 @@ pub fn recognize_page(s: &mut App) {
         cv.notify_all();
     }
     s.ocr.state.insert(key, State::Queued);
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
     crate::ocr_models::needed();
     doc.hash_file_in_background();
     wake();
@@ -1427,7 +1427,7 @@ pub fn cancel_batch(s: &mut App) {
 pub fn retry_error(s: &mut App) {
     let centre = s.tab().map_or(0, |t| t.view.vis.current);
     s.ocr.error = None;
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, all(target_os = "linux", not(target_env = "ohos"))))]
     if matches!(crate::ocr_models::status(), crate::ocr_models::Status::Missing | crate::ocr_models::Status::Failed(_)) {
         crate::ocr_models::start();
     }

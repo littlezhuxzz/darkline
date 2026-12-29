@@ -30,6 +30,9 @@ pub mod paddle;
 #[cfg(all(feature = "vision", target_vendor = "apple"))]
 pub mod vision;
 
+#[cfg(all(feature = "ohos-vision", target_env = "ohos"))]
+pub mod ohos;
+
 #[cfg(all(feature = "windows", windows))]
 pub mod windows;
 
@@ -227,6 +230,8 @@ impl Ocr {
         let mut ocr = Ocr::new();
         #[cfg(all(feature = "vision", target_vendor = "apple"))]
         ocr.push_engine(Arc::new(vision::VisionEngine::new()));
+        #[cfg(all(feature = "ohos-vision", target_env = "ohos"))]
+        ocr.push_engine(Arc::new(ohos::OhosVisionEngine::new()));
         #[allow(unused_mut)]
         let mut missing: Option<OcrError> = None;
         #[cfg(feature = "paddle")]

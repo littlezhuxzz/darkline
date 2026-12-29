@@ -116,9 +116,17 @@ fn title<'a>(s: &'a App, w: &Working) -> &'a str {
 /// The agent's scan under way: the page at the scanner, as the scan row numbers it, and its
 /// number in this run.
 fn scanning(s: &App, w: &Working) -> Option<(u64, usize)> {
-    let sc = s.agents.scanning.as_ref().filter(|sc| sc.session == w.session)?;
-    let page = crate::scan::page_now(s)?;
-    Some((page, (page as usize).saturating_sub(sc.count + sc.blanks).max(1)))
+    #[cfg(feature = "scanner")]
+    {
+        let sc = s.agents.scanning.as_ref().filter(|sc| sc.session == w.session)?;
+        let page = crate::scan::page_now(s)?;
+        return Some((page, (page as usize).saturating_sub(sc.count + sc.blanks).max(1)));
+    }
+    #[cfg(not(feature = "scanner"))]
+    {
+        let _ = (s, w);
+        None
+    }
 }
 
 /// The pill while an agent works: a dark capsule at the foot of the pages, under the status pills
@@ -286,6 +294,11 @@ pub(super) fn page(s: &App, k: &Kit) -> El {
             Status::Connected { .. } => (t::agents_opencode_connected().to_string(), Some((t::agents_disconnect().to_string(), disconnect))),
             Status::TooOld(v) => too_old(v),
             Status::NotOurs => (t::agents_opencode_not_ours().to_string(), Some((t::agents_disconnect().to_string(), disconnect))),
+            #[cfg(target_env = "ohos")]
+            Status::NeedsTrust { url, pid, source } => (
+                t::agents_trust_about(url, pid.map_or_else(|| "—".into(), |p| p.to_string()), source.display().to_string()),
+                Some((t::agents_trust_connect().to_string(), trust_and_connect)),
+            ),
             _ => (t::agents_opencode_not_running().to_string(), Some((t::agents_disconnect().to_string(), disconnect))),
         },
         Status::NotInstalled => (t::agents_opencode_not_installed().to_string(), Some((t::agents_get_opencode().to_string(), get_opencode))),
@@ -327,12 +340,42 @@ pub(super) fn page(s: &App, k: &Kit) -> El {
     // decorative, the name already saying OpenCode.
     let title = row().gap(8.0).center_y().child(text(t::agents_opencode().to_string()).font(k.ty.body_medium).color(c.text_strong)).child(Badge::new(t::agents_beta()).build(k));
     let about = if failed { warn(about) } else { words(about) };
-    let control = action.map(|(label, f)| if running { running_button(k, label) } else { button(label, "agents-opencode-button", f) });
+    let control = action.map(|(label, f)| {
+        let primary = if running { running_button(k, label) } else { button(label, "agents-opencode-button", f) };
+        #[cfg(target_env = "ohos")]
+        if connected && !running && matches!(status, Status::NeedsTrust { .. }) {
+            return row().gap(8.0).center_y().child(button(t::agents_disconnect().to_string(), "agents-opencode-disconnect", disconnect)).child(primary);
+        }
+        primary
+    });
     // In a box as wide as the mark (its icon's square overhangs it, empty), so its O starts where
     // the words of the rows below do.
     let mark = el().key("agents-opencode-mark").size(MARK * 0.8, MARK).a11y_hidden().child(rune::icon(&OPENCODE_MARK, MARK).color(c.text_strong));
     let opencode = crate::settings::setting_marked("agents-opencode", Some(mark), title, Some(about), control);
-    page = page.child(section(k, "agents-opencode", None, vec![opencode]));
+    #[cfg(not(target_env = "ohos"))]
+    let opencode_rows = vec![opencode];
+    #[cfg(target_env = "ohos")]
+    let opencode_rows = {
+        let mut rows = vec![opencode];
+        let manual = super::opencode::service_file();
+        let active = super::opencode::active_source();
+        let file_about = match manual.as_ref().or(active.as_ref()) {
+            Some(p) => t::agents_service_file_found(p.display().to_string()),
+            None => t::agents_service_file_missing().to_string(),
+        };
+        let pick = button(t::agents_service_file_pick().to_string(), "agents-service-file-pick", pick_service_file);
+        let file_controls = match manual {
+            Some(_) => row().gap(8.0).center_y().child(button(t::agents_service_file_clear().to_string(), "agents-service-file-clear", clear_service_file)).child(pick),
+            None => pick,
+        };
+        rows.push(setting_with(k, "agents-service-file", t::agents_service_file(), Some(words(file_about)), Some(file_controls)));
+        if let Some(url) = super::opencode::trusted_url() {
+            let revoke = button(t::agents_trust_revoke().to_string(), "agents-trust-revoke", revoke_trust);
+            rows.push(setting_with(k, "agents-trusted-url", t::agents_trust_row(), Some(words(t::agents_trust_row_about(url))), Some(revoke)));
+        }
+        rows
+    };
+    page = page.child(section(k, "agents-opencode", None, opencode_rows));
     let on = super::local::enabled();
     let switch = Switch::new(on).label(t::agents_local_switch(crate::brand::NAME)).hide_label().on_toggle(|_: &mut App| super::set_local(!super::local::enabled())).build(crate::chrome::switch_kit(k.dark)).key("agents-local-switch");
     let n = super::local::connected();
@@ -341,7 +384,22 @@ pub(super) fn page(s: &App, k: &Kit) -> El {
     let copy = on.then(|| Button::new(t::agents_copy_setup().to_string()).variant(ButtonVariant::Neutral).control_size(ControlSize::Regular).on_press(setup_menu).build(k).key("agents-copy-setup"));
     let controls = row().gap(12.0).center_y().children(copy).child(switch);
     let local = setting_with(k, "agents-local", t::agents_local(), Some(words(local_about)), Some(controls));
-    page.child(section(k, "agents-local", None, vec![local]))
+    #[cfg(not(target_env = "ohos"))]
+    let local_rows = vec![local];
+    #[cfg(target_env = "ohos")]
+    let local_rows = {
+        let mut rows = vec![local];
+        if on {
+            if let Some(url) = super::local::bearer_url() {
+                let reset = button(t::agents_local_rotate_token().to_string(), "agents-local-rotate-token", rotate_local_token);
+                rows.push(setting_with(k, "agents-local-endpoint", t::agents_local_endpoint(), Some(words(t::agents_local_endpoint_about(url))), Some(reset)));
+            } else if let Some(err) = super::local::last_error() {
+                rows.push(setting_with(k, "agents-local-endpoint", t::agents_local_endpoint(), Some(warn(err)), None));
+            }
+        }
+        rows
+    };
+    page.child(section(k, "agents-local", None, local_rows))
 }
 
 /// A button whose action is running (DESIGN.md): its width kept by its label, unseen, and Rune's
@@ -365,6 +423,52 @@ fn disconnect(s: &mut App, _: &mut Tx) {
     super::let_go(s, &super::Host::OpenCode);
 }
 
+#[cfg(target_env = "ohos")]
+fn trust_and_connect(_: &mut App, _: &mut Tx) {
+    if let Status::NeedsTrust { url, .. } = super::opencode::status() {
+        super::opencode::trust_url(&url);
+        super::set_pref(super::PREF_OPENCODE, true);
+        super::opencode::connect();
+    }
+}
+
+#[cfg(target_env = "ohos")]
+fn pick_service_file(_: &mut App, tx: &mut Tx) {
+    let options = rune::FileDialogOptions { title: t::agents_service_file().into(), ..Default::default() };
+    crate::files::ask_open(tx, options, |_, paths, _| {
+        if let Some(path) = paths.into_iter().next() {
+            super::opencode::set_service_file(Some(path));
+        }
+    });
+}
+
+#[cfg(target_env = "ohos")]
+fn clear_service_file(_: &mut App, _: &mut Tx) {
+    super::opencode::set_service_file(None);
+}
+
+#[cfg(target_env = "ohos")]
+fn revoke_trust(s: &mut App, _: &mut Tx) {
+    super::opencode::revoke_trust();
+    super::let_go(s, &super::Host::OpenCode);
+}
+
+#[cfg(target_env = "ohos")]
+fn rotate_local_token(s: &mut App, _: &mut Tx) {
+    super::local::rotate_token();
+    if s.agents.password.as_ref().is_some_and(|p| matches!(p.session.host, super::Host::Local(_))) {
+        super::live::decline_password(s);
+    }
+    if s.agents.working.as_ref().is_some_and(|w| matches!(w.session.host, super::Host::Local(_))) {
+        s.agents.working = None;
+        s.agents.pointers = None;
+        s.agents.fading = None;
+    }
+    s.agents.owners.retain(|_, o| !matches!(o.session.host, super::Host::Local(_)));
+    s.agents.stopped.retain(|x| !matches!(x.host, super::Host::Local(_)));
+    s.mark_dirty();
+}
+
 fn update(_: &mut App, _: &mut Tx) {
     super::opencode::update();
 }
@@ -377,10 +481,13 @@ fn get_opencode(_: &mut App, tx: &mut Tx) {
     let _ = tx.open_url("https://opencode.ai/download");
 }
 
-/// Copy setup: the server's entry for each agent app, with this install's command.
+/// Copy setup: the server's entry for each agent app, with this install's command (or HTTP URL on HarmonyOS).
 fn setup_menu(s: &mut App, _tx: &mut Tx) {
     use crate::own_menu::{At, Item, Rows};
-    let rows = Rows::new()
+    let rows = Rows::new();
+    #[cfg(target_env = "ohos")]
+    let rows = rows.item(Item::new("antigravity", "Antigravity"));
+    let rows = rows
         .item(Item::new("claude", t::agents_copy_claude()))
         .item(Item::new("cursor", t::agents_copy_cursor()))
         .item(Item::new("codex", t::agents_copy_codex()))
@@ -390,10 +497,19 @@ fn setup_menu(s: &mut App, _tx: &mut Tx) {
 }
 
 /// An agent app's entry for this server: Claude Desktop's and Cursor's `mcpServers`, Codex's
-/// `mcp_servers` (TOML), or the bare command.
+/// `mcp_servers` (TOML), or the bare entry.
 pub fn setup(app: &str) -> String {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
     let name = super::opencode::client_name();
+    #[cfg(target_env = "ohos")]
+    if let Some(url) = super::local::endpoint_url() {
+        let entry = serde_json::json!({"url": url});
+        return match app {
+            "codex" => format!("[mcp_servers.{name}]\nurl = {}\n", serde_json::Value::String(url)),
+            "json" => serde_json::to_string_pretty(&entry).unwrap_or_default(),
+            _ => serde_json::to_string_pretty(&serde_json::json!({"mcpServers": {name: entry}})).unwrap_or_default(),
+        };
+    }
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
     let entry = serde_json::json!({"command": exe, "args": ["--mcp"]});
     match app {
         "codex" => format!("[mcp_servers.{name}]\ncommand = {}\nargs = [\"--mcp\"]\n", serde_json::Value::String(exe)),

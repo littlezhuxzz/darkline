@@ -561,10 +561,23 @@ fn alongside_io<T>(bytes: usize, disk: impl FnOnce() -> std::io::Result<()> + Se
 /// Publish only a new file. A failed signing operation, timestamp or read-back
 /// leaves no partial output and never replaces an existing document.
 pub fn sign_copy(mut doc: EditDoc, path: &Path, options: Options<'_>) -> Result<(String, u64)> {
+    #[cfg(not(target_env = "ohos"))]
     if path.try_exists().map_err(io)? {
         return Err(invalid("choose a new file name for the signed copy"));
     }
-    let (tmp, mut file) = durable::create_beside(path, "sign").map_err(io)?;
+    #[cfg(target_env = "ohos")]
+    if path.try_exists().map_err(io)? && std::fs::metadata(path).map_err(io)?.len() > 0 {
+        return Err(invalid("choose a new file name for the signed copy"));
+    }
+    let (tmp, mut file, direct) = match durable::create_beside(path, "sign") {
+        Ok((tmp, file)) => (tmp, file, false),
+        #[cfg(target_env = "ohos")]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let file = std::fs::OpenOptions::new().write(true).truncate(true).open(path).map_err(io)?;
+            (path.to_path_buf(), file, true)
+        }
+        Err(e) => return Err(io(e)),
+    };
     let result = (|| {
         let (name, end) = if options.long_term.is_some() {
             let (name, bytes) = signed_bytes(doc, &options)?;
@@ -593,10 +606,12 @@ pub fn sign_copy(mut doc: EditDoc, path: &Path, options: Options<'_>) -> Result<
             (name, end)
         };
         drop(file);
-        durable::publish_new(&tmp, path).map_err(io)?;
+        if !direct {
+            durable::publish_new(&tmp, path).map_err(io)?;
+        }
         Ok((name, end))
     })();
-    if result.is_err() {
+    if result.is_err() && !direct {
         let _ = std::fs::remove_file(tmp);
     }
     result

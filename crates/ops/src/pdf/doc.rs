@@ -1097,7 +1097,18 @@ impl EditDoc {
         let io = |e: std::io::Error| Error::new(ErrorKind::Io, format!("{}: {e}", path.display()));
         super::durable::sweep(path);
         // Made new, 0600, under a random name: nothing planted beside the file is written through.
-        let (tmp, f) = super::durable::create_beside(path, "save").map_err(io)?;
+        let (tmp, f) = match super::durable::create_beside(path, "save") {
+            Ok(pair) => pair,
+            #[cfg(target_env = "ohos")]
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // HarmonyOS picker/FileShare grants file-level R/W permission without directory
+                // create/rename rights; write directly into the granted file via `save_into`.
+                let file = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(io)?;
+                let holds_base = in_place && file.metadata().is_ok_and(|m| m.len() > 0);
+                return self.save_into(&file, holds_base, o);
+            }
+            Err(e) => return Err(io(e)),
+        };
         let res = (|| -> Result<bool> {
             let mut f = f;
             let base_len = if incremental {

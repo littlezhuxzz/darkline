@@ -776,7 +776,9 @@ pub fn settle(s: &mut App, tx: &mut Tx) -> bool {
             tab.view.step_notch(tx.clock(), s.viewport, s.scale)
         };
         moved |= tab.view.step_coast(tx.clock(), s.viewport, s.scale, !s.reduced_motion.get());
-        if tab.view.notching() || tab.view.coasting() {
+        // Touchscreen fling inertia on HarmonyOS (and any touch pan that opted in).
+        moved |= tab.view.step_fling(tx.clock(), s.viewport, s.scale);
+        if tab.view.notching() || tab.view.coasting() || tab.view.flinging() {
             tx.wake_after(Duration::ZERO);
         }
         if moved {
@@ -943,7 +945,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::scene3d::poll(s);
     // Its page scrolled away, its decode outlasting the poster's hold, a model opening by itself.
     changed |= crate::scene3d::frame(s, tx);
-    #[cfg(all(any(windows, target_os = "linux"), feature = "ocr-native"))]
+    #[cfg(all(any(windows, all(target_os = "linux", not(target_env = "ohos"))), feature = "ocr-native"))]
     {
         changed |= crate::ocr_models::news();
     }
@@ -2172,6 +2174,18 @@ impl App {
         let Some(tab) = self.tab_mut() else { return false };
         tab.view.notch([dx, dy], viewport, scale, now, glide);
         self.panned()
+    }
+
+    /// Starts a touchscreen fling on the active tab's view; true when coasting began.
+    pub fn fling_touch(&mut self, velocity: [f32; 2], now: f64) -> bool {
+        let Some(tab) = self.tab_mut() else { return false };
+        tab.view.fling(velocity, now)
+    }
+
+    /// Stops any active touchscreen fling on the active tab's view; true if one was running.
+    pub fn stop_touch_fling(&mut self) -> bool {
+        let Some(tab) = self.tab_mut() else { return false };
+        tab.view.stop_fling()
     }
 
     /// A trackpad's scroll by (dx, dy) content points at frame clock `now`, as `View::wheel_at`

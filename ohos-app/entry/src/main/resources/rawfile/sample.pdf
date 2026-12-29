@@ -1,0 +1,57 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 385 >>
+stream
+BT
+/F1 24 Tf
+72 720 Td
+(Darkline on HarmonyOS!) Tj
+/F1 14 Tf
+0 -36 Td
+(Route A - Native Rune Desktop + VK_OHOS_surface) Tj
+0 -24 Td
+(HUAWEI MatePad Edge smoke test PDF.) Tj
+ET
+0.15 0.45 0.85 rg
+72 560 180 60 re f
+0.95 0.35 0.25 RG
+4 w
+72 530 m 450 530 l S
+0.2 0.7 0.4 rg
+300 560 150 60 re f
+BT
+1 1 1 rg
+/F1 13 Tf
+90 585 Td
+(Vulkan Swapchain OK) Tj
+320 585 Td
+(hayro + vello_cpu) Tj
+ET
+
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000677 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+747
+%%EOF

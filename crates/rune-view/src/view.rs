@@ -536,6 +536,7 @@ const SYNTH_TRACKPAD_MOMENTUM: bool = cfg!(all(
     not(target_os = "macos"),
     not(target_os = "ios"),
     not(target_os = "android"),
+    not(target_env = "ohos"),
 ));
 
 /// Trackpad release-velocity and exponential coast constants, matching Rune #3188 (`trackpad.rs`
@@ -813,6 +814,12 @@ impl TrackpadTrack {
     }
 }
 
+/// Touch fling deceleration (`ln(0.998)` per ms in seconds, matching `mobile-view`).
+const FLING_FRICTION: f32 = 2.002_002_7;
+const FLING_MIN_SPEED: f32 = 160.0;
+const FLING_MAX_SPEED: f32 = 6000.0;
+const FLING_STOP: f32 = 18.0;
+
 /// A notched mouse wheel's step on its way: from `from` at `start` (the frame clock, seconds)
 /// to `to`, last put at `last`, in a layout `size` points across and down.
 struct Notch {
@@ -830,6 +837,15 @@ struct Coast {
     pos: [f64; 2],
     vel: [f64; 2],
     last_scroll: [f32; 2],
+    size: [f32; 2],
+}
+
+/// Active single-finger touch fling coasting exponentially on the frame clock.
+struct Fling {
+    at: f64,
+    pos: [f32; 2],
+    last: [f32; 2],
+    velocity: [f32; 2],
     size: [f32; 2],
 }
 
@@ -890,6 +906,7 @@ pub struct View {
     notch: Option<Notch>,
     trackpad: TrackpadTrack,
     coast: Option<Coast>,
+    fling: Option<Fling>,
     /// The overlay scroll bars' thumbs (vertical, horizontal) in the viewer's points, and how
     /// much they show.
     pub bars: [Live<[f32; 4]>; 2],
@@ -953,6 +970,7 @@ impl View {
             notch: None,
             trackpad: TrackpadTrack::Idle,
             coast: None,
+            fling: None,
             bars: [Live::new([0.0; 4]), Live::new([0.0; 4])],
             bars_shown: Live::new(0.0),
             bar_near: false,
@@ -1138,6 +1156,7 @@ impl View {
         let d = [if d[0].is_finite() { d[0] } else { 0.0 }, if d[1].is_finite() { d[1] } else { 0.0 }];
         self.wheel_at = Some(Instant::now());
         self.stop_coast();
+        self.fling = None;
         let size = [self.layout.width, self.layout.height];
         let mut to = self.scroll;
         if let Some(n) = self.notch.take().filter(|n| n.last == self.scroll && n.size == size) {
@@ -1193,6 +1212,81 @@ impl View {
 
     pub fn stop_notch(&mut self) {
         self.notch = None;
+        self.fling = None;
+    }
+
+    /// Starts an exponential touch fling at `velocity` content points/sec on the frame clock `now`.
+    /// Returns `true` when the fling engaged.
+    pub fn fling(&mut self, velocity: [f32; 2], now: f64) -> bool {
+        if !velocity[0].is_finite() || !velocity[1].is_finite() || !now.is_finite() || self.pinch != 1.0 {
+            self.fling = None;
+            return false;
+        }
+        let speed = velocity[0].hypot(velocity[1]);
+        if speed < FLING_MIN_SPEED {
+            self.fling = None;
+            return false;
+        }
+        let clamped = velocity.map(|v| v * (FLING_MAX_SPEED / speed).min(1.0));
+        self.notch = None;
+        self.stop_coast();
+        self.fling = Some(Fling {
+            at: now,
+            pos: self.scroll,
+            last: self.scroll,
+            velocity: clamped,
+            size: [self.layout.width, self.layout.height],
+        });
+        true
+    }
+
+    /// Steps an active touch fling at `now` (the frame clock, seconds). Returns `true` when scroll moved.
+    pub fn step_fling(&mut self, now: f64, viewport: [f32; 2], scale: f32) -> bool {
+        let Some(mut f) = self.fling.take() else { return false };
+        if f.last != self.scroll || self.pinch != 1.0 || f.size != [self.layout.width, self.layout.height] {
+            return false;
+        }
+        let dt = (now - f.at).clamp(0.0, 0.05) as f32;
+        if dt <= 0.0 {
+            self.fling = Some(f);
+            return false;
+        }
+        let prev = f.last;
+        f.at = now;
+        let max = [(self.layout.width - viewport[0]).max(0.0), (self.layout.height - viewport[1]).max(0.0)];
+        let fraction = -(-FLING_FRICTION * dt).exp_m1();
+        for i in 0..2 {
+            let speed = f.velocity[i];
+            if speed == 0.0 {
+                continue;
+            }
+            let travel = speed / FLING_FRICTION * fraction;
+            let next = f.pos[i] + travel;
+            let clamped = next.clamp(0.0, max[i]);
+            f.pos[i] = clamped;
+            if (clamped - next).abs() > 1e-4 {
+                f.velocity[i] = 0.0;
+            } else {
+                f.velocity[i] = speed * (1.0 - fraction);
+            }
+        }
+        self.scroll = f.pos;
+        self.apply_scroll(viewport, scale);
+        let changed = prev != self.scroll;
+        if f.velocity[0].hypot(f.velocity[1]) >= FLING_STOP {
+            f.last = self.scroll;
+            self.fling = Some(f);
+        }
+        changed
+    }
+
+    pub fn flinging(&self) -> bool {
+        self.fling.is_some()
+    }
+
+    /// Stops any active touch fling. Returns `true` if a fling was in progress.
+    pub fn stop_fling(&mut self) -> bool {
+        self.fling.take().is_some()
     }
 
     /// Whether this target synthesizes post-lift touchpad momentum coasting (Linux/BSD).

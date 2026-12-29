@@ -419,9 +419,101 @@ fn autoscroll(s: &mut App, d: &mut Drag, tx: &mut rune::Tx) {
     scroll_held(s, d, tx, [speed(d.dx), speed(d.dy)], true);
 }
 
+/// Single-finger touch pan with smooth fling inertia when no drawing/markup/crop/snapshot tool
+/// is armed; stationary taps pass through cleanly to `on_drag` for links, annotations, and selection.
+fn touch_pan_drag(s: &mut App, d: &mut Drag, button: PointerButton, tx: &mut rune::Tx) -> bool {
+    if !d.touch() || button != PointerButton::Primary {
+        return false;
+    }
+    const PENDING: f32 = 1.0;
+    const BRAKED: f32 = 2.0;
+    const PANNING: f32 = 3.0;
+    match d.phase {
+        Phase::Down => {
+            let tool_active = s.edit.mk.tool != crate::edit::markup::Tool::Select
+                || crate::edit::markup::cursor(s).is_some()
+                || s.edit.cr.on
+                || s.snapshot.on;
+            let has_doc = s.tab().is_some_and(|t| t.doc.is_some() && !t.view.layout.is_empty() && t.view.pinch == 1.0);
+            if tool_active || !has_doc {
+                return false;
+            }
+            let braked = s.stop_touch_fling();
+            d.set_data_xy([d.x, d.y]);
+            d.data = if braked { BRAKED } else { PENDING };
+            tx.live_only();
+            true
+        }
+        Phase::Move => {
+            if d.data == 0.0 {
+                return false;
+            }
+            let [lx, ly] = d.data_xy();
+            let (pdx, pdy) = (lx - d.x, ly - d.y);
+            if d.data != PANNING && pdx == 0.0 && pdy == 0.0 {
+                tx.live_only();
+                return true;
+            }
+            d.data = PANNING;
+            d.set_data_xy([d.x, d.y]);
+            let moved = s.pan(pdx, pdy);
+            if !moved {
+                tx.live_only();
+            }
+            true
+        }
+        Phase::Up => {
+            let state = d.data;
+            if state == 0.0 {
+                return false;
+            }
+            d.data = 0.0;
+            if d.cancelled() {
+                tx.live_only();
+                return true;
+            }
+            if state == PANNING {
+                let [lx, ly] = d.data_xy();
+                let mut moved = false;
+                if lx != d.x || ly != d.y {
+                    moved = s.pan(lx - d.x, ly - d.y);
+                }
+                let [vx, vy] = d.velocity();
+                if !s.reduced_motion.get() && s.fling_touch([-vx, -vy], tx.clock()) {
+                    tx.wake_after(std::time::Duration::ZERO);
+                }
+                if !moved {
+                    tx.live_only();
+                }
+                return true;
+            }
+            if state == BRAKED {
+                tx.live_only();
+                return true;
+            }
+            // Genuine stationary tap: forward Down + Up to `on_drag` for links, annotations, media,
+            // 3D models, clearing selection, and double-tap word selection.
+            let mut down = *d;
+            down.phase = Phase::Down;
+            down.data = 0.0;
+            down.set_data_xy([0.0, 0.0]);
+            on_drag(s, &mut down, tx);
+            let mut up = *d;
+            up.phase = Phase::Up;
+            up.data = 0.0;
+            up.set_data_xy([0.0, 0.0]);
+            on_drag(s, &mut up, tx);
+            true
+        }
+    }
+}
+
 /// Hold Space and drag, or drag with the middle button off Windows: the pages follow the hand, as in
 /// PDF editors and design tools. A markup drawing tool keeps Space-drag for drawing.
 fn pan_drag(s: &mut App, d: &mut Drag, button: PointerButton, tx: &mut rune::Tx) -> bool {
+    if touch_pan_drag(s, d, button, tx) {
+        return true;
+    }
     #[cfg(windows)]
     if button == PointerButton::Middle {
         autoscroll(s, d, tx);
@@ -915,7 +1007,7 @@ pub fn pane(app: &App, k: &Kit, dark: bool, side: Option<usize>) -> El {
     notes.extend(crate::edit::forms::pill(app));
     notes.extend(crate::scan::pill(app));
     notes.extend(crate::reading::images::pill(app));
-    #[cfg(all(any(windows, target_os = "linux"), feature = "ocr-native"))]
+    #[cfg(all(any(windows, all(target_os = "linux", not(target_env = "ohos"))), feature = "ocr-native"))]
     notes.extend(crate::ocr_models::pill());
     // An agent's pill is the lowest, an overlay of its own (it leaves fading: `agents::view::pill`).
     let agent = crate::agents::view::pill(app, k, foot);

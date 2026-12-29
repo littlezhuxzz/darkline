@@ -16,10 +16,12 @@ pub use orientation::{Layout, Orientation, dialog, dialog_open};
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod portal;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod parent;
+#[cfg(target_env = "ohos")]
+pub mod ohos;
 #[cfg(windows)]
 mod windows;
 #[cfg(any(windows, test))]
@@ -235,9 +237,14 @@ fn system() -> Option<impl PrintPath> {
     Some(macos::Panel)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn system() -> Option<impl PrintPath> {
     Some(portal::Portal)
+}
+
+#[cfg(target_env = "ohos")]
+fn system() -> Option<impl PrintPath> {
+    Some(ohos::OhosPrint)
 }
 
 #[cfg(windows)]
@@ -872,6 +879,20 @@ pub fn save_as_pdf(s: &mut App, tx: &mut Tx) {
                 // could be planted ahead, and a rename loses the target's permissions.
                 let tmp = match reader_ops::pdf::durable::create_beside(&out, "print") {
                     Ok((tmp, _)) => tmp,
+                    #[cfg(target_env = "ohos")]
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        let tmp = job_path().map_err(|err| Failure::new(t::print_cant_save(&title), err, &path))?;
+                        let r = reader_ops::print::print_document(&d, &o, &tmp)
+                            .map_err(print_error)
+                            .and_then(|_| {
+                                let mut src = std::fs::File::open(&tmp).map_err(|err| reader_log::chain(&err))?;
+                                let mut dst = std::fs::OpenOptions::new().write(true).truncate(true).open(&out).map_err(|err| reader_log::chain(&err))?;
+                                std::io::copy(&mut src, &mut dst).map_err(|err| reader_log::chain(&err))?;
+                                dst.sync_all().map_err(|err| reader_log::chain(&err))
+                            });
+                        let _ = std::fs::remove_file(&tmp);
+                        return r.map_err(|err| Failure::new(t::print_cant_save(&title), err, &path));
+                    }
                     Err(e) => return Err(Failure::new(t::print_cant_save(&title), reader_log::chain(&e), &path)),
                 };
                 let r = reader_ops::print::print_document(&d, &o, &tmp).map_err(print_error).and_then(|_| reader_ops::pdf::durable::replace(&tmp, &out).map_err(|e| reader_log::chain(&e)));
