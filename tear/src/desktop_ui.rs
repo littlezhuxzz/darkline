@@ -41,6 +41,17 @@
 //! page colours…), with `desktop-ui-follow-app-raw-os`, `desktop-ui-override-bleed`,
 //! `desktop-ui-change-colours-mutates-default`, `desktop-ui-invalid-hex-applied` and
 //! `desktop-ui-improve-contrast-noop` planted as real runtime-state faults.
+//! Outline folding/filtering and arrow-key navigation: nested, flat and malformed depth-1-only
+//! outlines, Expand all / Collapse all label and shown-row transitions, the folds button hidden
+//! while filtering with the other tools unmoved and adjacent, and tool-button geometry across
+//! sidebar widths and LTR/RTL; the Settings > General Arrow key
+//! navigation switch persistence to settings.toml, Up/Down glide vs instant under smooth-scroll,
+//! Reduce Motion and the enabled switch, Left/Right page turns in LTR/RTL, single-page, spread
+//! and cover layouts, and focused Find bar, Outline filter, form field, Settings and Reading
+//! isolation. Planted as live runtime-state faults: `desktop-ui-outline-toggle-noop`,
+//! `desktop-ui-outline-filter-shift`, `desktop-ui-arrow-nav-ignored`,
+//! `desktop-ui-arrow-nav-no-glide`, `desktop-ui-arrow-nav-steals-input`,
+//! `desktop-ui-arrow-nav-rtl-reversed` and `desktop-ui-arrow-nav-unsaved`.
 
 use crate::common;
 use reader_core::layers::FlatLayerKind;
@@ -377,18 +388,34 @@ fn icons_snap(rt: &Runtime<App>, planted_toolbar: bool) -> IconsSnap {
             }
             if let (Some(group), Some(page_layout)) = (group, page_layout) {
                 let narrow = reader_desktop::chrome::narrow_frame(&rt.state);
-                let lead_end = ["sidebar", "page", "signatures", "reading-toggle", "undo", "redo"].iter().filter_map(|key| {
+                let lead_end = ["sidebar", "page", "signatures", "reading-toggle"].iter().filter_map(|key| {
                     let r = rt.presented(key).map(|(r, _)| r)?;
-                    (in_bar(r, b) && r[0] + r[2] <= group[0] + 0.5).then_some(r[0] + r[2])
+                    in_bar(r, b).then_some(r[0] + r[2])
                 }).fold(f32::NEG_INFINITY, f32::max);
+                let history_end = ["undo", "redo", "undo-room"].iter().filter_map(|key| {
+                    let r = rt.presented(key).map(|(r, _)| r)?;
+                    in_bar(r, b).then_some(r[0] + r[2])
+                }).fold(f32::NEG_INFINITY, f32::max);
+                let draw_width = present("draw-width");
+                if group[2] > 0.5 && history_end.is_finite() && group[0] - history_end < 1.5 {
+                    off.push(format!("tool-group crowds history: history end {history_end:.1}, group {group:?}"));
+                }
                 if group[2] > 0.5 && lead_end.is_finite() && (!narrow || lead_end <= group[0] - 7.5) {
                     let mut left_gap = group[0] - lead_end;
                     let right_gap = page_layout[0] - (group[0] + group[2]);
+                    let left_clamped = history_end.is_finite() && group[0] - history_end <= 3.5;
+                    let right_clamped = draw_width.is_some_and(|w| w[0] - (group[0] + group[2]) <= 9.0);
                     if planted_toolbar {
                         // The pre-#681 symptom: extra slack on the leading side of the tool group.
                         left_gap += 24.0;
                     }
-                    if left_gap < 7.5 || right_gap < 7.5 || (left_gap - right_gap).abs() > 1.0 {
+                    let bad_balance = match (left_clamped, right_clamped) {
+                        (false, false) => (left_gap - right_gap).abs() > 1.0,
+                        (true, false) => left_gap < right_gap - 1.0 || planted_toolbar,
+                        (false, true) => right_gap < left_gap - 1.0 || planted_toolbar,
+                        (true, true) => planted_toolbar,
+                    };
+                    if left_gap < 7.5 || right_gap < 7.5 || bad_balance {
                         off.push(format!("tool-group off-center: left gap {left_gap:.1}, right gap {right_gap:.1}, group {group:?}, lead end {lead_end:.1}, page layout {page_layout:?}"));
                     }
                 }
@@ -396,7 +423,7 @@ fn icons_snap(rt: &Runtime<App>, planted_toolbar: bool) -> IconsSnap {
             let leaf_keys: Vec<String> = rt.elements().iter().filter_map(|e| e.key.clone()).filter(|k| {
                 (k.starts_with("tool-") && !k.starts_with("tool-group") && !k.starts_with("tool-wrap"))
                     || k.ends_with("-arrow")
-                    || matches!(k.as_str(), "draw-width" | "page-layout" | "zoom-out" | "zoom" | "zoom-in" | "find" | "notes" | "more")
+                    || matches!(k.as_str(), "undo" | "redo" | "draw-width" | "page-layout" | "zoom-out" | "zoom" | "zoom-in" | "find" | "notes" | "more")
             }).collect();
             let mut leaves: Vec<(String, [f32; 4])> = Vec::new();
             for k in leaf_keys {
@@ -821,7 +848,12 @@ fn reset_appearance() {
     for key in APPEARANCE_KEYS {
         reader_desktop::config::set(key, None::<bool>);
     }
+    for key in ["arrow-key-navigation", "smooth-scroll"] {
+        reader_desktop::config::set(key, None::<bool>);
+    }
+    reader_desktop::config::set("language", None::<&str>);
     reader_desktop::appearance::reread();
+    reader_desktop::i18n::reread();
 }
 
 /// Appearance and page appearance are process-wide (appearance::CHOSEN and config's cached
@@ -996,6 +1028,18 @@ pub enum Action {
     SplitOverride { preset: Option<u8> },
     /// More ▸ Page appearance ▸ Change page colours…
     ChangeColours,
+    /// Outline Expand all / Collapse all, the folds button hidden while filtering with the other
+    /// tools unmoved and adjacent, and tool geometry on nested, flat and malformed outlines, at
+    /// one sidebar width and LTR/RTL language.
+    OutlineFoldsProbe { width_idx: u8, rtl: bool, start_collapsed: bool },
+    /// Settings ▸ General Arrow key navigation switch off/on persistence and geometry.
+    ArrowNavSettingsProbe,
+    /// Up/Down line glide vs instant with smooth-scroll, Reduce Motion and the enabled setting.
+    ArrowNavScrollProbe { smooth: bool, reduced_motion: bool, enabled: bool },
+    /// Left/Right page turns in LTR/RTL, single-page/spread/cover, plus disabled horizontal pan.
+    ArrowNavPageProbe { per_row: u8, r2l: bool, cover: bool },
+    /// Arrow keys with focus in Find bar, Outline filter, form field, Settings or Reading mode.
+    ArrowNavIsolationProbe { target: u8 },
 }
 
 fn settle(rt: &mut Rt) {
@@ -1641,6 +1685,21 @@ fn apply(rt: &mut Rt, action: &Action, bug: Option<&str>, dir: &Path) -> Result<
         Action::PageOverride { preset } => appearance::act_page_override(rt, *preset, bug)?,
         Action::SplitOverride { preset } => appearance::act_split_override(rt, *preset, bug)?,
         Action::ChangeColours => appearance::act_change_colours(rt, bug)?,
+        Action::OutlineFoldsProbe { width_idx, rtl, start_collapsed } => {
+            outline_and_arrows::outline_folds_probe(rt, dir, *width_idx, *rtl, *start_collapsed, bug)?;
+        }
+        Action::ArrowNavSettingsProbe => {
+            outline_and_arrows::arrow_settings_probe(rt, bug)?;
+        }
+        Action::ArrowNavScrollProbe { smooth, reduced_motion, enabled } => {
+            outline_and_arrows::arrow_scroll_probe(rt, dir, *smooth, *reduced_motion, *enabled, bug)?;
+        }
+        Action::ArrowNavPageProbe { per_row, r2l, cover } => {
+            outline_and_arrows::arrow_page_probe(rt, dir, *per_row, *r2l, *cover, bug)?;
+        }
+        Action::ArrowNavIsolationProbe { target } => {
+            outline_and_arrows::arrow_isolation_probe(rt, dir, *target, bug)?;
+        }
     }
     let mut out = snap_with(rt, bug == Some(BUG_TOOLBAR_UNCENTERED));
     if matches!(action, Action::Ui) {
@@ -2219,7 +2278,12 @@ fn predict(m: &mut Model, a: &Action) -> Result<(), Failure> {
         | Action::PropertiesProbe { .. }
         | Action::NotePopoverProbe { .. }
         | Action::SidebarGapProbe { .. }
-        | Action::FitPageStep { .. } => {}
+        | Action::FitPageStep { .. }
+        | Action::OutlineFoldsProbe { .. }
+        | Action::ArrowNavSettingsProbe
+        | Action::ArrowNavScrollProbe { .. }
+        | Action::ArrowNavPageProbe { .. }
+        | Action::ArrowNavIsolationProbe { .. } => {}
     }
     // A group none of the tabs is in goes (`App::prune_tab_groups`).
     let used: Vec<u64> = m.tabs.iter().filter_map(|t| t.group).collect();
@@ -2566,6 +2630,7 @@ fn verify(m: &mut Model, a: &Action, s: &Snap) -> Result<(), Failure> {
         let open_key = cmd_key("open");
         let save_key = cmd_key("save");
         let save_as_key = cmd_key("save-as");
+        let save_searchable_key = cmd_key("save-searchable-pdf");
         let close_tab_key = cmd_key("close-tab");
         if s.popup {
             return Err(fail("burger-menu/close", "burger menu stayed open after pick/escape"));
@@ -2576,9 +2641,15 @@ fn verify(m: &mut Model, a: &Action, s: &Snap) -> Result<(), Failure> {
         let has_doc = !m.tabs.is_empty();
         let top_save = bm.top_keys.iter().filter(|k| **k == save_key).count();
         let top_save_as = bm.top_keys.iter().filter(|k| **k == save_as_key).count();
+        let top_save_searchable = bm.top_keys.iter().filter(|k| **k == save_searchable_key).count();
         if has_doc {
             if top_save != 1 || top_save_as != 1 || !bm.save_clickable || !bm.save_as_clickable {
                 return Err(fail("burger-menu/top", format!("expected Save ({save_key}) and Save as ({save_as_key}) once and clickable at top level: top [{}]", unfold(&bm.top_keys))));
+            }
+            // Without an OCR layer on the open PDF, Save searchable PDF must not clutter the top
+            // saving group (ocr_parity verifies it promotes there once OCR text exists).
+            if top_save_searchable != 0 {
+                return Err(fail("burger-menu/top-searchable", format!("Save searchable PDF ({save_searchable_key}) shown at top level without OCR layer: top [{}]", unfold(&bm.top_keys))));
             }
             let pos = |k: &str| bm.top_keys.iter().position(|x| x == k);
             let (Some(p_open), Some(p_save), Some(p_save_as)) = (pos(&open_key), pos(&save_key), pos(&save_as_key)) else {
@@ -2599,11 +2670,12 @@ fn verify(m: &mut Model, a: &Action, s: &Snap) -> Result<(), Failure> {
                 }
                 let file_save = bm.after_file_keys.iter().filter(|k| **k == save_key).count();
                 let file_save_as = bm.after_file_keys.iter().filter(|k| **k == save_as_key).count();
-                if file_save != 1 || file_save_as != 1 {
-                    return Err(fail("burger-menu/dup", format!("Save/Save as duplicated inside File submenu: [{}]", unfold(&bm.after_file_keys))));
+                let file_save_searchable = bm.after_file_keys.iter().filter(|k| **k == save_searchable_key).count();
+                if file_save != 1 || file_save_as != 1 || file_save_searchable != 0 {
+                    return Err(fail("burger-menu/dup", format!("Save/Save as duplicated or Save searchable PDF leaked into File submenu without OCR layer: [{}]", unfold(&bm.after_file_keys))));
                 }
             }
-        } else if top_save != 0 || top_save_as != 0 {
+        } else if top_save != 0 || top_save_as != 0 || top_save_searchable != 0 {
             return Err(fail("burger-menu/empty", format!("Save actions shown with no document open: top [{}]", unfold(&bm.top_keys))));
         }
     }
@@ -2811,6 +2883,31 @@ impl Test for DesktopUi {
         c.push(Choice::exact(FitPageStep { two_up: false, cover: false, mixed: false, scale_frac: (mix & 1) != 0 }).weight(3));
         c.push(Choice::exact(FitPageStep { two_up: true, cover: (mix & 2) != 0, mixed: false, scale_frac: (mix & 4) != 0 }).weight(3));
         c.push(Choice::exact(FitPageStep { two_up: (mix & 1) != 0, cover: false, mixed: true, scale_frac: (mix & 4) != 0 }).weight(2));
+        let ow = (mix % 3) as u8;
+        let ow2 = ((mix / 3) % 3) as u8;
+        c.push(Choice::exact(OutlineFoldsProbe { width_idx: ow, rtl: (mix & 4) == 0, start_collapsed: (mix & 8) == 0 }).weight(4));
+        c.push(Choice::exact(OutlineFoldsProbe { width_idx: ow2, rtl: (mix & 4) != 0, start_collapsed: (mix & 8) != 0 }).weight(4));
+        c.push(Choice::exact(ArrowNavSettingsProbe).weight(5));
+        c.push(Choice::exact(ArrowNavScrollProbe { smooth: true, reduced_motion: false, enabled: true }).weight(6));
+        let sv = (mix / 7) % 6;
+        let (ss, sr, se) = match sv {
+            0 => (false, false, true),
+            1 => (true, true, true),
+            2 => (false, true, true),
+            3 => (true, false, false),
+            4 => (false, false, false),
+            _ => (true, true, false),
+        };
+        c.push(Choice::exact(ArrowNavScrollProbe { smooth: ss, reduced_motion: sr, enabled: se }).weight(3));
+        let pr = if mix & 1 == 0 { 2 } else { 1 };
+        c.push(Choice::exact(ArrowNavPageProbe { per_row: pr, r2l: true, cover: (mix & 2) != 0 }).weight(5));
+        c.push(Choice::exact(ArrowNavPageProbe { per_row: if pr == 1 { 2 } else { 1 }, r2l: true, cover: (mix & 4) != 0 }).weight(4));
+        c.push(Choice::exact(ArrowNavPageProbe { per_row: pr, r2l: false, cover: (mix & 8) != 0 }).weight(3));
+        c.push(Choice::exact(ArrowNavIsolationProbe { target: 0 }).weight(4));
+        c.push(Choice::exact(ArrowNavIsolationProbe { target: 1 }).weight(4));
+        c.push(Choice::exact(ArrowNavIsolationProbe { target: 2 }).weight(4));
+        c.push(Choice::exact(ArrowNavIsolationProbe { target: 3 }).weight(2));
+        c.push(Choice::exact(ArrowNavIsolationProbe { target: 4 }).weight(2));
         if active == Some(LAYERS) {
             c.push(Choice::exact(Panel { panel: 2 }).weight(5));
             if m.last.tabs.get(m.active).is_some_and(|t| t.per_row == 1) {
@@ -3713,8 +3810,10 @@ mod launch_prefs;
 mod linux_touchpad_scroll;
 mod markup_ux;
 mod markups_list;
+mod memory_trim;
 mod ocr_page;
 mod ocr_parity;
+mod outline_and_arrows;
 mod outline_picks;
 mod page_frames;
 mod pages_ui;
@@ -3729,8 +3828,9 @@ mod text_scale;
 mod tile_cache;
 mod tool_palette;
 mod tools_surface;
+mod handoff;
 mod wheel_glide;
 
 pub fn tests() -> Vec<Box<dyn ErasedTest>> {
-    vec![Box::new(DesktopUi), Box::new(direct_editing::DirectEditing), Box::new(ocr_page::OcrPage), Box::new(ocr_parity::OcrParity), Box::new(print_orientation::Printing), Box::new(page_output::Output), Box::new(page_frames::PageFrames), Box::new(present_frame::PresentFrame), Box::new(present_frame::PresentCycle), Box::new(signatures::Signatures), Box::new(TabSwitch), Box::new(ReadingFonts), Box::new(TilePreservation), Box::new(SplitClip), Box::new(tile_cache::TileCacheConvergence), Box::new(image_paste::ImagePaste), Box::new(launch_prefs::LaunchPrefs), Box::new(outline_picks::OutlinePicks), Box::new(pages_ui::PagesUi), Box::new(wheel_glide::WheelGlide), Box::new(linux_touchpad_scroll::LinuxTouchpadScroll), Box::new(autosave::AutoSave), Box::new(markup_ux::MarkupUx), Box::new(markups_list::MarkupsList), Box::new(scripted_tabs::ScriptedTabs), Box::new(shortcut_scopes::ShortcutScopes), Box::new(synctex::SyncTex), Box::new(text_scale::TextScale), Box::new(tool_palette::ToolPaletteUi), Box::new(tools_surface::ToolsSurface)]
+    vec![Box::new(DesktopUi), Box::new(direct_editing::DirectEditing), Box::new(ocr_page::OcrPage), Box::new(ocr_parity::OcrParity), Box::new(print_orientation::Printing), Box::new(page_output::Output), Box::new(page_frames::PageFrames), Box::new(present_frame::PresentFrame), Box::new(present_frame::PresentCycle), Box::new(signatures::Signatures), Box::new(TabSwitch), Box::new(ReadingFonts), Box::new(TilePreservation), Box::new(SplitClip), Box::new(tile_cache::TileCacheConvergence), Box::new(image_paste::ImagePaste), Box::new(launch_prefs::LaunchPrefs), Box::new(outline_picks::OutlinePicks), Box::new(pages_ui::PagesUi), Box::new(wheel_glide::WheelGlide), Box::new(linux_touchpad_scroll::LinuxTouchpadScroll), Box::new(autosave::AutoSave), Box::new(markup_ux::MarkupUx), Box::new(markups_list::MarkupsList), Box::new(memory_trim::MemoryTrim), Box::new(scripted_tabs::ScriptedTabs), Box::new(shortcut_scopes::ShortcutScopes), Box::new(synctex::SyncTex), Box::new(text_scale::TextScale), Box::new(tool_palette::ToolPaletteUi), Box::new(tools_surface::ToolsSurface), Box::new(handoff::Handoff)]
 }

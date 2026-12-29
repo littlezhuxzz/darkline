@@ -10,6 +10,8 @@ use rune::{Align, Color, Cursor, El, Key, KeyEvent, TextStyle, Tx, col, el, icon
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch, TextInput};
 use rune_theme_opencode::icons as ic;
 
+#[cfg(feature = "fs")]
+pub(super) const SIGNATURES: Page = Page { id: "signatures", title: t::settings_signatures, icon: &ic::SHIELD, shown: |_| true, view: signatures };
 pub(super) const GENERAL: Page = Page { id: "general", title: t::general, icon: &ic::SLIDERS, shown: |_| true, view: general };
 pub(super) const APPEARANCE: Page = Page { id: "appearance", title: t::mobile_appearance, icon: &ic::APPEARANCE, shown: |_| true, view: appearance };
 pub(super) const TEXT_RECOGNITION: Page = Page { id: "text-recognition", title: t::ocr_models, icon: &ic::OUTLINE_TEXT, shown: |_| cfg!(all(any(windows, all(target_os = "linux", not(target_env = "ohos"))), feature = "ocr-native")), view: text_recognition };
@@ -82,6 +84,100 @@ fn ocr_models(_: &Kit) -> Option<El> {
     None
 }
 
+/// Signatures settings: the EU Trusted List check and any saved cloud signing providers.
+#[cfg(feature = "fs")]
+fn signatures(s: &App, k: &Kit) -> El {
+    use crate::signatures::{EutlError, cancel_eutl, eutl_date_text, eutl_status, refresh_eutl, set_eutl_enabled};
+    let status = eutl_status(s);
+    let on = status.enabled;
+    let switch = Switch::new(on)
+        .label(t::sig_eutl_toggle())
+        .hide_label()
+        .on_toggle(move |s: &mut App| set_eutl_enabled(s, !on))
+        .build(crate::chrome::switch_kit(k.dark))
+        .key("settings-eutl-toggle");
+    let mut about = col()
+        .w_full()
+        .gap(4.0)
+        .child(text(t::sig_eutl_about()).font(k.ty.small).color(k.c.text_muted).wrap_anywhere().w_full().min_w(0.0));
+    if let Some(error) = status.error {
+        let words = match error {
+            EutlError::Failed => t::sig_eutl_failed().to_string(),
+            EutlError::FailedCached => t::sig_eutl_failed_cached().to_string(),
+        };
+        about = about.child(crate::chrome::inline_error("settings-eutl-error", words, k).w_full());
+        if error == EutlError::Failed {
+            about = about.child(
+                Button::new(t::sig_eutl_try_again())
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut App| set_eutl_enabled(s, true))
+                    .build(k)
+                    .key("settings-eutl-try-again"),
+            );
+        }
+    }
+    let mut rows = vec![super::setting_with(k, "settings-eutl", t::sig_eutl_toggle(), Some(about), Some(switch))];
+    if status.busy {
+        rows.push(
+            row().py(12.0)
+                .key("settings-eutl-busy")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(rune_kit::Spinner::new().size(14.0).color(crate::chrome::progress(k, k.c.text_muted)).build(k))
+                .child(text(t::sig_eutl_downloading()).font(k.ty.small).color(k.c.text_muted).grow(1.0).min_w(0.0).wrap())
+                .child(
+                    Button::new(t::cancel())
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(cancel_eutl)
+                        .build(k)
+                        .key("settings-eutl-cancel"),
+                ),
+        );
+    } else if status.enabled {
+        let mut info = col().gap(4.0).grow(1.0).min_w(0.0).shrink();
+        if let Some(meta) = &status.meta {
+            info = info.child(
+                text(t::sig_eutl_updated(eutl_date_text(meta.updated_at)))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
+            );
+            info = info.child(
+                text(t::sig_eutl_partial(meta.territories_ok.to_string(), meta.territories_total.to_string()))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
+            );
+        } else {
+            info = info.child(text(t::sig_eutl_not_downloaded()).font(k.ty.small).color(k.c.text_muted).w_full().wrap());
+        }
+        rows.push(
+            row().py(12.0)
+                .key("settings-eutl-status")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(info)
+                .child(
+                    Button::new(t::sig_eutl_update())
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(refresh_eutl)
+                        .build(k)
+                        .key("settings-eutl-update"),
+                ),
+        );
+    }
+    col().w_full().gap(24.0)
+        .child(section(k, "signatures", Some(t::settings_verification()), rows))
+        .child(super::providers::section(s, k))
+}
+
 fn general(s: &App, k: &Kit) -> El {
     let language = Button::new(crate::i18n::choice_name())
         .variant(ButtonVariant::Neutral)
@@ -101,6 +197,7 @@ fn general(s: &App, k: &Kit) -> El {
     rows.push(close_on_last_tab(k));
     rows.push(recent_files(k));
     rows.push(smooth_scroll(k));
+    rows.push(arrow_key_navigation(k));
     #[cfg(feature = "printing")]
     {
         use crate::print::Orientation;
@@ -133,12 +230,12 @@ fn general(s: &App, k: &Kit) -> El {
             .key("open-3d-switch");
         active.push(setting(k, "open-3d", t::settings_3d_open(), Some(t::settings_3d_open_about()), Some(auto_3d)));
     }
-    col()
+    let page = col()
         .w_full()
         .gap(24.0)
         .child(section(k, "general", None, rows))
-        .child(section(k, "active-content", Some(t::settings_active_content()), active))
-        .children(crate::synctex::settings(s, k))
+        .child(section(k, "active-content", Some(t::settings_active_content()), active));
+    page.children(crate::synctex::settings(s, k))
         .children(crate::updater::view::settings(s, k))
         .child(crate::edit::stamping::settings(s, k))
 }
@@ -179,6 +276,18 @@ fn smooth_scroll(k: &Kit) -> El {
         .build(crate::chrome::switch_kit(k.dark))
         .key("smooth-scroll-switch");
     setting(k, "smooth-scroll", t::settings_smooth_scroll(), Some(t::settings_smooth_scroll_about()), Some(switch))
+}
+
+/// Whether Up and Down glide and Left and Right turn the page (app.rs).
+fn arrow_key_navigation(k: &Kit) -> El {
+    let on = crate::app::arrow_key_navigation();
+    let switch = Switch::new(on)
+        .label(t::settings_arrow_keys())
+        .hide_label()
+        .on_toggle(move |_: &mut App| crate::app::set_arrow_key_navigation(!on))
+        .build(crate::chrome::switch_kit(k.dark))
+        .key("arrow-key-navigation-switch");
+    setting(k, "arrow-key-navigation", t::settings_arrow_keys(), Some(t::settings_arrow_keys_about()), Some(switch))
 }
 
 /// Whether the files closed last are kept and shown (recents.rs).
@@ -783,6 +892,7 @@ mod tests {
             assert_eq!(rt.find("close-app-on-last-tab-switch").is_some(), !cfg!(target_arch = "wasm32"));
             assert!(rt.find("recent-files-switch").is_some());
             assert!(rt.find("smooth-scroll-switch").is_some());
+            assert!(rt.find("arrow-key-navigation-switch").is_some());
         });
     }
 
@@ -825,6 +935,33 @@ mod tests {
             assert!(!crate::app::close_app_on_last_tab());
             assert!(crate::app::smooth_scroll());
             assert_eq!(crate::config::problems().len(), 2);
+        });
+    }
+
+    /// Arrow key navigation (`arrow-key-navigation`, default off) defaults cleanly when absent,
+    /// round-trips through settings.toml, drops back out at its default, and flags a wrong-typed value.
+    #[test]
+    fn arrow_key_navigation_config_round_trip() {
+        crate::config::with_test("version = 1\n", || {
+            assert!(!crate::app::arrow_key_navigation());
+            assert!(crate::config::problems().is_empty());
+            crate::app::set_arrow_key_navigation(true);
+            assert!(crate::app::arrow_key_navigation());
+            let saved = crate::config::export();
+            crate::config::with_test(&saved, || {
+                assert_eq!(crate::config::switch(crate::app::ARROW_KEY_NAVIGATION), Some(true));
+                assert!(crate::app::arrow_key_navigation());
+                crate::app::set_arrow_key_navigation(false);
+                let cleared = crate::config::export();
+                crate::config::with_test(&cleared, || {
+                    assert_eq!(crate::config::switch(crate::app::ARROW_KEY_NAVIGATION), None);
+                    assert!(!crate::app::arrow_key_navigation());
+                });
+            });
+        });
+        crate::config::with_test("version = 1\narrow-key-navigation = \"yes\"\n", || {
+            assert!(!crate::app::arrow_key_navigation());
+            assert_eq!(crate::config::problems().len(), 1);
         });
     }
 

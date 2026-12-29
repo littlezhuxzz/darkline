@@ -2,9 +2,9 @@
 
 本仓库是 [anomalyco/darkline](https://github.com/anomalyco/darkline) 的 Fork，一款基于 Rust 和 [Rune](https://github.com/littlezhuxzz/rune) 构建的免费原生 PDF 阅读与编辑工具，支持高速渲染、多标签页、文本选择与搜索、扫描件/图片 OCR、页面编辑、批注标记、表单填写与电子签名。所有功能均同时提供命令行工具（`darkline`），方便脚本与自动化调用。
 
-本 Fork 在保留 **HarmonyOS NEXT / OpenHarmony（arm64-v8a）** 原生适配与 HAP 工程壳（`ohos-app/`）的基础上，功能已同步至上游 **Darkline v1.8.0**（含 v1.6.0 / v1.7.0 / v1.8.0 系列更新）。
+本 Fork 在保留 **HarmonyOS NEXT / OpenHarmony（arm64-v8a）** 原生适配与 HAP 工程壳（`ohos-app/`）的基础上，功能已同步至上游 **Darkline v1.9.3**（含 v1.6.0 / v1.7.0 / v1.8.0 / v1.8.x / v1.9.x 系列更新）。
 
-## 同步的上游功能（v1.5.7 → v1.8.0）
+## 同步的上游功能（v1.5.7 → v1.9.3）
 
 - **直接编辑 PDF**：移动、缩放、重排、删除原有文本块与嵌入图片，直接编辑表格单元格并增删行列；`Format painter` 格式刷、样式吸管与富文本编辑。
 - **技术图纸与审阅**：图纸比例校准，长度/周长/面积/计数测量与 CSV 工程量导出；可排序批注列表、可保存工具栏预设、版本对比叠加（Compare）与保留批注的页面替换（Replace pages）。
@@ -13,10 +13,11 @@
 - **OCR、工具与导出**：`All tools` 总览、OCR 命令面板别名、`Recognize all pages` / `Save searchable PDF` 进度与取消、静默打印与全部标签打印；Word / Excel / Markdown / JSON 导出与签名验证修复。
 - **性能与渲染**：内容流/解压/CPU 光栅化加速、按需解码与可见区域 JPEG 2000、GPU/瓦片缓存优化、PDF 解析与文本查找加固；扫描仪状态轮询防饿死与 macOS AirScan 会话加固；XLSX/DOCX 表格合并单元格、财务小计与欧洲千分位小数解析修复。
 - **外观与页面主题**：桌面/Web/iOS/Android 统一支持 System / Light / Dark 应用外观，以及 Follow app / Original / Sepia / Sage / Dark / Custom 页面主题（含对比度检查与一键优化）；深色页面默认保留图片原色并适配 1-bit 模板、Type 3 字形与黑白扫描件；支持按标签页覆盖页面外观。
+- **v1.8.1 → v1.9.3 更新**：新增 CSC API v2 云端签名与可选 EU Trusted List（EUTL）QES 验证、证书签名详情预览与设置中的 Signatures 页；OpenCode 首次连接引导（示例提示词/Copy prompt/Open OpenCode）与“Ask OpenCode about this PDF”及选中文本入口；大纲全部展开/折叠与方向键导航设置；分离的 Highlight / Underline / Strike-through 工具、OCR 完成提示中的 Save searchable PDF、JPEG EXIF 方向支持、渲染缓存上限与空闲内存回收，以及表格导出、OCR 行序与 eIDAS 证书 EKU 等修复。
 
 ## HarmonyOS 适配说明
 
-- **Rust 依赖**：`[patch."https://github.com/anomalyco/rune"]` 指向 [littlezhuxzz/rune](https://github.com/littlezhuxzz/rune) 的 `feat/openharmony` 合并提交 `cab498f3`（由 fork 的 `feat/openharmony` 与上游 `c9a780a8` 合并，并加入 Darkline HAP 桥接所需的 `rune_ohos_*` C ABI 适配层与模拟器 CPU 渲染回退），保留 OHOS 窗口/渲染表面、IME、输入法/输入事件、剪贴板、文件选择器、深链、系统字体等支持。
+- **Rust 依赖**：`[patch."https://github.com/anomalyco/rune"]` 指向 [littlezhuxzz/rune](https://github.com/littlezhuxzz/rune) 的统一 OHOS 分支提交 `fdf860a21`（以上游 `7939f54ef` 为基础，合并 Darkline OHOS C ABI 适配层与模拟器 CPU 渲染回退，以及 opencode 相机/屏幕/网络/运行时权限桥接与 RuneCord 语音/SIP 界面），保留 OHOS 窗口/渲染表面、IME、输入法/输入事件、剪贴板、文件选择器、深链、系统字体等支持。
 - **应用入口**：`apps/ohos` 提供 `libdarkline_ohos.so`（产物名 `librune_app.so`），与 `ohos-app/` 中的 ArkTS/C++ NAPI 桥接（XComponent + Vulkan `VK_OHOS_surface`、IME、文件/URI、打印、OCR、剪贴板、触控/鼠标/键盘/手写笔）协同运行。
 - **平台适配**：系统 OCR（CoreVisionKit）、系统打印、文件持久化与原子写入回退、系统字体回退扫描、媒体/外链、证书签名、本地 Agent 与 OpenCode 的 OHOS 行为适配均已保留，并排除了桌面 Linux 的 D-Bus/X11/Wayland 依赖。
 - **HAP 壳工程（`ohos-app/`）**：包含触摸惯性滚动、手写笔压感、多窗口、文件选择器、打印、系统 OCR 等桥接代码与资源。仓库不包含签名证书与密码，请按下方说明配置本机调试签名。
