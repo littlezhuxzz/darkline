@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "reader-cli"
-version = "1.9.10"
+version = "1.9.13"
 dependencies = [
  "clap",
  "flate2",
@@ -3190,7 +3190,7 @@ dependencies = [
 
 [[package]]
 name = "reader-desktop"
-version = "1.9.10"
+version = "1.9.13"
 dependencies = [
  "base64 0.22.1",
  "embed-resource",
