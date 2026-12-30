@@ -323,6 +323,14 @@ log-not-written = Not written: there’s no log folder
 # The menu bar's menus.
 menu-file = File
 menu-edit = Edit
+menu-new = New
+menu-from-images = From images…
+menu-print-pdf = Print-ready PDF…
+menu-pdfa = PDF/A…
+menu-layout = Layout
+menu-go = Go
+menu-insert = Insert
+menu-margins = Margins
 menu-view = View
 menu-bookmarks = Bookmarks
 menu-window = Window
@@ -348,7 +356,7 @@ print-all-tabs = Print all tabs…
 # File menu: the submenu that saves the document's text in another format.
 export = Export
 # File ▸ Export item: saves the text as a plain text file.
-export-text = Text…
+export-text = Plain text…
 # File ▸ Export item: saves the text as Markdown (headings, lists, tables, images).
 export-markdown = Markdown…
 # File ▸ Export item: saves the text as a Word document (headings, lists, tables, figures).
@@ -642,8 +650,32 @@ markup-move-left = Move left
 markup-move-right = Move right
 markup-move-up = Move up
 markup-move-down = Move down
-# Tooltip of the trash button in a note's editor.
+# All apps, the trash button for a sticky note.
 markup-delete-note = Delete note
+# All apps, the selected object’s menu.
+markup-remove-highlight = Remove highlight
+# All apps, the selected object’s menu.
+markup-remove-underline = Remove underline
+markup-remove-strike = Remove strike-through
+markup-remove-squiggly = Remove wavy underline
+# Both apps, a strike-through or a wavy underline (one kind on phones).
+markup-remove-text-mark = Remove text markup
+# All apps, the selected object’s menu.
+markup-delete-drawing = Delete drawing
+# All apps, the selected object’s menu.
+markup-delete-shape = Delete shape
+# All apps, the selected object’s menu.
+markup-delete-text-box = Delete text box
+markup-delete-callout = Delete callout
+markup-delete-measurement = Delete measurement
+markup-remove-redaction = Remove redaction mark
+# All apps, the selected object’s menu.
+markup-delete-annotation = Delete annotation
+# All apps, the selected object’s menu.
+edit-delete-image = Delete image
+edit-delete-text = Delete text
+# All apps, the selected object’s menu.
+markup-edit-note = Edit note
 ## Editing pages: the sidebar's thumbnails, crop mode, Page Size, saving and the errors editing reports.
 ## { $error } is a technical reason in English from the PDF engine; keep it as it is.
 
@@ -1082,7 +1114,7 @@ text-not-embedded = { $font } (not embedded: readers draw their own)
 text-past-edge = Runs past the edge of the text around it
 
 
-## Stamps: the Stamp tool beside Sign, its library and the New Stamp dialog. A stamp is an annotation (Approved, a company seal) moved, turned and deleted like one; Edit ▸ Stamp… is text written into the page.
+## Stamps: the Stamp tool beside Sign, its library and the New Stamp dialog. A stamp is an annotation (Approved, a company seal) moved, turned and deleted like one; Tools ▸ Watermark… writes directly onto the page.
 
 # Edit menu item and toolbar button: puts a stamp on the page.
 stamps = Stamp
@@ -2990,7 +3022,7 @@ default-app-toast-about = PDF files open in another app now.
 ocr-models = Text recognition
 # Settings ▸ Text recognition: switch for recognising scanned pages automatically as they come into view.
 ocr-auto = Automatic text recognition
-ocr-auto-about = Recognise text in scanned pages as you read. When off, use the File menu to recognise pages on demand.
+ocr-auto-about = Recognise text in scanned pages as you read. When off, use the Tools menu to recognise pages on demand.
 ocr-models-about = Reads scans better. 31 MB, downloaded when first needed.
 # The row on the Text recognition page (not its title again).
 ocr-models-row-title = Recognition models
@@ -4251,7 +4283,7 @@ create-pdf-from-images = Create PDF from images…
 # Start screen drop zone hint: people can drop PDFs or image files; $keys is the shortcut (⌘O).
 start-drop-hint-media = Drop PDFs or images here, or press { $keys }
 # File -> Export submenu: save pages as PNG, JPEG or WebP images.
-export-page-images = Images…
+export-page-images = Pages as images…
 # Command palette and dialog title for export-page-images.
 export-as-images = Export pages as images
 # Page thumbnail context menu: export selected pages as images.
@@ -5130,6 +5162,46 @@ cert-changed = The document changed. Reopen the signing dialog to review it.
 cert-encrypted = A password-protected PDF can’t be signed. Remove its password, then sign a copy.
 cert-about-field = Sign “{ $field }” in a copy of “{ $name }”.
 cert-time-privacy = The server receives a hash of the signature and, for an archive timestamp, a hash of the document. The PDF stays on this device.
+# Certificate picker, heading over certificates that can sign.
+cert-group-ready = Ready to sign
+# Badge and picker heading. Keep it short.
+cert-status-unmarked = Not marked for signing
+# Badge and picker heading. Keep it short.
+cert-status-cant-sign = Can’t sign
+# Badge. Keep it short.
+cert-status-future = Not yet valid
+# Badge. Keep it short.
+cert-status-blocked = Blocked
+# Badge: the certificate was issued for something else. Keep it short.
+cert-status-other-use = For other uses
+# Badge. Keep it short.
+cert-status-key = Unsupported key
+
+# Notice while the setting is off; an Open settings button follows.
+cert-unmarked-off = This certificate isn’t marked for document signing. You can allow it in Settings.
+# Notice while the setting is on.
+cert-unmarked-on = Allowed in Settings. Signatures made with this certificate may show as untrusted.
+# $date is the first day the certificate is valid.
+cert-future = This certificate isn’t valid until { $date }. Choose another certificate.
+cert-cant-sign = This certificate doesn’t allow digital signatures. Choose another certificate.
+cert-blocked = Your system or organization doesn’t allow signing with this certificate. Choose another certificate.
+cert-other-use = This certificate is for other uses, not document signing. Choose another certificate.
+cert-key-unsupported = This certificate’s key type or size isn’t supported. Choose another certificate.
+
+# $purposes is a list of the uses below, separated by “ · ”.
+cert-issued-for = Issued for: { $purposes }
+cert-use-sign-in = Sign-in
+cert-use-smart-card = Smart-card sign-in
+cert-use-email = Email
+cert-use-website = Websites
+cert-use-software = Software
+cert-use-timestamp = Timestamps
+cert-use-status = Certificate status
+
+# Above the PIN or password after the setting was turned on.
+cert-unlock-again = Unlock the certificate again to use the new setting.
+# The chosen file or token has no usable certificate and key pair.
+cert-none-found = No certificates with a private key found. Choose another file or token.
 
 ## Inspect existing digital signatures.
 # All apps, the heading over a document's digital signatures.
@@ -5292,13 +5364,13 @@ start-from-images = From images…
 all-tools = All tools…
 # A menu’s name, beside File, Edit and View.
 menu-tools = Tools
-# A heading in All tools and the Tools menu: merge, split, crop, number and the like.
+# A heading in All tools: merge, split, crop, number and the like.
 tools-organize = Organize
-# A heading in All tools and the Tools menu: file size, encryption, redaction, metadata, watermarks.
+# A heading in All tools: file size, encryption, redaction, metadata, watermarks.
 tools-protect = Optimize and protect
-# A heading in All tools and the Tools menu: from images, to Word, Excel, text, images, PDF/A and searchable PDF, and printing every tab.
+# A heading in All tools: conversion, export and batch printing.
 tools-convert = Convert and export
-# A heading in All tools and the Tools menu: properties, fonts, attachments, accessibility.
+# A heading in All tools: properties, fonts, attachments, accessibility.
 tools-inspect = Inspect
 # The start screen’s card when the browser app was opened to merge PDFs; the task- messages below it are the same for other tools.
 task-merge = Drop PDFs to merge
@@ -5849,6 +5921,12 @@ cert-cloud-wait-signing = Signing…
 cert-cloud-pin-needed = Enter your signing PIN to continue.
 
 settings-verification = Verification
+# Settings section heading for signing with certificates.
+settings-signing = Signing
+# Settings switch: allow certificates without a document-signing purpose.
+settings-non-doc-certs = Allow certificates not marked for signing
+# The description under that switch.
+settings-non-doc-certs-about = Includes sign-in and email certificates, such as those on company smart cards. Signatures made with them may show as untrusted.
 settings-cloud-add = Add provider…
 settings-cloud-empty = No cloud providers yet
 settings-cloud-about = Add a CSC v2 provider to sign with a remote certificate.

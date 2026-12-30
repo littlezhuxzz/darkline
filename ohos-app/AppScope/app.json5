@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.darkline.hmos",
     "vendor": "example",
-    "versionCode": 1090300,
-    "versionName": "1.9.3",
+    "versionCode": 1091000,
+    "versionName": "1.9.10",
     "icon": "$media:layered_image",
     "label": "$string:app_name",
     "multiAppMode": {

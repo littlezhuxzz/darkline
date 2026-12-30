@@ -67,15 +67,25 @@ pub fn kit(dark: bool) -> &'static Kit {
 }
 
 /// The kit a switch is built with: on in the primary button's colours (the theme colour's, when
-/// one is chosen), as a checked box is (`kit`), not the kit's accent, which is for selection and
-/// focus.
+/// one is chosen), as a checked box is (`kit`), except Black and white in dark appearance where
+/// the primary fill is near-white (`#DBDBDB`) and a dark knob (`#161616`) inverts under Rune's
+/// white knob depth sheen. There the neutral dark accent (`#8C8C8C`) with a white knob keeps
+/// 3.36:1 contrast against the knob, 4.62:1 against the dark card surface, and 3.38:1 against
+/// the recessed `layer_03` (`#3A3A3A`) unchecked track.
 pub fn switch_kit(dark: bool) -> &'static Kit {
     static KITS: Kits = kits();
     let srgb = rune::theme::blends_srgb();
-    KITS[crate::theme_color::chosen()][dark as usize][srgb as usize].get_or_init(|| {
+    let colour = crate::theme_color::chosen();
+    KITS[colour][dark as usize][srgb as usize].get_or_init(|| {
         let mut k = kit(dark).clone();
-        k.c.bg_accent = k.c.bg_icon_button_contrast;
-        k.c.knob_on = k.c.submit_fg;
+        if colour == 0 && dark {
+            // `kit(true)` already sets `bg_accent` to `MONO_ACCENT_DARK` (#8C8C8C).
+            k.c.layer_04 = k.c.layer_03;
+            k.c.knob_on = Color::WHITE;
+        } else {
+            k.c.bg_accent = k.c.bg_icon_button_contrast;
+            k.c.knob_on = k.c.submit_fg;
+        }
         k
     })
 }
@@ -1027,8 +1037,8 @@ fn tab_audio_button(mark: El, density: TabDensity, k: &Kit) -> El {
     }
 }
 
-/// The titlebar's ≡, the main menu: the app's, with or without a document (the toolbar's ⋯ is the
-/// document's). It carries the update's one dot.
+/// The titlebar's ≡ shows quick actions everywhere and the menu bar's sections off macOS.
+/// It carries the update's one dot. The toolbar's ⋯ is for the current document.
 fn menu_button(s: &App, k: &Kit) -> El {
     let button = IconButton::new(&ic::MENU)
         .variant(IconButtonVariant::GhostMuted)
@@ -1091,7 +1101,7 @@ fn tab_menu(s: &mut App, id: u64, p: PointerPress, _tx: &mut Tx) {
         .item_if(other, Item::new("compare", t::compare_with_current_tab()).icon(&ic::OUTLINE_PAIR))
         // A file on disk to show; the browser's are held in the page.
         .item_if(cfg!(feature = "fs") && !s.tabs[i].start, Item::new("reveal", reveal).icon(&ic::FOLDER));
-    #[cfg(feature = "agents")]
+    #[cfg(all(feature = "agents", not(feature = "mas")))]
     let rows = if let Some(c) = crate::commands::by_id("ask-opencode").filter(|_| crate::agents::handoff::for_tab(&s.tabs[i])) {
         rows.group().item(Item::new(c.id(), c.title()).icon(&ic::MCP))
     } else {
@@ -1915,6 +1925,7 @@ pub struct Details {
 /// works or what it's about goes, so it has no countdown line.
 pub fn error_pill(f: Failed, k: &Kit) -> El {
     let c = &k.c;
+    let ck = capsule_kit(k.dark);
     let mut words = col().shrink().min_w(0.0).py(5.0).gap(2.0).child(text(f.title).font(k.ty.small_medium).color(c.text_base).wrap_anywhere().min_w(0.0));
     if let Some(about) = f.about {
         words = words.child(text(about).font(k.ty.small).color(c.text_muted).wrap_anywhere().min_w(0.0));
@@ -1930,7 +1941,7 @@ pub fn error_pill(f: Failed, k: &Kit) -> El {
                 .control_size(ControlSize::Small)
                 .expanded(shown)
                 .on_press(toggle)
-                .build(k)
+                .build(ck)
                 .key(format!("{}-details", f.key)),
         );
     }
@@ -1950,13 +1961,13 @@ pub fn error_pill(f: Failed, k: &Kit) -> El {
         .child(words)
         .children(f.fix)
         .children(details)
-        .child(IconButton::new(&ic::XMARK_SMALL).variant(IconButtonVariant::GhostMuted).help(t::close()).on_press(f.close).build(k).key(format!("{}-close", f.key)));
+        .child(IconButton::new(&ic::XMARK_SMALL).variant(IconButtonVariant::GhostMuted).help(t::close()).on_press(f.close).build(ck).key(format!("{}-close", f.key)));
     row().w_full().px(16.0).justify_center().child(k.elevate(p, &k.elevation.floating))
 }
 
 /// An error pill's fix: its button.
 pub fn fix(key: &str, label: &str, then: fn(&mut App, &mut Tx), k: &Kit) -> El {
-    Button::new(label).variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(then).build(k).key(key.to_string())
+    Button::new(label).variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(then).build(capsule_kit(k.dark)).key(key.to_string())
 }
 
 /// Under the find bar, 8 below it: its 32 pt row, and the replace row's when that's open.
@@ -1998,6 +2009,7 @@ pub fn readonly_notice(s: &App, k: &Kit) -> Option<El> {
         return None;
     }
     let c = &k.c;
+    let ck = capsule_kit(k.dark);
     let words = t::format_read_only_notice(reader_core::FormatRegistry::global().display_name(doc.format()));
     let mut p = row()
         .key("readonly-notice")
@@ -2018,7 +2030,7 @@ pub fn readonly_notice(s: &App, k: &Kit) -> Option<El> {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(crate::export::convert_to_pdf)
-                .build(k)
+                .build(ck)
                 .key("readonly-convert"),
         );
     }
@@ -2031,7 +2043,7 @@ pub fn readonly_notice(s: &App, k: &Kit) -> Option<El> {
                     t.readonly_dismissed = true;
                 }
             })
-            .build(k)
+            .build(ck)
             .key("readonly-dismiss"),
     );
     Some(top_notice(s, p, k))
@@ -2044,6 +2056,7 @@ pub fn fullscreen_notice(s: &App, k: &Kit) -> Option<El> {
         return None;
     }
     let c = &k.c;
+    let ck = capsule_kit(k.dark);
     let p = row()
         .key("fullscreen-notice")
         .min_h(28.0)
@@ -2065,10 +2078,10 @@ pub fn fullscreen_notice(s: &App, k: &Kit) -> Option<El> {
                     crate::present::dismiss_fullscreen_notice(s);
                     crate::present::enter(s, tx);
                 })
-                .build(k)
+                .build(ck)
                 .key("fullscreen-notice-action"),
         )
-        .child(IconButton::new(&ic::XMARK_SMALL).variant(IconButtonVariant::GhostMuted).help(t::close()).on_press(crate::present::dismiss_fullscreen_notice).build(k).key("fullscreen-notice-close"));
+        .child(IconButton::new(&ic::XMARK_SMALL).variant(IconButtonVariant::GhostMuted).help(t::close()).on_press(crate::present::dismiss_fullscreen_notice).build(ck).key("fullscreen-notice-close"));
     Some(top_notice(s, p, k))
 }
 
@@ -4733,5 +4746,61 @@ pub(crate) mod tests {
         rt.update(|s, _| s.tab_layout.vertical = true);
         scale_frames(&mut rt, 3);
         assert!(rt.presented("tab-rail").is_some(), "vertical tab rail must mount cleanly");
+    }
+
+    #[test]
+    fn switch_kit_keeps_legible_contrast_and_bright_knob_across_all_theme_colours() {
+        for colour in 0..=crate::theme_color::ALL.len() {
+            crate::theme_color::with_test(colour, || {
+                for dark in [false, true] {
+                    let sk = switch_kit(dark);
+                    let on_track = sk.c.bg_accent;
+                    let off_track = sk.c.layer_04;
+                    let knob_on = sk.c.knob_on;
+
+                    // Checked knob must stay bright so Rune's white depth sheen (`depth_top`)
+                    // never creates an inverted white-to-dark metallic gradient.
+                    assert!(
+                        knob_on.luminance() >= 0.85,
+                        "colour {colour} dark={dark}: knob_on luminance {} must stay bright (got {})",
+                        knob_on.luminance(),
+                        knob_on.hex(),
+                    );
+
+                    // WCAG 1.4.11 non-text contrast (>= 3:1) between checked track and knob.
+                    let track_knob = on_track.contrast(knob_on);
+                    assert!(
+                        track_knob >= 3.0,
+                        "colour {colour} dark={dark}: ON track {} vs knob {} contrast {track_knob:.2} < 3.0",
+                        on_track.hex(),
+                        knob_on.hex(),
+                    );
+
+                    // Checked track must remain clearly distinguishable from the unchecked track
+                    // and from the Settings card surface (`layer_01`).
+                    assert_ne!(
+                        on_track.hex(),
+                        off_track.hex(),
+                        "colour {colour} dark={dark}: ON track must differ from OFF track",
+                    );
+                    if colour == 0 && dark {
+                        let on_vs_off = on_track.contrast(off_track);
+                        assert!(
+                            on_vs_off >= 3.0,
+                            "Black & white dark ON track {} vs OFF track {} contrast {on_vs_off:.2} < 3.0",
+                            on_track.hex(),
+                            off_track.hex(),
+                        );
+                        let track_card = on_track.contrast(sk.c.layer_01);
+                        assert!(
+                            track_card >= 3.0,
+                            "Black & white dark ON track {} vs card {} contrast {track_card:.2} < 3.0",
+                            on_track.hex(),
+                            sk.c.layer_01.hex(),
+                        );
+                    }
+                }
+            });
+        }
     }
 }

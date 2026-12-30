@@ -636,7 +636,7 @@ fn style_summary(style: &TextStyle) -> String {
 }
 
 /// The colours' English names, as agents give them (`agents::live`), in [`COLORS`]' order.
-#[cfg(feature = "agents")]
+#[cfg(all(feature = "agents", not(feature = "mas")))]
 pub(crate) const COLOR_NAMES: [&str; 6] = ["yellow", "green", "blue", "purple", "red", "black"];
 
 /// A mark in colour `i`, as the markup tools make it (an agent's look the same as the person's).
@@ -1091,7 +1091,7 @@ fn current_fill(s: &App) -> Option<usize> {
     (0..FILLS).min_by(|a, b| near(*a).total_cmp(&near(*b)))
 }
 
-fn delete_picked(s: &mut App) {
+pub(super) fn delete_picked(s: &mut App) {
     s.edit.mk.note_open = false;
     let (h, st) = (s.edit.mk.handling.take(), s.edit.mk.stretch.take());
     if h.is_some() || st.is_some() {
@@ -2365,7 +2365,7 @@ pub fn strip_button(k: &Kit, glyph: Option<&'static Icon>, label: &str, danger: 
 
 /// A strip of buttons floating over the pages, raised as a popover is.
 pub fn strip(key: &str, k: &Kit, items: Vec<El>) -> El {
-    let r = row().key(key.to_string()).min_h(36.0).padding(4.0).gaps(4.0, 2.0).center_y().flex_wrap().shrink().min_w(0.0).radius(10.0).fill(k.c.bg_base).border(1.0, k.c.border_base).hit().children(items);
+    let r = row().key(key.to_string()).min_h(36.0).padding(4.0).gaps(4.0, 2.0).center_y().flex_wrap().shrink().min_w(0.0).radius(18.0).fill(k.c.bg_base).border(1.0, k.c.border_base).hit().children(items);
     k.elevate(r, &k.elevation.floating)
 }
 
@@ -2645,15 +2645,46 @@ pub fn context_menu(s: &mut App, x: f32, y: f32, at: crate::own_menu::At) -> boo
     true
 }
 
-/// The picked annotation's menu (a right-click on it or its marker; the menu keys): its words
-/// (Add note, or Edit text where it has some), its colour, a text box's font and size, Delete.
+/// The note bubble and the Notes list remove the entire annotation too.
+fn removal_label(subtype: &str) -> &'static str {
+    match subtype {
+        "Highlight" => t::markup_remove_highlight(),
+        "Underline" => t::markup_remove_underline(),
+        "StrikeOut" => t::markup_remove_strike(),
+        "Squiggly" => t::markup_remove_squiggly(),
+        "Text" => t::markup_delete_note(),
+        "Ink" => t::markup_delete_drawing(),
+        "Square" | "Circle" | "Line" | "Polygon" | "PolyLine" => t::markup_delete_shape(),
+        "FreeText" => t::markup_delete_text_box(),
+        "Stamp" => t::mobile_stamps_delete(),
+        "Redact" => t::markup_remove_redaction(),
+        _ => t::markup_delete_annotation(),
+    }
+}
+
+pub(super) fn picked_removal_label(s: &App, a: &annots::PageAnnot) -> &'static str {
+    if a.markup.as_ref().is_some_and(|m| m.measure.is_some()) {
+        return t::markup_delete_measurement();
+    }
+    if let Some(ed) = s.tab().and_then(|t| t.edit.editor.as_ref()) {
+        if a.is_signature(&ed.doc) {
+            return t::sign_delete();
+        }
+        if a.subtype == "FreeText" && annots::is_callout(&ed.doc, a.annot) {
+            return t::markup_delete_callout();
+        }
+    }
+    removal_label(&a.subtype)
+}
+
+/// The picked annotation's menu, from a right-click on it or its marker, or the menu keys.
 pub fn open_menu(s: &mut App, at: crate::own_menu::At) {
     use crate::own_menu::{Item, Row, Rows};
     let Some((page, a)) = picked_annot(s) else { return };
+    let label = picked_removal_label(s, &a);
+    let remove = Item::new("delete", label).icon(&ic::TRASH).shortcut_of("delete-selected").danger();
     let Some(m) = a.markup else {
-        // Something without a shape here (a link's box, a field): only Delete.
-        let rows = Rows::new().item(Item::new("delete", t::pages_delete()).icon(&ic::TRASH).shortcut_of("delete-selected").danger()).done();
-        crate::own_menu::open(s, t::pages_delete(), rows, at, |s, _, _| delete_picked(s));
+        crate::own_menu::open(s, label, Rows::new().item(remove).done(), at, |s, _, _| delete_picked(s));
         return;
     };
     let light = matches!(m.shape, Shape::Highlight(_) | Shape::Note(_));
@@ -2663,7 +2694,7 @@ pub fn open_menu(s: &mut App, at: crate::own_menu::At) {
     let target = SampleTarget::Picked(tab_id, page, a.annot);
     let (mut rows, fonts) = if let Shape::FreeText { size, ref font, .. } = m.shape { text_rows(s, Some(page), size, font, now, Some(m.color)) } else { (Rows::new(), Vec::new()) };
     if words {
-        let label = if m.contents.is_some() || matches!(m.shape, Shape::Note(_)) { t::markup_edit_text() } else { t::add_note() };
+        let label = if m.contents.is_some() || matches!(m.shape, Shape::Note(_)) { t::markup_edit_note() } else { t::add_note() };
         rows = rows.item(Item::new("words", label).icon(&super::text_edit::ICON)).group();
     }
     if !matches!(m.shape, Shape::FreeText { .. }) {
@@ -2683,7 +2714,7 @@ pub fn open_menu(s: &mut App, at: crate::own_menu::At) {
         // To paste here or into another document (`text_box::copy`).
         rows = rows.group().item(Item::new("copy", t::copy()).icon(&ic::COPY).shortcut_of("copy-text-box"));
     }
-    let rows = rows.group().item(Item::new("delete", t::pages_delete()).icon(&ic::TRASH).shortcut_of("delete-selected").danger()).done();
+    let rows = rows.group().item(remove).done();
     crate::own_menu::open(s, t::colour(), rows, at, move |s, picked, tx| match picked {
         "words" => open_note(s),
         "copy" => super::text_box::copy(s, tx),
@@ -2709,7 +2740,9 @@ pub fn typing_menu(s: &mut App, at: crate::own_menu::At) {
     let Some(o) = &s.edit.tb.open else { return };
     let tab_id = o.tab;
     let (rows, fonts) = text_rows(s, Some(o.page), o.size, &o.font, current_color(s), Some(o.color));
-    let rows = rows.group().item(Item::new("delete", t::pages_delete()).icon(&ic::TRASH).danger()).done();
+    let callout = o.annot.zip(s.tab().and_then(|t| t.edit.editor.as_ref())).is_some_and(|(r, ed)| annots::is_callout(&ed.doc, r));
+    let label = if callout { t::markup_delete_callout() } else { t::markup_delete_text_box() };
+    let rows = rows.group().item(Item::new("delete", label).icon(&ic::TRASH).danger()).done();
     crate::own_menu::open(s, t::markup_text_box(), rows, at, move |s, picked, _| {
         if picked == "delete" {
             super::text_box::discard(s);
@@ -2755,10 +2788,11 @@ pub fn menu_from_keys(s: &mut App) {
 /// Drawing's, Format painter's, style eyedropper's or redaction's pill at the foot of the pages.
 pub fn pill(s: &App, k: &Kit) -> Option<El> {
     let mk = &s.edit.mk;
+    let ck = crate::chrome::capsule_kit(k.dark);
     let tool_b = |t_: Tool, glyph: &'static Icon, label: &'static str| {
-        strip_button(k, Some(glyph), label, false).pressed(mk.tool == t_).on_press(move |s: &mut App| set_tool(s, t_)).build(k).key(format!("pill-{label}")).preserve_focus_on_press(true)
+        strip_button(ck, Some(glyph), label, false).pressed(mk.tool == t_).on_press(move |s: &mut App| set_tool(s, t_)).build(ck).key(format!("pill-{label}")).preserve_focus_on_press(true)
     };
-    let done = Button::new(t::done()).variant(ButtonVariant::Submit).control_size(ControlSize::Large).on_press(|s: &mut App| set_tool(s, Tool::Select)).build(k).key("pill-done").preserve_focus_on_press(true);
+    let done = Button::new(t::done()).variant(ButtonVariant::Submit).control_size(ControlSize::Large).on_press(|s: &mut App| set_tool(s, Tool::Select)).build(ck).key("pill-done").preserve_focus_on_press(true);
     let items = if mk.tool == Tool::SampleStyle {
         let info = match mk.sample_hover.as_ref().filter(|(tab_id, _, _)| s.tab().is_some_and(|t| t.id == *tab_id)) {
             Some((_, _, span)) => {
@@ -2782,11 +2816,9 @@ pub fn pill(s: &App, k: &Kit) -> Option<El> {
                 .child(rune::icon(&EYEDROPPER, 16.0).color(k.c.icon_base))
                 .child(text(t::markup_sample_prompt()).font(k.ty.ui).color(k.c.text_muted)),
         };
-        let ck = crate::chrome::capsule_kit(k.dark);
         let finish = Button::new(t::done()).variant(ButtonVariant::Submit).control_size(ControlSize::Large).on_press(cancel_sample).build(ck).key("pill-done").preserve_focus_on_press(true);
         vec![info, el().w(4.0), finish]
     } else if mk.tool == Tool::FormatPainter {
-        let ck = crate::chrome::capsule_kit(k.dark);
         let finish = Button::new(t::done()).variant(ButtonVariant::Submit).control_size(ControlSize::Large).on_press(|s: &mut App| set_tool(s, Tool::Select)).build(ck).key("pill-done").preserve_focus_on_press(true);
         match &mk.painter {
             Some(style) => {
@@ -2861,25 +2893,25 @@ pub fn pill(s: &App, k: &Kit) -> Option<El> {
             tool_b(Tool::Arrow, &ic::ARROW_UP_RIGHT, t::markup_arrow()),
             tool_b(Tool::Line, &LINE, t::markup_line()),
             strip_rule(k),
-            colours(s, k, true).build(k, &mut Vec::new()),
+            colours(s, ck, true).build(k, &mut Vec::new()),
         ];
         // Only rectangles and ellipses are filled: Fill shows with them.
         if matches!(mk.tool, Tool::Rect | Tool::Ellipse) {
-            items.push(fills(s, k).build(k, &mut Vec::new()));
+            items.push(fills(s, ck).build(k, &mut Vec::new()));
         }
         items.extend([
             strip_rule(k),
-            strip_button(k, Some(&UNDO), t::undo(), false).shortcut(crate::keymap::label("undo")).on_press(super::undo).build(k).key("pill-undo").preserve_focus_on_press(true),
+            strip_button(ck, Some(&UNDO), t::undo(), false).shortcut(crate::keymap::label("undo")).on_press(super::undo).build(ck).key("pill-undo").preserve_focus_on_press(true),
             el().w(4.0),
             done,
         ]);
         items
     } else {
         let redact = mk.tool == Tool::Redact;
-        let controls = super::redact::controls(s, k, redact)?;
+        let controls = super::redact::controls(s, ck, redact)?;
         vec![controls].into_iter().chain(redact.then_some(done)).collect()
     };
-    Some(row().key("pill-bar").pin(Some(crate::chrome::INSET), None, Some(crate::chrome::INSET), Some(20.0)).justify_center().child(strip("markup-pill", k, items).min_h(44.0).radius(22.0).px(6.0)))
+    Some(row().key("pill-bar").pin(Some(crate::chrome::INSET), None, Some(crate::chrome::INSET), Some(20.0)).justify_center().child(strip("markup-pill", k, items).min_h(44.0).radius(22.0).padding(8.0)))
 }
 
 /// Format painter's last failure (a blocked or uneditable target), in a dismissible error pill so
@@ -3020,6 +3052,7 @@ pub fn layers(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 el().key(format!("note-colour-{i}")).role("button").label(COLORS[i].0.text()).help(COLORS[i].0.text()).focusable(true).press_on_return().focus_selected(i == current).padding(2.0).radius(10.0).border(2.0, ring).child(swatch(color(i, true), 14.0, k)).on_press(move |s: &mut App| pick_color(s, i))
             }))
         });
+        let remove = picked.as_ref().map_or_else(t::markup_delete_annotation, |(_, a)| picked_removal_label(s, a));
         let actions = row()
             .w_full()
             .pt(8.0)
@@ -3027,7 +3060,7 @@ pub fn layers(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .center_y()
             .children(swatches)
             .child(el().grow(1.0))
-            .child(IconButton::new(&ic::TRASH).variant(IconButtonVariant::GhostMuted).help(t::markup_delete_note()).on_press(delete_picked).build(k).key("note-delete"))
+            .child(IconButton::new(&ic::TRASH).variant(IconButtonVariant::GhostMuted).help(remove).on_press(delete_picked).build(k).key("note-delete"))
             .child(Button::new(t::done()).variant(ButtonVariant::Submit).control_size(ControlSize::Regular).on_press(close_note).build(k).key("note-done"));
         // A comment's bubble opens under its line, so its words stay in sight; a note's beside it.
         let on_words = picked.as_ref().and_then(|(_, a)| a.markup.as_ref()).is_some_and(|m| matches!(m.shape, Shape::Highlight(_) | Shape::Underline(_) | Shape::StrikeOut(_)));
@@ -5195,6 +5228,207 @@ mod text_mark_tests {
         let want = line_rects(&tp, start..target);
         assert_eq!(want.len(), 2);
         assert!(same_lines(mark_lines(&b.markup_of(r)).unwrap(), &want), "got {:?}, want {want:?}", mark_lines(&b.markup_of(r)));
+    }
+
+    #[test]
+    fn floating_pills_have_concentric_capsule_corners() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn check_concentric(rt: &rune::Runtime<App>, pill_key: &str, button_keys: &[String], edge_keys: Option<(&str, &str)>, label: &str) {
+            let els = rt.elements();
+            let pill = els
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(pill_key))
+                .unwrap_or_else(|| panic!("{label}: missing container {pill_key:?}"));
+            let outer_h = pill.rect[3];
+            assert!(
+                (pill.radius - outer_h / 2.0).abs() <= 0.5,
+                "{label}: {pill_key} outer radius {} must be half its height {outer_h} (rect={:?})",
+                pill.radius,
+                pill.rect,
+            );
+            for key in button_keys {
+                let btn = els
+                    .iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(key.as_str()))
+                    .unwrap_or_else(|| panic!("{label}: missing button {key:?} inside {pill_key:?}"));
+                let inner_h = btn.rect[3];
+                let expected_r = inner_h / 2.0;
+                let top_inset = btn.rect[1] - pill.rect[1];
+                let bottom_inset = (pill.rect[1] + pill.rect[3]) - (btn.rect[1] + btn.rect[3]);
+                let want_inset = pill.radius - btn.radius;
+                assert!(
+                    btn.radius >= expected_r - 0.5
+                        && (top_inset - want_inset).abs() <= 0.5
+                        && (bottom_inset - want_inset).abs() <= 0.5,
+                    "{label}: button {key:?} (h={inner_h}, r={}, rect={:?}) not concentric with {pill_key:?} (h={outer_h}, r={}, rect={:?}, T={top_inset}, B={bottom_inset}, want={want_inset})",
+                    btn.radius,
+                    btn.rect,
+                    pill.radius,
+                    pill.rect,
+                );
+            }
+            if let Some((first_key, last_key)) = edge_keys {
+                let first = els.iter().find(|e| !e.exiting && e.key.as_deref() == Some(first_key)).unwrap();
+                let last = els.iter().find(|e| !e.exiting && e.key.as_deref() == Some(last_key)).unwrap();
+                let left_inset = first.rect[0] - pill.rect[0];
+                let right_inset = (pill.rect[0] + pill.rect[2]) - (last.rect[0] + last.rect[2]);
+                let want_left = pill.radius - first.radius;
+                let want_right = pill.radius - last.radius;
+                assert!(
+                    (left_inset - want_left).abs() <= 0.5 && (right_inset - want_right).abs() <= 0.5,
+                    "{label}: {pill_key:?} edge insets (L={left_inset}, R={right_inset}) must match R_outer - R_inner (want L={want_left}, R={want_right})",
+                );
+            }
+        }
+
+        crate::init_headless_process();
+        crate::config::with_test("version = 1\n", || {
+            for &(dark, theme_idx) in &[(false, 0usize), (true, 0usize), (true, 1usize)] {
+                crate::theme_color::with_test(theme_idx, || {
+                    let dir = TempDir(std::env::temp_dir().join(format!("reader-markup-pill-radii-{dark}-{theme_idx}-{}", std::process::id())));
+                    std::fs::create_dir_all(&dir.0).unwrap();
+                    let path = dir.0.join("page.pdf");
+                    std::fs::write(&path, text_pdf(0)).unwrap();
+                    let mut rt = crate::build_headless_app((1180.0, 1000.0)).headless_runtime((1180.0, 1000.0), rune::Env::new(dark, 1.0));
+                    rt.update(|s, _| {
+                        s.bench = true;
+                        s.tabs.clear();
+                        s.open_path(path);
+                        set_tool(s, Tool::Select);
+                    });
+                    let settle = |rt: &mut rune::Runtime<App>| {
+                        rt.invalidate();
+                        for _ in 0..3 {
+                            rt.frame(1.0 / 60.0);
+                        }
+                    };
+                    settle(&mut rt);
+                    let tag = format!("dark={dark} theme={theme_idx}");
+
+                    // Draw mode (Pen active): every tool button, colour trigger, undo, and Done.
+                    rt.update(|s, _| set_tool(s, Tool::Ink));
+                    settle(&mut rt);
+                    let draw_keys = vec![
+                        format!("pill-{}", t::pen()),
+                        format!("pill-{}", t::markup_rectangle()),
+                        format!("pill-{}", t::markup_ellipse()),
+                        format!("pill-{}", t::markup_arrow()),
+                        format!("pill-{}", t::markup_line()),
+                        "pill-colours-button".into(),
+                        "pill-undo".into(),
+                        "pill-done".into(),
+                    ];
+                    check_concentric(&rt, "markup-pill", &draw_keys, Some((draw_keys[0].as_str(), "pill-done")), &format!("{tag} Draw(Ink)"));
+
+                    // Shape mode (Rectangle active): adds Fill trigger.
+                    rt.update(|s, _| set_tool(s, Tool::Rect));
+                    settle(&mut rt);
+                    let mut rect_keys = draw_keys.clone();
+                    rect_keys.push("pill-fills-button".into());
+                    check_concentric(&rt, "markup-pill", &rect_keys, Some((draw_keys[0].as_str(), "pill-done")), &format!("{tag} Draw(Rect)"));
+
+                    // Redact mode with a mark + search hits: wait deterministically for search hits
+                    // so redact-hit and redact-all are always checked, then close search cleanly.
+                    rt.update(|s, _| {
+                        set_tool(s, Tool::Redact);
+                        crate::edit::redact::add(s, 0, [72.0, 72.0, 180.0, 100.0]);
+                        s.start_search("Alpha".into());
+                    });
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    loop {
+                        rt.update(|s, tx| {
+                            let _ = crate::app::poll(s, 0.0, tx);
+                        });
+                        rt.frame(1.0 / 60.0);
+                        let ready = rt.state.tab().is_some_and(|t| t.search.done && t.search.current.is_some());
+                        if ready || std::time::Instant::now() >= deadline {
+                            assert!(ready, "{tag}: search for 'Alpha' did not resolve within 5s");
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    settle(&mut rt);
+                    let redact_keys = vec![
+                        "redact-hit".into(),
+                        "redact-all".into(),
+                        "redact-clear".into(),
+                        "redact-apply".into(),
+                        "pill-done".into(),
+                    ];
+                    check_concentric(&rt, "markup-pill", &redact_keys, None, &format!("{tag} Redact"));
+                    rt.update(|s, _| {
+                        s.edit.rd = Default::default();
+                        crate::commands::close_search(s);
+                    });
+
+                    // Format Painter with picked style and Sample Style.
+                    rt.update(|s, _| {
+                        set_tool(s, Tool::FormatPainter);
+                        s.edit.mk.painter = Some(TextStyle { font: None, size: 12.0, color: Some([0.1, 0.2, 0.3]), bold: false, italic: false });
+                    });
+                    settle(&mut rt);
+                    check_concentric(&rt, "markup-pill", &["pill-pick-style".into(), "pill-done".into()], None, &format!("{tag} FormatPainter"));
+
+                    rt.update(|s, _| start_sample_style(s, SampleTarget::NewTextBox));
+                    settle(&mut rt);
+                    check_concentric(&rt, "markup-pill", &["pill-done".into()], None, &format!("{tag} SampleStyle"));
+
+                    // Measure mode floating pill.
+                    rt.update(|s, _| {
+                        set_tool(s, Tool::Select);
+                        crate::edit::measure::open(s);
+                    });
+                    settle(&mut rt);
+                    check_concentric(
+                        &rt,
+                        "measure-pill",
+                        &["measure-tool-length".into(), "measure-scale".into(), "measure-undo".into(), "measure-done".into()],
+                        Some(("measure-tool-length", "measure-done")),
+                        &format!("{tag} Measure"),
+                    );
+                    rt.update(|s, _| crate::edit::measure::close(s));
+
+                    // Floating error pill & top notice pills (28 pt capsules) + pages selection strip (36 pt capsule).
+                    rt.update(|s, _| {
+                        s.edit.mk.painter_error = Some("Sample failure".into());
+                        s.sidebar = true;
+                        if let Some(tab) = s.tab_mut() {
+                            tab.edit.signed = true;
+                            tab.edit.signed_dismissed = false;
+                            tab.edit.selected.insert(0);
+                        }
+                    });
+                    settle(&mut rt);
+                    check_concentric(
+                        &rt,
+                        "format-painter-error",
+                        &["format-painter-error-close".into()],
+                        None,
+                        &format!("{tag} error_pill"),
+                    );
+                    check_concentric(
+                        &rt,
+                        "signed-notice",
+                        &["signed-close".into()],
+                        None,
+                        &format!("{tag} signed_notice"),
+                    );
+                    check_concentric(
+                        &rt,
+                        "pages-strip",
+                        &["pages-rotate-right".into(), "pages-more".into()],
+                        None,
+                        &format!("{tag} pages_strip"),
+                    );
+                });
+            }
+        });
     }
 }
 

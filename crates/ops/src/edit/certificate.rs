@@ -8,7 +8,8 @@ use crate::pdf::{Dict, Obj, Ref, durable};
 use crate::util::{encode_text, invalid};
 use reader_core::{Error, ErrorKind, Result};
 pub use reader_sign::{
-    Algorithm, CertificateInfo, Identity, NoIdentities, Source, TimestampServer, Token, Trust, Verification, create_local, csc, eutl, tokens,
+    Algorithm, Candidate, CertificateInfo, CertPurpose, Identity, IneligibleCertificate, IneligibleReason, NoIdentities, Source,
+    TimestampServer, Token, Trust, UsagePolicy, Verification, create_local, csc, eutl, tokens,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -617,7 +618,7 @@ pub fn sign_copy(mut doc: EditDoc, path: &Path, options: Options<'_>) -> Result<
         Ok((name, end))
     })();
     if result.is_err() && !direct {
-        let _ = std::fs::remove_file(tmp);
+        durable::remove_temp(&tmp);
     }
     result
 }

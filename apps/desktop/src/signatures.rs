@@ -270,6 +270,14 @@ pub(crate) fn eutl_enabled() -> bool {
     config::switch("signatures.eutl").unwrap_or(false)
 }
 
+pub(crate) fn allow_non_document_certs() -> bool {
+    config::switch("signatures.allow-non-document-certs").unwrap_or(false)
+}
+
+pub(crate) fn set_allow_non_document_certs(on: bool) {
+    config::set("signatures.allow-non-document-certs", on.then_some(toml_edit::Value::from(true)));
+}
+
 pub(crate) fn eutl_status(s: &App) -> EutlStatus {
     let enabled = eutl_enabled();
     let busy = s.signatures.eutl.job.is_some();
@@ -434,6 +442,7 @@ pub(crate) fn preset_name(preset: &ProviderPreset) -> String {
 // Use exactly the same CA limits and HTTPS discovery in Settings and when signing.
 pub(crate) fn discover_provider(raw: String, ca: Option<PathBuf>) -> Result<(CscClient, CscConfig, ServiceInfo), CscError> {
     let mut config = CscConfig::new(raw);
+    let _ca_scope = ca.as_deref().map(crate::files::acquire_scope);
     if let Some(path) = ca {
         const MAX_CA_BYTES: u64 = 256 * 1024;
         let file = std::fs::File::open(&path).map_err(|_| CscError::new(CscErrorKind::Protocol, ""))?;
