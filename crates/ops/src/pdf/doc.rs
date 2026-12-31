@@ -323,6 +323,7 @@ enum Prepared<'a> {
     Plain(Obj),
     Stream(Dict, StreamBuf<'a>, Option<u16>),
     Missing,
+    Unreadable,
 }
 
 #[derive(Default)]
@@ -1170,10 +1171,10 @@ impl EditDoc {
         match res {
             Ok(true) => {}
             Ok(false) => {
-                let _ = std::fs::remove_file(&tmp);
+                super::durable::remove_temp(&tmp);
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
+                super::durable::remove_temp(&tmp);
                 // The writer's own errors don't name the file.
                 let shown = path.display().to_string();
                 return Err(if e.message.contains(&shown) { e } else { Error::new(e.kind, format!("{shown}: {}", e.message)) });
@@ -1468,6 +1469,12 @@ impl EditDoc {
         Ok(())
     }
 
+    /// Whether `r` names an object with an active entry in its source's cross-reference table
+    /// (as opposed to an undefined or free reference that ISO 32000-1 §7.3.10 treats as null).
+    pub(crate) fn is_unreadable_source_obj(&self, r: Ref) -> bool {
+        r.src != Ref::NEW && self.sources.get(r.src as usize).is_some_and(|s| s.has_entry(r.num, r.gn))
+    }
+
     fn write_full(&self, w: impl Write, o: &SaveOptions, report: &mut SaveReport) -> Result<u64> {
         if report.signatures > 0 && self.input_signatures().signed {
             let mut copy = self.clone();
@@ -1555,7 +1562,9 @@ impl EditDoc {
             let items = batch.iter();
             let prepared: Vec<Prepared> = items
                 .map(|&r| {
-                    let Some(obj) = fetch(r) else { return Prepared::Missing };
+                    let Some(obj) = fetch(r) else {
+                        return if self.is_unreadable_source_obj(r) { Prepared::Unreadable } else { Prepared::Missing };
+                    };
                     match obj {
                         Obj::Stream(s) => {
                             let mut d = s.dict;
@@ -1591,6 +1600,12 @@ impl EditDoc {
                 let num = m.map[&r];
                 written += 1;
                 match p {
+                    Prepared::Unreadable => {
+                        return Err(Error::new(
+                            ErrorKind::InvalidPdf,
+                            format!("object {} {} R is in the file but couldn't be read; refusing to write a copy that drops it", r.num, r.gn),
+                        ));
+                    }
                     Prepared::Missing => wr.object(num, 0, b"null".to_vec(), true).map_err(io)?,
                     Prepared::Plain(obj) => {
                         let mut b = Vec::with_capacity(64);
@@ -2209,6 +2224,12 @@ fn emit_lin_object(
     recompressed: &std::sync::atomic::AtomicUsize,
 ) -> Result<()> {
     let Some(obj) = fetch(r) else {
+        if doc.is_unreadable_source_obj(r) {
+            return Err(Error::new(
+                ErrorKind::InvalidPdf,
+                format!("object {} {} R is in the file but couldn't be read; refusing to write a copy that drops it", r.num, r.gn),
+            ));
+        }
         buf.extend_from_slice(format!("{num} 0 obj\nnull\nendobj\n").as_bytes());
         return Ok(());
     };

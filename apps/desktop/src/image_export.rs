@@ -1,4 +1,4 @@
-//! File ▸ Export ▸ Images… and Embedded images…: save pages as PNG, JPEG or WebP, or save
+//! File ▸ Export ▸ Pages as images… and Embedded images…: save pages as PNG, JPEG or WebP, or save
 //! the images embedded in them; one image saves to a file, many to a folder (desktop) or as
 //! one ZIP (the browser). Work runs in the background with live progress and a CancelToken.
 
@@ -208,7 +208,7 @@ fn file_target_folder(_target: &crate::files::Target) -> Option<PathBuf> {
     None
 }
 
-/// File ▸ Export ▸ Images…: the pages dialog.
+/// File ▸ Export ▸ Pages as images…: the pages dialog.
 pub fn open_pages(s: &mut App) {
     if s.tab().is_none_or(|t| t.doc.is_none()) || s.image_export.running.is_some() {
         return;
@@ -961,7 +961,7 @@ pub fn layers(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .key("img-export-range");
         body = body.child(input);
         if let Some(e) = range_bad(s, st) {
-            body = body.child(text(e).font(k.ty.small).color(k.c.text_muted).wrap().w_full());
+            body = body.child(text(e).font(k.ty.small).color(k.c.text_muted).wrap().w_full().role("alert"));
         }
     }
     match mode {
@@ -1089,11 +1089,14 @@ pub fn layers(s: &App, k: &Kit, layer: &mut Vec<El>) {
     } else {
         t::img_export_btn_many(total as u64)
     };
-    let primary = crate::chrome::busy_button(&label, busy, ButtonVariant::Submit, k)
+    let mut primary = crate::chrome::busy_button(&label, busy, ButtonVariant::Submit, k)
         .shortcut("↩")
         .on_press(choose)
         .build(k)
         .key("img-export-ok");
+    if busy {
+        primary = primary.live_region(rune::LiveRegion::Polite);
+    }
     let show_primary = match mode {
         Mode::Pages => true,
         Mode::Embedded => !empty_embed && !st.counting && st.count.is_some(),
@@ -1151,6 +1154,7 @@ pub fn pill(s: &App, k: &Kit) -> Option<El> {
                 .min_w(0.0)
                 .py(5.0),
         );
+    let ck = crate::chrome::capsule_kit(k.dark);
     if crate::files::SUPPORTS_FOLDERS && folder.is_some() {
         p = p.child(
             Button::new(t::img_export_show_folder())
@@ -1161,7 +1165,7 @@ pub fn pill(s: &App, k: &Kit) -> Option<El> {
                         crate::files::open_folder_in_shell(dir);
                     }
                 })
-                .build(k)
+                .build(ck)
                 .key("img-export-show-folder"),
         );
     }
@@ -1171,7 +1175,7 @@ pub fn pill(s: &App, k: &Kit) -> Option<El> {
                 .variant(IconButtonVariant::GhostMuted)
                 .help(t::close())
                 .on_press(dismiss_done)
-                .build(k)
+                .build(ck)
                 .key("img-export-done-close"),
         )
         .child(timer.line("img-export-done-time", 320.0, 14.0, k))

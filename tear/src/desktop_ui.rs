@@ -882,7 +882,7 @@ fn owner(dir: PathBuf, bug: Option<String>, rx: Receiver<Cmd>, ready: Sender<Res
     // Settings are the process's, read once: every trial starts from the defaults it checks
     // (another suite may have switched these in this process), before building the app and its
     // first frame.
-    for key in [reader_desktop::edit::autosave::SETTING, reader_desktop::ocr::AUTO_SETTING, "recent-files", "reopen-documents", "tool-palette", "toolbar.large-icons"] {
+    for key in [reader_desktop::edit::autosave::SETTING, reader_desktop::ocr::AUTO_SETTING, "recent-files", "reopen-documents", "tool-palette", "toolbar.large-icons", "signatures.allow-non-document-certs"] {
         reader_desktop::config::set(key, None::<bool>);
     }
     for key in ["synctex.editor", "synctex.editor-program", "synctex.editor-args"] {
@@ -892,7 +892,12 @@ fn owner(dir: PathBuf, bug: Option<String>, rx: Receiver<Cmd>, ready: Sender<Res
     reader_desktop::keymap::reset_all();
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let app = invariants::build_app(bug.as_deref());
-        let mut rt = app.headless_runtime(WINDOW, Env::new(false, 1.0));
+        let scale = std::env::var("READER_TEAR_SCALE")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|&s| s.is_finite() && (1.0..=4.0).contains(&s))
+            .unwrap_or(1.0);
+        let mut rt = app.headless_runtime(WINDOW, Env::new(false, scale));
         rt.frame(FRAME);
         rt
     }));
@@ -3801,6 +3806,7 @@ impl Test for SplitClip {
     }
 }
 
+mod a11y;
 mod appearance;
 mod autosave;
 mod direct_editing;
@@ -3809,8 +3815,10 @@ mod invariants;
 mod launch_prefs;
 mod linux_touchpad_scroll;
 mod markup_ux;
+mod context_menus;
 mod markups_list;
 mod memory_trim;
+mod menus;
 mod ocr_page;
 mod ocr_parity;
 mod outline_and_arrows;
@@ -3824,6 +3832,8 @@ mod scripted_tabs;
 mod shortcut_scopes;
 mod signatures;
 pub mod synctex;
+mod fit_width;
+mod fitr_dest;
 mod text_scale;
 mod tile_cache;
 mod tool_palette;
@@ -3832,5 +3842,5 @@ mod handoff;
 mod wheel_glide;
 
 pub fn tests() -> Vec<Box<dyn ErasedTest>> {
-    vec![Box::new(DesktopUi), Box::new(direct_editing::DirectEditing), Box::new(ocr_page::OcrPage), Box::new(ocr_parity::OcrParity), Box::new(print_orientation::Printing), Box::new(page_output::Output), Box::new(page_frames::PageFrames), Box::new(present_frame::PresentFrame), Box::new(present_frame::PresentCycle), Box::new(signatures::Signatures), Box::new(TabSwitch), Box::new(ReadingFonts), Box::new(TilePreservation), Box::new(SplitClip), Box::new(tile_cache::TileCacheConvergence), Box::new(image_paste::ImagePaste), Box::new(launch_prefs::LaunchPrefs), Box::new(outline_picks::OutlinePicks), Box::new(pages_ui::PagesUi), Box::new(wheel_glide::WheelGlide), Box::new(linux_touchpad_scroll::LinuxTouchpadScroll), Box::new(autosave::AutoSave), Box::new(markup_ux::MarkupUx), Box::new(markups_list::MarkupsList), Box::new(memory_trim::MemoryTrim), Box::new(scripted_tabs::ScriptedTabs), Box::new(shortcut_scopes::ShortcutScopes), Box::new(synctex::SyncTex), Box::new(text_scale::TextScale), Box::new(tool_palette::ToolPaletteUi), Box::new(tools_surface::ToolsSurface), Box::new(handoff::Handoff)]
+    vec![Box::new(DesktopUi), Box::new(menus::Menus), Box::new(direct_editing::DirectEditing), Box::new(ocr_page::OcrPage), Box::new(ocr_parity::OcrParity), Box::new(print_orientation::Printing), Box::new(page_output::Output), Box::new(page_frames::PageFrames), Box::new(present_frame::PresentFrame), Box::new(present_frame::PresentCycle), Box::new(signatures::Signatures), Box::new(TabSwitch), Box::new(ReadingFonts), Box::new(TilePreservation), Box::new(SplitClip), Box::new(tile_cache::TileCacheConvergence), Box::new(image_paste::ImagePaste), Box::new(launch_prefs::LaunchPrefs), Box::new(outline_picks::OutlinePicks), Box::new(pages_ui::PagesUi), Box::new(wheel_glide::WheelGlide), Box::new(linux_touchpad_scroll::LinuxTouchpadScroll), Box::new(autosave::AutoSave), Box::new(markup_ux::MarkupUx), Box::new(context_menus::ContextMenus), Box::new(markups_list::MarkupsList), Box::new(memory_trim::MemoryTrim), Box::new(scripted_tabs::ScriptedTabs), Box::new(shortcut_scopes::ShortcutScopes), Box::new(synctex::SyncTex), Box::new(fit_width::FitWidth), Box::new(fitr_dest::FitRDest), Box::new(text_scale::TextScale), Box::new(a11y::A11y), Box::new(tool_palette::ToolPaletteUi), Box::new(tools_surface::ToolsSurface), Box::new(handoff::Handoff)]
 }

@@ -53,6 +53,19 @@
     <category>Viewer</category>
   </categories>
   <releases>
+    <release version="1.9.16" date="2026-12-31"/>
+    <release version="1.9.15" date="2026-12-31"/>
+    <release version="1.9.14" date="2026-12-30"/>
+    <release version="1.9.13" date="2026-12-30"/>
+    <release version="1.9.12" date="2026-12-30"/>
+    <release version="1.9.11" date="2026-12-30"/>
+    <release version="1.9.10" date="2026-12-30"/>
+    <release version="1.9.9" date="2026-12-29"/>
+    <release version="1.9.8" date="2026-12-29"/>
+    <release version="1.9.7" date="2026-12-29"/>
+    <release version="1.9.6" date="2026-12-29"/>
+    <release version="1.9.5" date="2026-12-29"/>
+    <release version="1.9.4" date="2026-12-29"/>
     <release version="1.9.3" date="2026-12-29"/>
     <release version="1.9.2" date="2026-12-29"/>
     <release version="1.9.1" date="2026-12-29"/>

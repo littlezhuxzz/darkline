@@ -100,6 +100,7 @@ pub struct Tab {
     pub doc: Option<Document>,
     #[cfg(feature = "fs")]
     pub(crate) inbox: Option<std::sync::Arc<crate::files::watch::Inbox>>,
+    pub(crate) _scope: crate::files::ScopeGuard,
     pub error: Option<String>,
     /// `error` in words (`chrome::Failure`), and whether its Details are open.
     pub failure: Option<crate::chrome::Failure>,
@@ -155,6 +156,7 @@ impl Tab {
 
     pub fn new_themed(id: u64, path: PathBuf, theme: PageTheme) -> Self {
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+        let scope = crate::files::acquire_scope(&path);
         Self {
             id,
             path,
@@ -164,6 +166,7 @@ impl Tab {
             doc: None,
             #[cfg(feature = "fs")]
             inbox: None,
+            _scope: scope,
             error: None,
             failure: None,
             details: false,
@@ -325,13 +328,26 @@ mod tests {
         sizes[24] = Size::new(99.0, 130.0);
         v.relay(Arc::new(sizes.clone()), |p| p, VP, SCALE);
         let r = shown(&v, 24);
+        assert!((v.zoom() - (VP[0] - 2.0 * GAP) / 99.0).abs() < 0.02, "{}", v.zoom());
+        assert!((r.width() - (VP[0] - 2.0 * GAP)).abs() < 2.0 && (r.y0 - GAP).abs() < 1.0 && centred(&v, 24), "{r:?}");
+        sizes[24] = full;
+        v.relay(Arc::new(sizes.clone()), |p| p, VP, SCALE);
+        let r = shown(&v, 24);
+        assert!((v.zoom() - (VP[0] - 2.0 * GAP) / 2382.0).abs() < 0.01, "{}", v.zoom());
+        assert!((r.y0 - GAP).abs() < 1.0 && centred(&v, 24) && r.x0 >= 0.0, "{r:?}");
+
+        // Under Fit::Page, the same small crop fits whole inside the viewport height.
+        v.fit = Fit::Page;
+        sizes[24] = Size::new(99.0, 130.0);
+        v.relay(Arc::new(sizes.clone()), |p| p, VP, SCALE);
+        let r = shown(&v, 24);
         assert!((v.zoom() - (VP[1] - 2.0 * GAP) / 130.0).abs() < 0.02, "{}", v.zoom());
         assert!(r.y0 >= 0.0 && r.y1 <= VP[1] && r.height() > VP[1] * 0.9 && centred(&v, 24), "{r:?}");
         sizes[24] = full;
         v.relay(Arc::new(sizes), |p| p, VP, SCALE);
         let r = shown(&v, 24);
-        assert!((v.zoom() - (VP[0] - 2.0 * GAP) / 2382.0).abs() < 0.01, "{}", v.zoom());
-        assert!((r.y0 - GAP).abs() < 1.0 && centred(&v, 24) && r.x0 >= 0.0, "{r:?}");
+        assert!((v.zoom() - ((VP[0] - 2.0 * GAP) / 2382.0).min((VP[1] - 2.0 * GAP) / 1488.0)).abs() < 0.01, "{}", v.zoom());
+        assert!(r.y0 >= 0.0 && r.y1 <= VP[1] && centred(&v, 24), "{r:?}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! File ▸ Export ▸ Text…, Markdown…, Word… and Excel…: a small sheet (pages and a few options), the save
+//! File ▸ Export for text, Markdown, documents and spreadsheets: a small sheet (pages and a few options), the save
 //! panel, then `reader-export` on a worker; and Edit ▸ Copy as Markdown for the selection. The
 //! options are kept for the session, per format.
 
@@ -239,6 +239,30 @@ fn choose(s: &mut App, tx: &mut Tx) {
         Kind::Word => t::export_as_word(),
         Kind::Excel => t::export_as_excel(),
     };
+    // App Sandbox: a save panel grants access to the .md file alone, not the sibling <stem>_images
+    // folder Markdown writes into, so pick a folder and write the file and its images there.
+    #[cfg(all(target_os = "macos", feature = "mas", feature = "fs"))]
+    if kind == Kind::Markdown && s.export.images {
+        let folder_options = FileDialogOptions { title: title.into(), directory, ..Default::default() };
+        let name = format!("{stem}.{ext}");
+        let source = tab.path.clone();
+        crate::files::ask_folder(tx, folder_options, move |s, folder, _tx| {
+            let scope = crate::files::acquire_scope(&folder);
+            let target = folder.join(&name);
+            if crate::files::same_file(&target, &source) {
+                s.export.error = Some(reader_i18n::t::print_same_file().into());
+                return;
+            }
+            // A folder picker gives no overwrite prompt of its own; refuse silently clobbering an
+            // existing Markdown file with the same name.
+            if crate::files::existing_in_folder(&folder, std::slice::from_ref(&name)) > 0 {
+                s.export.error = Some(reader_i18n::t::mobile_name_taken_title(&name));
+                return;
+            }
+            start_with_scope(s, target, Some(scope));
+        });
+        return;
+    }
     let options = FileDialogOptions { title: title.into(), file_name: Some(format!("{stem}.{ext}")), directory, ..Default::default() }.filter(filter, &[ext]);
     crate::files::ask_export(s, tx, options, |s, result| match result {
         Ok(target) => start(s, target),
@@ -247,6 +271,10 @@ fn choose(s: &mut App, tx: &mut Tx) {
 }
 
 fn start(s: &mut App, path: crate::files::Target) {
+    start_with_scope(s, path, None);
+}
+
+fn start_with_scope(s: &mut App, path: crate::files::Target, _scope: Option<crate::files::ScopeGuard>) {
     let Some(kind) = s.export.open else { return };
     let Ok(pages) = pages(s) else { return };
     let Some(tab) = s.tab() else { return };
@@ -270,7 +298,19 @@ fn start(s: &mut App, path: crate::files::Target) {
     let images = kind == Kind::Markdown && st.images;
     #[cfg(feature = "fs")]
     let edited = images.then(|| tab.edit.editor.as_ref().filter(|e| e.doc.has_overlay()).map(|e| e.doc.clone())).flatten();
-    let job = Job { doc, source, #[cfg(feature = "fs")] edited, pages, opts, images, ocr: st.ocr.then(|| s.ocr.recognizer()), path };
+    let job = Job {
+        doc,
+        source,
+        #[cfg(feature = "fs")]
+        edited,
+        pages,
+        opts,
+        images,
+        ocr: st.ocr.then(|| s.ocr.recognizer()),
+        path,
+        #[cfg(all(target_os = "macos", feature = "mas"))]
+        folder_scope: _scope,
+    };
     let cancel = CancelToken::new();
     let (tx, rx) = channel();
     let stop = cancel.clone();
@@ -303,12 +343,28 @@ struct Job {
     images: bool,
     ocr: Option<crate::ocr::Recognizer>,
     path: crate::files::Target,
+    /// Keeps the chosen folder's security scope alive while Markdown writes its sibling images.
+    #[cfg(all(target_os = "macos", feature = "mas"))]
+    folder_scope: Option<crate::files::ScopeGuard>,
 }
 
 /// Scanned pages recognised first (through the OCR cache), then the export, written whole
 /// beside the target and renamed over it.
 fn run(job: &Job, cancel: &CancelToken) -> Result<(), String> {
-    let Job { doc, source, #[cfg(feature = "fs")] edited, pages, opts, images, ocr, path } = job;
+    let Job {
+        doc,
+        source,
+        #[cfg(feature = "fs")]
+        edited,
+        pages,
+        opts,
+        images,
+        ocr,
+        path,
+        #[cfg(all(target_os = "macos", feature = "mas"))]
+        folder_scope: _folder_scope,
+    } = job;
+    let _src_scope = crate::files::acquire_scope(source);
     let (images, pages) = (*images, pages.as_slice());
     if let Some(r) = ocr {
         for &p in pages {
@@ -423,7 +479,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let input = TextInput::new(&st.range).label(t::export_range()).placeholder(t::export_range_example()).width(None).on_edit(|s: &mut App| &mut s.export.range).on_submit(choose).build(k).key("export-range");
         body = body.child(input);
         if let (Err(e), true) = (pages(s), st.pressed || !st.range.text.trim().is_empty()) {
-            body = body.child(text(e).font(k.ty.small).color(k.c.text_muted).wrap().w_full());
+            body = body.child(text(e).font(k.ty.small).color(k.c.text_muted).wrap().w_full().role("alert"));
         }
     }
     match kind {
@@ -454,7 +510,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         body = body.child(Checkbox::new(st.ocr).label(t::export_ocr()).on_toggle(|s: &mut App| s.export.ocr = !s.export.ocr).build(k).key("export-ocr"));
     }
     if busy {
-        body = body.child(text(t::export_working()).font(k.ty.ui_medium).color(k.c.text_muted).w_full().key("export-working"));
+        body = body.child(text(t::export_working()).font(k.ty.ui_medium).color(k.c.text_muted).w_full().role("status").key("export-working"));
     } else {
         let plugin_actions = plugins::actions(s, Hook::Export);
         if !plugin_actions.is_empty() {

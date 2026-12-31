@@ -202,6 +202,14 @@ log-file = Archivo de registro
 log-not-written = No se ha escrito: no hay carpeta de registros
 menu-file = Archivo
 menu-edit = Edición
+menu-new = Nuevo
+menu-from-images = Desde imágenes…
+menu-print-pdf = PDF listo para imprimir…
+menu-pdfa = PDF/A…
+menu-layout = Disposición
+menu-go = Ir
+menu-insert = Insertar
+menu-margins = Márgenes
 menu-view = Visualización
 menu-bookmarks = Marcadores
 menu-window = Ventana
@@ -215,7 +223,7 @@ save-as-pdf = Guardar como PDF…
 print = Imprimir…
 print-all-tabs = Imprimir todas las pestañas…
 export = Exportar
-export-text = Texto…
+export-text = Texto sin formato…
 export-markdown = Markdown…
 export-word = Word…
 export-excel = Excel…
@@ -349,6 +357,21 @@ markup-move-right = Mover a la derecha
 markup-move-up = Mover arriba
 markup-move-down = Mover abajo
 markup-delete-note = Eliminar nota
+markup-remove-highlight = Quitar resaltado
+markup-remove-underline = Quitar subrayado
+markup-remove-strike = Quitar tachado
+markup-remove-squiggly = Quitar subrayado ondulado
+markup-remove-text-mark = Quitar marca de texto
+markup-delete-drawing = Eliminar dibujo
+markup-delete-shape = Eliminar forma
+markup-delete-text-box = Eliminar cuadro de texto
+markup-delete-callout = Eliminar llamada
+markup-delete-measurement = Eliminar medición
+markup-remove-redaction = Quitar marca de redacción
+markup-delete-annotation = Eliminar anotación
+edit-delete-image = Eliminar imagen
+edit-delete-text = Eliminar texto
+markup-edit-note = Editar nota
 page-n = Página { $n }
 page-failed = No se pudo mostrar esta página
 page-incomplete = No se pudo dibujar la página completa. Prueba con una resolución más baja.
@@ -1684,7 +1707,7 @@ default-app-toast = Abrir los PDF con { $name }
 default-app-toast-about = Ahora los archivos PDF se abren en otra app.
 ocr-models = Reconocimiento de texto
 ocr-auto = Reconocimiento automático de texto
-ocr-auto-about = Reconoce texto en las páginas escaneadas mientras lees. Si está desactivado, usa el menú Archivo para reconocer páginas bajo demanda.
+ocr-auto-about = Reconoce texto en las páginas escaneadas mientras lees. Si está desactivado, usa el menú Herramientas para reconocer páginas bajo demanda.
 ocr-models-about = Lee mejor los escaneos. 31 MB, se descarga la primera vez que se necesita.
 all-commands = Todos los comandos…
 mark-up = Marcado
@@ -2536,7 +2559,7 @@ see-whats-new = Ver novedades
 merge-pdfs = Combinar PDF…
 create-pdf-from-images = Crear PDF a partir de imágenes…
 start-drop-hint-media = Suelta PDF o imágenes aquí, o pulsa { $keys }
-export-page-images = Imágenes…
+export-page-images = Páginas como imágenes…
 export-as-images = Exportar páginas como imágenes
 page-export-as-images = Exportar como imágenes…
 export-embedded-images = Imágenes incrustadas…
@@ -3103,6 +3126,18 @@ a11y-sec-structure = Estructura
 a11y-sec-person = Requiere una persona
 a11y-sec-fails = { $fail } de { $total } fallan
 a11y-sec-all-pass = Las { $total } pasan
+a11y-status-pass = Aprobado
+a11y-status-fail = Fallido
+a11y-status-warn = Advertencia
+a11y-status-info = Info
+a11y-status-not-applicable = No aplicable
+a11y-pane-label = Vistas del inspector
+a11y-sec-warns = { $count ->
+    [one] 1 advertencia
+   *[other] { $count } advertencias
+}
+a11y-figure-alt-saved = Texto alternativo guardado para la página { $page }, figura { $index }
+a11y-figure-decorative-saved = Página { $page }, figura { $index } marcada como decorativa
 a11y-checking-pages = Comprobando { $pages } páginas…
 a11y-head-fails = { $fail ->
     [one] 1 comprobación falla · { $review } necesitan una persona
@@ -3339,6 +3374,47 @@ cert-changed = El documento ha cambiado. Vuelve a abrir el cuadro de diálogo de
 cert-encrypted = No se puede firmar un PDF protegido con contraseña. Elimina su contraseña y luego firma una copia.
 cert-about-field = Firma el campo «{ $field }» en una copia de «{ $name }».
 cert-time-privacy = El servidor recibe un resumen de la firma y, para un sello de archivo, otro del documento. El PDF se queda en este dispositivo.
+
+# Certificate picker, heading over certificates that can sign.
+cert-group-ready = Listos para firmar
+# Badge and picker heading. Keep it short.
+cert-status-unmarked = Sin marcar para firmar
+# Badge and picker heading. Keep it short.
+cert-status-cant-sign = No puede firmar
+# Badge. Keep it short.
+cert-status-future = Aún no válido
+# Badge. Keep it short.
+cert-status-blocked = Bloqueado
+# Badge: the certificate was issued for something else. Keep it short.
+cert-status-other-use = Para otros usos
+# Badge. Keep it short.
+cert-status-key = Clave no compatible
+
+# Notice while the setting is off; an Open settings button follows.
+cert-unmarked-off = Este certificado no está marcado para firmar documentos. Puedes permitirlo en Ajustes.
+# Notice while the setting is on.
+cert-unmarked-on = Permitido en Ajustes. Las firmas hechas con este certificado pueden aparecer como no confiables.
+# $date is the first day the certificate is valid.
+cert-future = Este certificado no será válido hasta el { $date }. Elige otro certificado.
+cert-cant-sign = Este certificado no permite firmas digitales. Elige otro certificado.
+cert-blocked = Tu sistema o tu organización no permiten firmar con este certificado. Elige otro certificado.
+cert-other-use = Este certificado es para otros usos, no para firmar documentos. Elige otro certificado.
+cert-key-unsupported = El tipo o tamaño de clave de este certificado no es compatible. Elige otro certificado.
+
+# $purposes is a list of the uses below, separated by “ · ”.
+cert-issued-for = Emitido para: { $purposes }
+cert-use-sign-in = Inicio de sesión
+cert-use-smart-card = Inicio de sesión con tarjeta inteligente
+cert-use-email = Correo electrónico
+cert-use-website = Sitios web
+cert-use-software = Software
+cert-use-timestamp = Sellos de tiempo
+cert-use-status = Estado del certificado
+
+# Above the PIN or password after the setting was turned on.
+cert-unlock-again = Desbloquea el certificado de nuevo para usar el nuevo ajuste.
+# The chosen file or token has no usable certificate and key pair.
+cert-none-found = No se encontraron certificados con clave privada. Elige otro archivo o token.
 
 signatures-title = Firmas
 signature-details = Detalles de la firma
@@ -3875,6 +3951,13 @@ sig-eutl-partial = { $ok } de { $total } listas disponibles
 sig-eutl-failed = No se pudo descargar la Lista de Confianza de la UE. Comprueba tu conexión e inténtalo de nuevo.
 sig-eutl-failed-cached = No se pudo actualizar la Lista de Confianza de la UE. Se usa la copia guardada.
 sig-eutl-try-again = Volver a intentarlo
+# Settings section heading for signing with certificates.
+settings-signing = Firma
+# Settings switch: allow certificates without a document-signing purpose.
+settings-non-doc-certs = Permitir certificados no marcados para firmar
+# The description under that switch.
+settings-non-doc-certs-about = Incluye certificados de inicio de sesión y de correo, como los de tarjetas inteligentes de empresa. Las firmas hechas con ellos pueden aparecer como no confiables.
+
 settings-signatures = Firmas
 settings-cloud-providers = Proveedores de firma en la nube
 settings-cloud-remove = Quitar

@@ -39,8 +39,8 @@ pub struct Page {
 
 /// The rail's pages, group by group (an empty group leaves no gap).
 static GROUPS: &[&[Page]] = &[
-    &[pages::GENERAL, pages::APPEARANCE, #[cfg(feature = "agents")] crate::sounds::SETTINGS, keys::PAGE],
-    #[cfg(feature = "agents")]
+    &[pages::GENERAL, pages::APPEARANCE, #[cfg(all(feature = "agents", not(feature = "mas")))] crate::sounds::SETTINGS, keys::PAGE],
+    #[cfg(all(feature = "agents", not(feature = "mas")))]
     &[crate::agents::SETTINGS],
     &[crate::plugins::settings::PAGE, pages::TEXT_RECOGNITION, #[cfg(feature = "fs")] pages::SIGNATURES, pages::TROUBLESHOOTING],
     &[pages::ABOUT],
@@ -141,7 +141,7 @@ pub fn open(s: &mut App, tx: &mut Tx) {
     crate::synctex::settings_opened(s);
     crate::default_app::refresh();
     // OpenCode and the sounds, for the agents' pages.
-    #[cfg(feature = "agents")]
+    #[cfg(all(feature = "agents", not(feature = "mas")))]
     {
         crate::agents::opencode::refresh();
         s.sounds.load();
@@ -243,7 +243,7 @@ fn go(s: &mut App, id: &'static str, tx: &mut Tx) -> bool {
     let changed = current(s).id != before;
     s.mark_dirty();
     // Agents shows OpenCode as it is now (it may have been updated or restarted meanwhile).
-    #[cfg(feature = "agents")]
+    #[cfg(all(feature = "agents", not(feature = "mas")))]
     if id == crate::agents::SETTINGS.id {
         crate::agents::opencode::refresh();
     }
@@ -437,7 +437,7 @@ pub fn section(k: &Kit, key: &str, title: Option<&str>, rows: Vec<El>) -> El {
         .key(format!("settings-section-{key}"))
         .w_full()
         .gap(12.0)
-        .children(title.map(|t| text(t.to_owned()).font(k.ty.ui_medium).color(k.c.text_strong)))
+        .children(title.map(|t| text(t.to_owned()).font(k.ty.ui_medium).color(k.c.text_strong).role("heading").level(2)))
         .child(card(k, key, rows))
 }
 

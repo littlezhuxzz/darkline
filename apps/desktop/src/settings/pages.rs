@@ -41,7 +41,7 @@ fn shown(path: &std::path::Path) -> String {
 
 /// The default PDF reader: whether it's this app, else the button that makes it so (and what
 /// came of it). Not shown where this copy can't be chosen.
-#[cfg(feature = "fs")]
+#[cfg(all(feature = "fs", not(feature = "mas")))]
 fn default_app(k: &Kit) -> Option<El> {
     use crate::default_app::{Note, Status, state};
     let (status, busy, note) = state();
@@ -173,8 +173,23 @@ fn signatures(s: &App, k: &Kit) -> El {
                 ),
         );
     }
+    let allow_non_doc = crate::signatures::allow_non_document_certs();
+    let non_doc_switch = Switch::new(allow_non_doc)
+        .label(t::settings_non_doc_certs())
+        .hide_label()
+        .on_toggle(move |_: &mut App| crate::signatures::set_allow_non_document_certs(!allow_non_doc))
+        .build(crate::chrome::switch_kit(k.dark))
+        .key("settings-non-doc-certs-toggle");
+    let signing_rows = vec![setting(
+        k,
+        "settings-non-doc-certs",
+        t::settings_non_doc_certs(),
+        Some(t::settings_non_doc_certs_about()),
+        Some(non_doc_switch),
+    )];
     col().w_full().gap(24.0)
         .child(section(k, "signatures", Some(t::settings_verification()), rows))
+        .child(section(k, "signatures-signing", Some(t::settings_signing()), signing_rows))
         .child(super::providers::section(s, k))
 }
 
@@ -186,7 +201,7 @@ fn general(s: &App, k: &Kit) -> El {
         .build(k)
         .key("language");
     let mut rows = vec![setting(k, "language", t::language(), Some(t::language_about()), Some(language))];
-    #[cfg(feature = "fs")]
+    #[cfg(all(feature = "fs", not(feature = "mas")))]
     rows.extend(default_app(k));
     // The browser reopens no tabs (session::load_web): the switch is where a launch does.
     #[cfg(feature = "fs")]
@@ -366,7 +381,7 @@ fn page_appearance_row(s: &App, k: &Kit) -> El {
             col()
                 .w_full()
                 .gap(2.0)
-                .child(text(t::page_appearance()).font(k.ty.ui_medium).color(k.c.text_strong))
+                .child(text(t::page_appearance()).font(k.ty.ui_medium).color(k.c.text_strong).role("heading").level(2))
                 .child(text(t::page_appearance_about()).font(k.ty.small).color(k.c.text_muted).wrap_anywhere().w_full().min_w(0.0)),
         )
         .child(grid)
@@ -576,7 +591,7 @@ fn page_colours_row(s: &App, k: &Kit) -> El {
         .w_full()
         .py(12.0)
         .gap(12.0)
-        .child(text(t::page_colours()).font(k.ty.ui_medium).color(k.c.text_strong))
+        .child(text(t::page_colours()).font(k.ty.ui_medium).color(k.c.text_strong).role("heading").level(2))
         .child(swatches)
         .child(fields);
     if s.settings.paper_error || s.settings.ink_error {
@@ -601,7 +616,8 @@ fn colour_field(s: &App, k: &Kit, field: HexField) -> El {
         .size(20.0, 20.0)
         .radius(10.0)
         .fill(Color::srgb_u8(rgb[0], rgb[1], rgb[2]))
-        .border(1.0, if k.dark { k.c.border_strong } else { k.c.border_base });
+        .border(1.0, if k.dark { k.c.border_strong } else { k.c.border_base })
+        .a11y_hidden();
     let input = TextInput::new(field.edit(&s.settings))
         .label(label)
         .width(Some(112.0))
@@ -961,6 +977,37 @@ mod tests {
         });
         crate::config::with_test("version = 1\narrow-key-navigation = \"yes\"\n", || {
             assert!(!crate::app::arrow_key_navigation());
+            assert_eq!(crate::config::problems().len(), 1);
+        });
+    }
+
+    /// Allowing non-document signing certificates (`signatures.allow-non-document-certs`, default
+    /// off) defaults cleanly when absent, round-trips through settings.toml, drops back out at its
+    /// default (including the empty `[signatures]` table), and flags a wrong-typed value.
+    #[cfg(feature = "fs")]
+    #[test]
+    fn allow_non_document_certs_config_round_trip() {
+        crate::config::with_test("version = 1\n", || {
+            assert!(!crate::signatures::allow_non_document_certs());
+            assert!(crate::config::problems().is_empty());
+            crate::signatures::set_allow_non_document_certs(true);
+            assert!(crate::signatures::allow_non_document_certs());
+            let saved = crate::config::export();
+            assert!(saved.contains("allow-non-document-certs = true"), "{saved}");
+            crate::config::with_test(&saved, || {
+                assert_eq!(crate::config::switch("signatures.allow-non-document-certs"), Some(true));
+                assert!(crate::signatures::allow_non_document_certs());
+                crate::signatures::set_allow_non_document_certs(false);
+                let cleared = crate::config::export();
+                assert!(!cleared.contains("signatures"), "{cleared}");
+                crate::config::with_test(&cleared, || {
+                    assert_eq!(crate::config::switch("signatures.allow-non-document-certs"), None);
+                    assert!(!crate::signatures::allow_non_document_certs());
+                });
+            });
+        });
+        crate::config::with_test("version = 1\n[signatures]\nallow-non-document-certs = \"yes\"\n", || {
+            assert!(!crate::signatures::allow_non_document_certs());
             assert_eq!(crate::config::problems().len(), 1);
         });
     }

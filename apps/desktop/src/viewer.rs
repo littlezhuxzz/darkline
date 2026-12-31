@@ -79,7 +79,7 @@ fn view_theme(k: &Kit, dark: bool, page_theme: PageTheme) -> PdfViewTheme {
 
 /// Page `i` of `tab` as view `v` shows it; `focused`: the pane that takes markup and crop.
 #[allow(clippy::too_many_arguments)]
-fn page(app: &App, tab: &Tab, v: &View, i: usize, k: &Kit, theme: &PdfViewTheme, focused: bool, side: Option<usize>) -> El {
+fn page(app: &App, tab: &Tab, v: &View, i: usize, k: &Kit, theme: &PdfViewTheme, focused: bool, side: Option<usize>, a11y: bool) -> El {
     let l = &v.layout;
     let r = l.page_rect(i);
     let z = l.zoom;
@@ -148,9 +148,45 @@ fn page(app: &App, tab: &Tab, v: &View, i: usize, k: &Kit, theme: &PdfViewTheme,
             let e = crate::synctex::overlay(app, i, z, k, e);
             let e = crate::edit::crop::overlay(app, i, z, k, e);
             let e = crate::snapshot::overlay(app, i, z, k, e);
-            crate::plugins::overlay::page(app, v, i, k, e)
+            let e = crate::plugins::overlay::page(app, v, i, k, e);
+            if !a11y {
+                return e;
+            }
+            let Some(doc) = tab.doc.as_ref() else { return e };
+            let label = page_region_label(doc, i);
+            e.child(reader_rune_view::a11y::page_overlay::<App>(
+                doc,
+                i,
+                z,
+                r.width(),
+                r.height(),
+                label,
+                |s: &mut App, key, action, tx| follow_semantic_link(s, tx, key, action),
+            ))
         },
     )
+}
+
+/// The localized region name for a page's semantic overlay: the document's page label (or
+/// 1-based number) in the interface's "Page X of N" message.
+fn page_region_label(doc: &reader_core::Document, page: usize) -> String {
+    let page_text = doc
+        .page_label(page)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| (page + 1).to_string());
+    t::mobile_page_of_count(page_text, doc.page_count())
+}
+
+/// An assistive click on a link overlay node: follow the link at `PageSemantics::links[index]`.
+fn follow_semantic_link(s: &mut App, tx: &mut rune::Tx, key: &str, action: rune::a11y::Action) -> bool {
+    if action != rune::a11y::Action::Click {
+        return false;
+    }
+    let Some((page, index)) = reader_rune_view::a11y::parse_link_key(key) else { return false };
+    let Some(doc) = s.tab().and_then(|t| t.doc.clone()) else { return false };
+    let Ok(semantics) = doc.page_semantics(page) else { return false };
+    let Some(link) = semantics.links.get(index) else { return false };
+    crate::nav::follow_link(s, tx, page, link)
 }
 
 /// A grid page's number under it, and its highlight: every selected page gets an accent ring and
@@ -1138,6 +1174,7 @@ fn pages(app: &App, k: &Kit, dark: bool, side: Option<usize>, shown: Option<(&Ta
         .w_full()
         .min_h(0.0)
         .clip_soft(0.0)
+        .a11y_clip()
         .fill(shown.filter(|(t, _)| t.doc.is_some()).map_or(k.c.bg_base, |(_, v)| canvas(k, dark, v.page_theme)));
     // The only pane sizes the views; a split's panes have theirs from the canvas (split.rs).
     if side.is_none() {
@@ -1315,10 +1352,17 @@ fn pages(app: &App, k: &Kit, dark: bool, side: Option<usize>, shown: Option<(&Ta
     // Pages coming into the view or leaving it pass under those that stay.
     let pages = v.with_flips(vis);
     let passing = |i: &usize| v.flip(*i).is_some_and(|f| f.passing);
+    let a11y_pages = if focused && app.a11y_active.get() && !l.arrange.grid() {
+        let active = v.current_page([app.viewport[0], height]);
+        reader_rune_view::a11y::limit_pages(pages.clone().filter(|i| !v.flip(*i).is_some_and(|f| f.leaving)), active)
+    } else {
+        Vec::new()
+    };
     let (mut media, mut pill) = (Vec::new(), None);
     let theme = view_theme(k, dark, v.page_theme);
     for i in pages.clone().filter(passing).chain(pages.filter(|i| !passing(i))) {
-        world = world.child(page(app, tab, v, i, k, &theme, focused, side));
+        let a11y = a11y_pages.contains(&i);
+        world = world.child(page(app, tab, v, i, k, &theme, focused, side, a11y));
         // Notes, as markers of one size in every frame, whatever the zoom (the pages leave
         // them out): over the page, not in it, so its scale doesn't stretch them. Media's
         // controls the same, over every page (nothing for a page without media).
@@ -1384,6 +1428,42 @@ mod tests {
 
     fn view(s: &App) -> &View {
         &s.tab().expect("a tab").view
+    }
+
+    #[test]
+    fn short_pans_show_newly_visible_tiles() {
+        let mut s = app([480.0, 480.0]);
+        s.headless = true;
+        s.gpu = None;
+        crate::tiles::sync(&mut s);
+
+        // Each pan exposes a new tile while the scroll offset stays in the
+        // same half-tile cell used for read-ahead.
+        let shown = |s: &App, col, row| s.tiles.keys().any(|k| k.page == 0 && k.kind == reader_core::TileKind::Tile { col, row });
+        assert!(shown(&s, 0, 0));
+        s.pan(80.0, 0.0);
+        assert!(shown(&s, 1, 0));
+        s.pan(0.0, 80.0);
+        assert!(shown(&s, 0, 1) && shown(&s, 1, 1));
+
+        // Sub-0.1 scale shares `meets`'s `.max(0.1)` clamp with `vis_key`.
+        let scale = 0.08_f32;
+        let viewport = [480.0_f32, 600.0];
+        let mut low = app(viewport);
+        low.headless = true;
+        low.gpu = None;
+        low.scale = scale;
+        {
+            let tab = low.tab_mut().expect("tab");
+            let sizes = tab.view.layout.sizes.clone();
+            tab.view.layout = crate::layout::Layout::new(sizes, 16.0, viewport, scale);
+            tab.view.scroll = [4650.0, 0.0];
+            tab.view.apply_scroll(viewport, scale);
+        }
+        crate::tiles::sync(&mut low);
+        assert!(!shown(&low, 1, 0));
+        low.pan(30.0, 0.0);
+        assert!(shown(&low, 1, 0));
     }
 
     #[cfg(windows)]
@@ -1595,6 +1675,10 @@ mod tests {
         assert!(rt.presented("scroll-bar").is_some(), "thumbnails sidebar has a kit scroll bar");
     }
 
+    #[cfg(not(feature = "mas"))]
+    mod plugin_overlay_tests {
+    use super::*;
+
     fn overlay_app() -> App {
         let mut bytes = b"%PDF-1.4\n".to_vec();
         let objects = [
@@ -1763,6 +1847,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.presented("plugin-overlays-2").is_some(), "a fresh run may draw on the new page");
         assert_eq!(overlay_history(&rt.state), 0);
+    }
     }
 
     /// The pane alone in a headless runtime, as the scroll bar tests have it.
@@ -2761,4 +2846,527 @@ mod tests {
         assert_eq!(view(&rt.state).current_page(rt.state.viewport), 1);
         assert!(crate::nav::can_back(&rt.state));
     }
-}
+
+    /// #1146: a link with reversed vertical `/FitR` coordinates (or targeting a rotated page)
+    /// previews and clicks to the exact same normalized top edge instead of scrolling to the
+    /// bottom edge of the page and showing the following page.
+    #[test]
+    fn issue_1146_reversed_and_rotated_fitr_links_land_at_normalized_top() {
+        let link = |i: usize, dest: &str| {
+            format!("<< /Type /Annot /Subtype /Link /Rect [50 {} 250 {}] /A << /S /GoTo /D {dest} >> >>", 540 - 60 * i, 580 - 60 * i)
+        };
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R] /Count 5 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 640] /Annots [8 0 R 9 0 R 10 0 R 11 0 R] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 640] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 640] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 640] /Rotate 270 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 640] >>".to_string(),
+            // 0: Link A — reversed vertical /FitR covering all of page 2 (exact #1146 case)
+            link(0, "[4 0 R /FitR 0 640 500 0]"),
+            // 1: Link B — control /FitR covering all of page 2
+            link(1, "[4 0 R /FitR 0 0 500 640]"),
+            // 2: Link C — normal /FitR on rotated 270 page 4
+            link(2, "[6 0 R /FitR 100 200 300 500]"),
+            // 3: Link D — reversed /FitR on rotated 270 page 4
+            link(3, "[6 0 R /FitR 300 500 100 200]"),
+        ];
+        let mut bytes = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(format!("{} 0 obj {object} endobj\n", i + 1).as_bytes());
+        }
+        let xref = bytes.len();
+        bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        bytes.extend_from_slice(format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+
+        let doc = reader_core::Document::from_bytes(bytes, None).expect("open pdf");
+        let mut app = link_preview_app();
+        let tab = &mut app.tabs[0];
+        let sizes = std::sync::Arc::new(doc.page_sizes_quick(&[]).0);
+        tab.doc = Some(doc);
+        // 196% zoom on 800x600 viewport so each 640pt page is 1254pt tall (> viewport height).
+        tab.view.layout = crate::layout::Layout::new(sizes, 1.96, [800.0, 600.0], 1.0);
+        tab.view.apply_scroll([800.0, 600.0], 1.0);
+
+        let mut rt = pane_rt(app);
+        let link_center = |rt: &rune::Runtime<App>, i: usize| -> [f32; 2] {
+            let v = view(&rt.state);
+            let r = v.layout.page_rect(0);
+            let z = v.layout.zoom;
+            let page_y = 640.0 - (560.0 - 60.0 * i as f32);
+            [r.x0 + 150.0 * z - v.scroll[0], r.y0 + page_y * z - v.scroll[1]]
+        };
+
+        // Hover Link A: preview must target top of page 2 (y = 0).
+        let [ax, ay] = link_center(&rt, 0);
+        rt.pointer_move(ax, ay);
+        dwell_link_preview(&mut rt);
+        wait_link_preview(&mut rt);
+        let (_, preview_at, _) = rt.state.link_preview.seen().expect("preview for Link A");
+        assert!(preview_at[1].abs() < 1.0, "Link A preview must start at top of page 2, got {preview_at:?}");
+
+        // Click Link A: must land at top of page 2 (index 1), NOT scroll down to page 3!
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(0.0);
+        let page_after_a = view(&rt.state).current_page(rt.state.viewport);
+        let scroll_after_a = view(&rt.state).scroll[1];
+        let want_p2_top = (view(&rt.state).layout.page_rect(1).y0 - 24.0).max(0.0);
+        assert_eq!(page_after_a, 1, "Link A must land on page 2 (index 1), not page 3");
+        assert!(
+            (scroll_after_a - want_p2_top).abs() < 1.5,
+            "Link A scroll {scroll_after_a} != page 2 top {want_p2_top}"
+        );
+
+        // Return to page 1 and click control Link B: must land at the exact same scroll position.
+        rt.update(|s, _| s.go_to_page(0, None));
+        rt.frame(0.0);
+        let [bx, by] = link_center(&rt, 1);
+        rt.pointer_move(bx, by);
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        assert_eq!(view(&rt.state).current_page(rt.state.viewport), 1);
+        let scroll_after_b = view(&rt.state).scroll[1];
+        assert!(
+            (scroll_after_a - scroll_after_b).abs() < 0.5,
+            "Link A scroll {scroll_after_a} must match control Link B scroll {scroll_after_b}"
+        );
+
+        // Return to page 1 and click Link C (normal /FitR on Rotate 270 page 4) vs Link D (reversed /FitR).
+        rt.update(|s, _| s.go_to_page(0, None));
+        rt.frame(0.0);
+        let [cx, cy] = link_center(&rt, 2);
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert_eq!(view(&rt.state).current_page(rt.state.viewport), 3);
+        let scroll_after_c = view(&rt.state).scroll[1];
+        let want_p4_top = (view(&rt.state).layout.page_rect(3).y0 + 200.0 * view(&rt.state).layout.zoom - 24.0).max(0.0);
+        assert!(
+            (scroll_after_c - want_p4_top).abs() < 1.5,
+            "Rotate 270 normal /FitR must land at normalized top 200 (scroll {want_p4_top}), got {scroll_after_c}"
+        );
+
+        rt.update(|s, _| s.go_to_page(0, None));
+        rt.frame(0.0);
+        let [dx, dy] = link_center(&rt, 3);
+        rt.pointer_move(dx, dy);
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.0);
+        assert_eq!(view(&rt.state).current_page(rt.state.viewport), 3);
+        let scroll_after_d = view(&rt.state).scroll[1];
+        assert!(
+            (scroll_after_c - scroll_after_d).abs() < 0.5,
+            "Rotate 270 reversed /FitR scroll {scroll_after_d} must match normal /FitR scroll {scroll_after_c}"
+        );
+    }
+
+    mod a11y_overlay_tests {
+        use super::*;
+        use rune::a11y::{Action, Node, NodeId, Role, TreeUpdate};
+
+        fn obj(s: &str) -> Vec<u8> {
+            s.as_bytes().to_vec()
+        }
+
+        fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+            let mut v = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+            v.extend_from_slice(data);
+            v.extend_from_slice(b"\nendstream");
+            v
+        }
+
+        fn build_pdf(objs: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = b"%PDF-1.7\n".to_vec();
+            let mut offs = Vec::new();
+            for (i, o) in objs.iter().enumerate() {
+                offs.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+                out.extend_from_slice(o);
+                out.extend_from_slice(b"\nendobj\n");
+            }
+            let x = out.len();
+            out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objs.len() + 1).as_bytes());
+            for o in offs {
+                out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+            }
+            out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+            out
+        }
+
+        fn tagged_pdf() -> Vec<u8> {
+            let content = "\
+/ChapterTitle <</MCID 0>> BDC
+BT /F1 14 Tf 30 230 Td (Main Title) Tj ET
+EMC
+/BodyText <</MCID 1>> BDC
+BT /F1 10 Tf 30 200 Td (Hello paragraph) Tj ET
+EMC
+/Figure <</MCID 2>> BDC
+30 130 40 30 re f
+EMC
+/Lbl <</MCID 3>> BDC
+BT /F1 10 Tf 30 120 Td (1.) Tj ET
+EMC
+/LBody <</MCID 4>> BDC
+BT /F1 10 Tf 45 120 Td (First item) Tj ET
+EMC
+/TH <</MCID 5>> BDC
+BT /F1 10 Tf 150 120 Td (Header) Tj ET
+EMC
+/TD <</MCID 6>> BDC
+BT /F1 10 Tf 150 100 Td (Cell) Tj ET
+EMC
+/Link <</MCID 7>> BDC
+BT /F1 10 Tf 30 60 Td (Go to page 2) Tj ET
+EMC
+";
+            let second = "BT /F1 12 Tf 30 200 Td (Second page) Tj ET";
+            let objs = vec![
+                obj("<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 7 0 R >>"),
+                obj("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"),
+                obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R /StructParents 0 /Annots [21 0 R] >>"),
+                obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 22 0 R >>"),
+                obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+                stream("", content.as_bytes()),
+                obj("<< /Type /StructTreeRoot /K [8 0 R] /ParentTree 23 0 R /RoleMap 24 0 R >>"),
+                obj("<< /Type /StructElem /S /Document /P 7 0 R /K [9 0 R 10 0 R 11 0 R 12 0 R 16 0 R 20 0 R] >>"),
+                obj("<< /Type /StructElem /S /ChapterTitle /P 8 0 R /Pg 3 0 R /K 0 >>"),
+                obj("<< /Type /StructElem /S /BodyText /P 8 0 R /Pg 3 0 R /K 1 >>"),
+                obj("<< /Type /StructElem /S /Figure /P 8 0 R /Pg 3 0 R /Alt (A red square) /A << /O /Layout /BBox [30 130 70 160] >> >>"),
+                obj("<< /Type /StructElem /S /L /P 8 0 R /K [13 0 R] >>"),
+                obj("<< /Type /StructElem /S /LI /P 12 0 R /K [14 0 R 15 0 R] >>"),
+                obj("<< /Type /StructElem /S /Lbl /P 13 0 R /Pg 3 0 R /K 3 >>"),
+                obj("<< /Type /StructElem /S /LBody /P 13 0 R /Pg 3 0 R /K 4 >>"),
+                obj("<< /Type /StructElem /S /Table /P 8 0 R /K [17 0 R] >>"),
+                obj("<< /Type /StructElem /S /TR /P 16 0 R /K [18 0 R 19 0 R] >>"),
+                obj("<< /Type /StructElem /S /TH /P 17 0 R /Pg 3 0 R /K 5 >>"),
+                obj("<< /Type /StructElem /S /TD /P 17 0 R /Pg 3 0 R /K 6 >>"),
+                obj("<< /Type /StructElem /S /Link /P 8 0 R /Pg 3 0 R /K [<< /Type /OBJR /Pg 3 0 R /Obj 21 0 R >> 7] >>"),
+                obj("<< /Type /Annot /Subtype /Link /Rect [28 52 130 68] /Contents (Go to page 2) /Dest [4 0 R /Fit] /StructParent 1 >>"),
+                stream("", second.as_bytes()),
+                obj("<< /Nums [0 [9 0 R 10 0 R null 14 0 R 15 0 R 18 0 R 19 0 R 20 0 R] 1 20 0 R] >>"),
+                obj("<< /ChapterTitle /H1 /BodyText /P >>"),
+            ];
+            build_pdf(&objs)
+        }
+
+        fn untagged_pdf() -> Vec<u8> {
+            let content = "\
+BT /F1 10 Tf 20 150 Td (Alpha beta) Tj ET
+BT /F1 10 Tf 20 136 Td (gamma delta) Tj ET
+BT /F1 10 Tf 20 90 Td (Second paragraph) Tj ET
+BT /F1 10 Tf 20 76 Td (continues here) Tj ET
+";
+            let objs = vec![
+                obj("<< /Type /Catalog /Pages 2 0 R >>"),
+                obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [6 0 R] >>"),
+                obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+                stream("", content.as_bytes()),
+                obj("<< /Type /Annot /Subtype /Link /Rect [18 132 120 148] /Contents (second line link) /A << /S /URI /URI (https://example.org) >> >>"),
+            ];
+            build_pdf(&objs)
+        }
+
+        fn many_pages_pdf(pages: usize) -> Vec<u8> {
+            let mut objs = Vec::new();
+            let font = pages + 3;
+            let kids: String = (0..pages).map(|i| format!("{} 0 R", i + 3)).collect::<Vec<_>>().join(" ");
+            objs.push(obj("<< /Type /Catalog /Pages 2 0 R >>"));
+            objs.push(obj(&format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>")));
+            for i in 0..pages {
+                let content = font + 1 + i;
+                objs.push(obj(&format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 {font} 0 R >> >> /Contents {content} 0 R >>"
+                )));
+            }
+            objs.push(obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"));
+            for i in 0..pages {
+                let text = format!("Page {}", i + 1);
+                let body = format!("BT /F1 12 Tf 30 200 Td ({text}) Tj ET");
+                objs.push(stream("", body.as_bytes()));
+            }
+            build_pdf(&objs)
+        }
+
+        fn a11y_app(bytes: Vec<u8>, viewport: [f32; 2]) -> App {
+            let doc = reader_core::Document::from_bytes(bytes, None).expect("open a11y pdf");
+            let sizes = std::sync::Arc::new(doc.page_sizes_quick(&[]).0);
+            let mut app = crate::app::init();
+            (app.viewport, app.canvas, app.scale) = (viewport, viewport, 1.0);
+            let mut tab = Tab::new(1, std::path::PathBuf::from("a11y.pdf"));
+            tab.doc = Some(doc);
+            tab.view.layout = crate::layout::Layout::new(sizes, 1.0, viewport, 1.0);
+            (tab.view.placed, tab.view.viewport) = (true, viewport);
+            tab.view.apply_scroll(viewport, 1.0);
+            app.tabs = vec![tab];
+            app.active = 0;
+            app
+        }
+
+        fn a11y_rt(app: App) -> rune::Runtime<App> {
+            let window = (app.viewport[0], app.viewport[1]);
+            let mut rt = rune::Runtime::new(
+                app,
+                |s: &App, _: &mut rune::Cx<App>| rune::col().w_full().h_full().child(pane(s, crate::chrome::kit(false), false, None)),
+                window,
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            rt
+        }
+
+        fn node_by_key<'a>(tree: &'a TreeUpdate, key: &str) -> &'a Node {
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.author_id() == Some(key))
+                .map(|(_, n)| n)
+                .unwrap_or_else(|| panic!("missing a11y node {key}: {:?}", tree.nodes.iter().map(|(_, n)| (n.author_id(), n.role(), n.label())).collect::<Vec<_>>()))
+        }
+
+        fn node_by_role_label<'a>(tree: &'a TreeUpdate, role: Role, label: &str) -> &'a Node {
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.role() == role && n.label() == Some(label))
+                .map(|(_, n)| n)
+                .unwrap_or_else(|| panic!("missing {role:?} {label:?}: {:?}", tree.nodes.iter().map(|(_, n)| (n.role(), n.label())).collect::<Vec<_>>()))
+        }
+
+        fn page_overlay_keys(tree: &TreeUpdate) -> Vec<String> {
+            let mut keys: Vec<String> = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.author_id())
+                .filter(|k| k.starts_with("page-a11y-"))
+                .map(str::to_string)
+                .collect();
+            keys.sort();
+            keys
+        }
+
+        fn overlay_audit_issues(rt: &rune::Runtime<App>) -> Vec<String> {
+            rt.a11y_audit()
+                .into_iter()
+                .filter(|i| i.key.as_deref().is_some_and(|k| k.starts_with("page-a11y-") || k.starts_with("a11y-")))
+                .map(|i| format!("{:?} key={:?} {}", i.rule, i.key, i.detail))
+                .collect()
+        }
+
+        fn check_bounds(node: &Node, parent: (f64, f64, f64, f64), viewport: [f64; 4], map: &std::collections::HashMap<NodeId, &Node>) {
+            let b = node.bounds().unwrap_or_else(|| panic!("no bounds on {:?} {:?}", node.role(), node.label()));
+            let rect = (b.x0, b.y0, b.x1, b.y1);
+            assert!(rect.2 > rect.0 && rect.3 > rect.1, "empty bounds {rect:?} on {:?}", node.role());
+            let t = 1.0;
+            assert!(
+                rect.0 >= parent.0 - t && rect.1 >= parent.1 - t && rect.2 <= parent.2 + t && rect.3 <= parent.3 + t,
+                "bounds {rect:?} outside parent {parent:?} on {:?} {:?}",
+                node.role(),
+                node.label()
+            );
+            assert!(
+                rect.0 >= viewport[0] - t && rect.1 >= viewport[1] - t && rect.2 <= viewport[2] + t && rect.3 <= viewport[3] + t,
+                "bounds {rect:?} outside viewport {viewport:?} on {:?} {:?}",
+                node.role(),
+                node.label()
+            );
+            for child in node.children() {
+                if let Some(c) = map.get(child) {
+                    check_bounds(c, rect, viewport, map);
+                }
+            }
+        }
+
+        fn assert_overlay_bounds(tree: &TreeUpdate, key: &str, page: (f64, f64, f64, f64), viewport: [f64; 4]) {
+            let map: std::collections::HashMap<NodeId, &Node> = tree.nodes.iter().map(|(id, n)| (*id, n)).collect();
+            let root = node_by_key(tree, key);
+            let b = root.bounds().expect("overlay root bounds");
+            let t = 1.5;
+            assert!(
+                (b.x0 - page.0).abs() < t && (b.y0 - page.1).abs() < t && (b.x1 - page.2).abs() < t && (b.y1 - page.3).abs() < t,
+                "overlay root bounds {:?} vs page {page:?}",
+                (b.x0, b.y0, b.x1, b.y1)
+            );
+            check_bounds(root, (viewport[0], viewport[1], viewport[2], viewport[3]), viewport, &map);
+        }
+
+        fn screen_page_rect(rt: &rune::Runtime<App>, page: usize) -> (f64, f64, f64, f64) {
+            let v = view(&rt.state);
+            let r = v.layout.page_rect(page);
+            let (sx, sy) = (v.scroll[0], v.scroll[1]);
+            ((r.x0 - sx) as f64, (r.y0 - sy) as f64, (r.x1 - sx) as f64, (r.y1 - sy) as f64)
+        }
+
+        #[test]
+        fn overlay_is_gated_on_screen_reader() {
+            let mut rt = a11y_rt(a11y_app(tagged_pdf(), [800.0, 600.0]));
+            rt.frame(0.0);
+            let tree = rt.accessibility_tree();
+            assert!(page_overlay_keys(&tree).is_empty(), "overlay must be off by default");
+            assert!(tree.nodes.iter().all(|(_, n)| n.label() != Some("Main Title")));
+
+            let mut rt = rune::Runtime::new(
+                a11y_app(tagged_pdf(), [800.0, 600.0]),
+                crate::view,
+                (1180.0, 860.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            rt.frame(0.0);
+            let tree = rt.accessibility_tree();
+            assert!(page_overlay_keys(&tree).is_empty(), "no overlay without a screen reader");
+            rt.set_system_screen_reader(true);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            let tree = rt.accessibility_tree();
+            assert!(page_overlay_keys(&tree).iter().any(|k| k == "page-a11y-0"), "system screen reader enables overlay: {:?}", page_overlay_keys(&tree));
+        }
+
+        #[test]
+        fn overlay_exposes_tagged_semantics_bounds_and_activates_links() {
+            let vp = [800.0, 400.0];
+            let doc = reader_core::Document::from_bytes(tagged_pdf(), None).unwrap();
+            let sem = doc.page_semantics(0).unwrap();
+            assert_eq!(sem.links.len(), 1, "fixture link extracted: {sem:?}");
+            assert_eq!(sem.nodes.iter().map(|n| n.role).collect::<Vec<_>>(), vec![
+                reader_core::a11y::SemanticRole::Heading { level: 1 },
+                reader_core::a11y::SemanticRole::Paragraph,
+                reader_core::a11y::SemanticRole::Figure,
+                reader_core::a11y::SemanticRole::List,
+                reader_core::a11y::SemanticRole::Table,
+                reader_core::a11y::SemanticRole::Link,
+            ], "fixture roles: {sem:?}");
+
+            let app = a11y_app(tagged_pdf(), vp);
+            app.a11y_active.set(true);
+            let mut rt = a11y_rt(app);
+            rt.frame(0.0);
+            let tree = rt.accessibility_tree();
+            let heading = node_by_role_label(&tree, Role::Heading, "Main Title");
+            // AccessKit/Rune report heading level 0-based (`El::level(1)` -> 0).
+            assert_eq!(heading.level(), Some(0));
+            node_by_role_label(&tree, Role::Paragraph, "Hello paragraph");
+            node_by_role_label(&tree, Role::Figure, "A red square");
+            node_by_role_label(&tree, Role::ListItem, "1. First item");
+            assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::List));
+            assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Table));
+            assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Row));
+            node_by_role_label(&tree, Role::ColumnHeader, "Header");
+            node_by_role_label(&tree, Role::Cell, "Cell");
+            let link = node_by_role_label(&tree, Role::Link, "Go to page 2");
+            assert!(link.supports_action(Action::Click));
+            let link_key = link.author_id().expect("link key").to_string();
+            assert_eq!(reader_rune_view::a11y::parse_link_key(&link_key), Some((0, 0)));
+            assert_eq!(link.description(), Some("2"));
+            assert_overlay_bounds(&tree, "page-a11y-0", screen_page_rect(&rt, 0), [0.0, 0.0, vp[0] as f64, vp[1] as f64]);
+            let issues = overlay_audit_issues(&rt);
+            assert!(issues.is_empty(), "overlay audit issues: {issues:?}");
+
+            assert!(rt.accessibility_action(&link_key, Action::Click, None));
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(view(&rt.state).current_page(rt.state.viewport), 1, "screen-reader link activation navigates");
+            let tree = rt.accessibility_tree();
+            assert!(page_overlay_keys(&tree).iter().any(|k| k == "page-a11y-1"), "page two overlay: {:?}", page_overlay_keys(&tree));
+        }
+
+        #[test]
+        fn overlay_exposes_untagged_reading_order_and_clears_audit() {
+            let app = a11y_app(untagged_pdf(), [800.0, 600.0]);
+            app.a11y_active.set(true);
+            let mut rt = a11y_rt(app);
+            rt.frame(0.0);
+            let tree = rt.accessibility_tree();
+            node_by_role_label(&tree, Role::Paragraph, "Alpha beta gamma delta");
+            node_by_role_label(&tree, Role::Paragraph, "Second paragraph continues here");
+            let link = node_by_role_label(&tree, Role::Link, "gamma delta");
+            assert!(link.supports_action(Action::Click));
+            assert!(link.description().is_some_and(|d| d.contains("https://example.org")), "link description {:?}", link.description());
+            assert_overlay_bounds(&tree, "page-a11y-0", screen_page_rect(&rt, 0), [0.0, 0.0, 800.0, 600.0]);
+            let issues = overlay_audit_issues(&rt);
+            assert!(issues.is_empty(), "overlay audit issues: {issues:?}");
+        }
+
+        #[test]
+        fn overlay_pointer_passes_through_and_selects_and_follows() {
+            let app = a11y_app(tagged_pdf(), [800.0, 400.0]);
+            app.a11y_active.set(true);
+            let mut rt = a11y_rt(app);
+            rt.frame(0.0);
+            let doc = rt.state.tab().unwrap().doc.clone().unwrap();
+            let tp = doc.text_page(0).unwrap();
+            let line = tp.lines.iter().find(|l| tp.text_range(l.chars.clone()).contains("Hello")).expect("body line");
+            let b = line.bbox;
+            let (r, z, scroll) = {
+                let v = view(&rt.state);
+                (v.layout.page_rect(0), v.layout.zoom, v.scroll)
+            };
+            let to_screen = |x: f32, y: f32| (r.x0 + x * z - scroll[0], r.y0 + y * z - scroll[1]);
+            let (sx, sy) = to_screen(b.x0 + 1.0, (b.y0 + b.y1) * 0.5);
+            let (ex, ey) = to_screen(b.x1 - 1.0, (b.y0 + b.y1) * 0.5);
+            rt.pointer_move(sx, sy);
+            rt.frame(0.0);
+            rt.pointer_down(sx, sy);
+            rt.frame(0.0);
+            rt.pointer_move(ex, ey);
+            rt.frame(0.0);
+            rt.pointer_up(ex, ey);
+            rt.frame(0.0);
+            assert!(view(&rt.state).selection.is_some_and(|s| !s.is_empty()), "drag over text still selects with overlay active");
+
+            // A fresh runtime so the canvas click is a single click, not a double click after the drag.
+            let app = a11y_app(tagged_pdf(), [800.0, 400.0]);
+            app.a11y_active.set(true);
+            let mut rt = a11y_rt(app);
+            rt.frame(0.0);
+            let doc = rt.state.tab().unwrap().doc.clone().unwrap();
+            let link_rect = doc.links(0)[0].rect;
+            let lx = (link_rect[0] + link_rect[2]) * 0.5;
+            let ly = (link_rect[1] + link_rect[3]) * 0.5;
+            let (r, z, scroll) = {
+                let v = view(&rt.state);
+                (v.layout.page_rect(0), v.layout.zoom, v.scroll)
+            };
+            let cx = r.x0 + lx * z - scroll[0];
+            let cy = r.y0 + ly * z - scroll[1];
+            rt.pointer_move(cx, cy);
+            rt.frame(0.0);
+            rt.pointer_down(cx, cy);
+            rt.frame(0.0);
+            rt.pointer_up(cx, cy);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(view(&rt.state).current_page(rt.state.viewport), 1, "clicking the link on the canvas still follows it");
+        }
+
+        #[test]
+        fn overlay_follows_page_switches_and_drops_offscreen_pages() {
+            let app = a11y_app(many_pages_pdf(8), [800.0, 600.0]);
+            app.a11y_active.set(true);
+            let mut rt = a11y_rt(app);
+            rt.frame(0.0);
+            let tree = rt.accessibility_tree();
+            let first = page_overlay_keys(&tree);
+            assert!(first.iter().any(|k| k == "page-a11y-0"), "first page overlay: {first:?}");
+            assert!(first.len() <= reader_rune_view::a11y::MAX_A11Y_PAGES, "capped overlays: {first:?}");
+
+            rt.update(|s, _| s.go_to_page(7, None));
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            let tree = rt.accessibility_tree();
+            let last = page_overlay_keys(&tree);
+            assert!(last.iter().any(|k| k == "page-a11y-7"), "last page overlay: {last:?}");
+            assert!(!last.iter().any(|k| k == "page-a11y-0"), "offscreen page dropped: {last:?}");
+            assert!(last.len() <= reader_rune_view::a11y::MAX_A11Y_PAGES, "capped overlays: {last:?}");
+        }
+    }}

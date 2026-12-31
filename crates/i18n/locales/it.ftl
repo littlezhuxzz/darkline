@@ -202,6 +202,14 @@ log-file = File di log
 log-not-written = Non scritto: non c’è una cartella per i log
 menu-file = File
 menu-edit = Modifica
+menu-new = Nuovo
+menu-from-images = Da immagini…
+menu-print-pdf = PDF pronto per la stampa…
+menu-pdfa = PDF/A…
+menu-layout = Disposizione
+menu-go = Vai
+menu-insert = Inserisci
+menu-margins = Margini
 menu-view = Vista
 menu-bookmarks = Segnalibri
 menu-window = Finestra
@@ -215,7 +223,7 @@ save-as-pdf = Salva come PDF…
 print = Stampa…
 print-all-tabs = Stampa tutte le schede…
 export = Esporta
-export-text = Testo…
+export-text = Testo semplice…
 export-markdown = Markdown…
 export-word = Word…
 export-excel = Excel…
@@ -349,6 +357,21 @@ markup-move-right = Sposta a destra
 markup-move-up = Sposta in alto
 markup-move-down = Sposta in basso
 markup-delete-note = Elimina nota
+markup-remove-highlight = Rimuovi evidenziazione
+markup-remove-underline = Rimuovi sottolineatura
+markup-remove-strike = Rimuovi barrato
+markup-remove-squiggly = Rimuovi sottolineatura ondulata
+markup-remove-text-mark = Rimuovi marcatura del testo
+markup-delete-drawing = Elimina disegno
+markup-delete-shape = Elimina forma
+markup-delete-text-box = Elimina casella di testo
+markup-delete-callout = Elimina richiamo
+markup-delete-measurement = Elimina misura
+markup-remove-redaction = Rimuovi contrassegno di oscuramento
+markup-delete-annotation = Elimina annotazione
+edit-delete-image = Elimina immagine
+edit-delete-text = Elimina testo
+markup-edit-note = Modifica nota
 page-n = Pagina { $n }
 page-failed = Impossibile mostrare questa pagina
 page-incomplete = Impossibile disegnare l’intera pagina. Prova una risoluzione più bassa.
@@ -1685,7 +1708,7 @@ default-app-toast = Apri i PDF con { $name }
 default-app-toast-about = Ora i file PDF si aprono in un'altra app.
 ocr-models = Riconoscimento del testo
 ocr-auto = Riconoscimento automatico del testo
-ocr-auto-about = Riconosce il testo nelle pagine scansionate mentre leggi. Se disattivato, usa il menu File per riconoscere le pagine su richiesta.
+ocr-auto-about = Riconosce il testo nelle pagine scansionate mentre leggi. Se disattivato, usa il menu Strumenti per riconoscere le pagine su richiesta.
 ocr-models-about = Legge meglio le scansioni. 31 MB, scaricati al primo utilizzo.
 all-commands = Tutti i comandi…
 mark-up = Annota
@@ -2542,7 +2565,7 @@ create-pdf-from-images = Crea PDF da immagini…
 # Start screen drop zone hint: people can drop PDFs or image files; $keys is the shortcut (⌘O).
 start-drop-hint-media = Trascina qui PDF o immagini, oppure premi { $keys }
 # File -> Export submenu: save pages as PNG, JPEG or WebP images.
-export-page-images = Immagini…
+export-page-images = Pagine come immagini…
 # Command palette and dialog title for export-page-images.
 export-as-images = Esporta pagine come immagini
 # Page thumbnail context menu: export selected pages as images.
@@ -3141,6 +3164,18 @@ a11y-sec-person = Da rivedere a mano
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = { $fail } su { $total } non superati
 a11y-sec-all-pass = Tutti i { $total } controlli superati
+a11y-status-pass = Superato
+a11y-status-fail = Non superato
+a11y-status-warn = Avviso
+a11y-status-info = Info
+a11y-status-not-applicable = Non applicabile
+a11y-pane-label = Viste dell’ispettore
+a11y-sec-warns = { $count ->
+    [one] 1 avviso
+   *[other] { $count } avvisi
+}
+a11y-figure-alt-saved = Testo alternativo salvato per la pagina { $page }, figura { $index }
+a11y-figure-decorative-saved = Pagina { $page }, figura { $index } contrassegnata come decorativa
 # Head strip states.
 a11y-checking-pages = Controllo di { $pages } pagine in corso…
 a11y-head-fails = { $fail ->
@@ -3383,6 +3418,33 @@ cert-changed = Il documento è stato modificato. Riapri la finestra di firma per
 cert-encrypted = Un PDF protetto da password non può essere firmato. Rimuovi la password, poi firma una copia.
 cert-about-field = Firma il campo “{ $field }” in una copia di “{ $name }”.
 cert-time-privacy = Il server riceve un’impronta della firma e, per una marca temporale di archiviazione, anche del documento. Il PDF resta sul dispositivo.
+cert-group-ready = Pronti per la firma
+cert-status-unmarked = Non contrassegnato per la firma
+cert-status-cant-sign = Non può firmare
+cert-status-future = Non ancora valido
+cert-status-blocked = Bloccato
+cert-status-other-use = Per altri usi
+cert-status-key = Chiave non supportata
+
+cert-unmarked-off = Questo certificato non è contrassegnato per la firma di documenti. Puoi consentirlo nelle Impostazioni.
+cert-unmarked-on = Consentito nelle Impostazioni. Le firme create con questo certificato potrebbero risultare non attendibili.
+cert-future = Questo certificato non è valido fino al { $date }. Scegli un altro certificato.
+cert-cant-sign = Questo certificato non consente le firme digitali. Scegli un altro certificato.
+cert-blocked = Il tuo sistema o la tua organizzazione non consente di firmare con questo certificato. Scegli un altro certificato.
+cert-other-use = Questo certificato è destinato ad altri usi, non alla firma di documenti. Scegli un altro certificato.
+cert-key-unsupported = Il tipo o la dimensione della chiave di questo certificato non sono supportati. Scegli un altro certificato.
+
+cert-issued-for = Emesso per: { $purposes }
+cert-use-sign-in = Accesso
+cert-use-smart-card = Accesso con smart card
+cert-use-email = Posta elettronica
+cert-use-website = Siti web
+cert-use-software = Software
+cert-use-timestamp = Marche temporali
+cert-use-status = Stato del certificato
+
+cert-unlock-again = Sblocca di nuovo il certificato per usare la nuova impostazione.
+cert-none-found = Nessun certificato con chiave privata trovato. Scegli un altro file o token.
 
 signatures-title = Firme
 signature-details = Dettagli della firma
@@ -3932,6 +3994,9 @@ cert-cloud-wait-signing = Firma in corso…
 cert-cloud-pin-needed = Inserisci il PIN di firma per continuare.
 
 settings-verification = Verifica
+settings-signing = Firma
+settings-non-doc-certs = Consenti certificati non contrassegnati per la firma
+settings-non-doc-certs-about = Comprende certificati di accesso e di posta elettronica, come quelli presenti sulle smart card aziendali. Le firme create con essi potrebbero risultare non attendibili.
 settings-cloud-add = Aggiungi fornitore…
 settings-cloud-empty = Nessun fornitore cloud
 settings-cloud-about = Aggiungi un fornitore CSC v2 per firmare con un certificato remoto.

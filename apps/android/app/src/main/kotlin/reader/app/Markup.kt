@@ -52,8 +52,10 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -140,6 +142,21 @@ private fun Modifier.fadedEdges(s: ScrollState) = graphicsLayer { compositingStr
     }
 }
 
+internal fun removalLabel(kind: Int): Int = when (kind) {
+    Edit.HIGHLIGHT -> R.string.markup_remove_highlight
+    Edit.UNDERLINE -> R.string.markup_remove_underline
+    // The mobile interface groups strike-throughs and wavy underlines together.
+    Edit.STRIKE -> R.string.markup_remove_text_mark
+    Edit.NOTE -> R.string.markup_delete_note
+    Edit.INK -> R.string.markup_delete_drawing
+    Edit.SQUARE, Edit.ARROW -> R.string.markup_delete_shape
+    Edit.TEXT_BOX -> R.string.markup_delete_text_box
+    Edit.SIGNATURE -> R.string.delete_signature
+    Edit.STAMP -> R.string.stamps_delete
+    Edit.IMAGE -> R.string.edit_delete_image
+    else -> R.string.markup_delete_annotation
+}
+
 /**
  * A selected annotation's actions: its colours (when it can take another), a text box's size, its
  * words (a note's; a text box is typed in where it is), Delete. [typing]: the text box typed in
@@ -167,7 +184,7 @@ internal fun AnnotBar(
             }
             if (annot.kind == Edit.TEXT_BOX && annot.restylable) TextSize(annot.width, onSize)
             if (annot.kind == Edit.NOTE || (annot.kind == Edit.TEXT_BOX && !typing)) {
-                TextButton(onClick = onEditText, modifier = Modifier.height(48.dp), shape = CAPSULE) { Text(stringResource(R.string.edit_text), color = t.text) }
+                TextButton(onClick = onEditText, modifier = Modifier.height(48.dp), shape = CAPSULE) { Text(stringResource(if (annot.kind == Edit.NOTE) R.string.markup_edit_note else R.string.edit_text), color = t.text) }
             }
             if (annot.turnable) {
                 // A stamp placed here: Turn 90°, Opacity, Save to my stamps (one's own).
@@ -187,7 +204,7 @@ internal fun AnnotBar(
                 if (stamp?.keepable == true) SmallIcon(R.drawable.ic_bookmark_add, stringResource(R.string.stamps_save_mine), onKeep)
                 VerticalDivider(Modifier.height(24.dp).padding(horizontal = 4.dp), color = t.border, thickness = 1.dp)
             }
-            SmallIcon(R.drawable.ic_trash, stringResource(R.string.delete), onDelete)
+            SmallIcon(R.drawable.ic_trash, stringResource(removalLabel(annot.kind)), onDelete)
             SmallIcon(R.drawable.ic_close, stringResource(R.string.done), onClose)
         }
     }
@@ -222,7 +239,7 @@ private fun TextSize(size: Float, onSize: (Float) -> Unit) {
 @Composable
 internal fun FileMissingBanner(name: String, onSaveCopy: () -> Unit) {
     val t = LocalTokens.current
-    Row(Modifier.fillMaxWidth().background(t.layer01).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().background(t.layer01).padding(start = 16.dp, end = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }, verticalAlignment = Alignment.CenterVertically) {
         Text(stringResource(R.string.file_missing, name), Modifier.weight(1f).padding(vertical = 12.dp), style = MaterialTheme.typography.bodyMedium, color = t.text)
         TextButton(onClick = onSaveCopy, shape = MaterialTheme.shapes.small) { Text(stringResource(R.string.save_copy), color = t.text) }
     }
@@ -232,7 +249,7 @@ internal fun FileMissingBanner(name: String, onSaveCopy: () -> Unit) {
 @Composable
 internal fun JournalFailedBanner() {
     val t = LocalTokens.current
-    Row(Modifier.fillMaxWidth().background(t.layer01).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().background(t.layer01).padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Assertive }, verticalAlignment = Alignment.CenterVertically) {
         Icon(painterResource(R.drawable.ic_r_error), null, Modifier.size(20.dp), tint = t.danger)
         Text(stringResource(R.string.journal_failed), Modifier.weight(1f).padding(start = 12.dp).padding(vertical = 12.dp), style = MaterialTheme.typography.bodyMedium, color = t.text)
     }
@@ -242,7 +259,7 @@ internal fun JournalFailedBanner() {
 @Composable
 internal fun RepairedBanner(onClose: () -> Unit) {
     val t = LocalTokens.current
-    Row(Modifier.fillMaxWidth().background(t.layer01).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().background(t.layer01).padding(start = 16.dp, end = 4.dp).semantics { liveRegion = LiveRegionMode.Polite }, verticalAlignment = Alignment.CenterVertically) {
         Text(stringResource(R.string.repaired_notice, stringResource(R.string.app_name)), Modifier.weight(1f).padding(vertical = 12.dp), style = MaterialTheme.typography.bodyMedium, color = t.text)
         IconButton(onClick = onClose) { Icon(painterResource(R.drawable.ic_r_close), stringResource(R.string.close), Modifier.size(20.dp), tint = t.icon) }
     }

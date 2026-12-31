@@ -196,6 +196,14 @@ log-file = Файл журнала
 log-not-written = Не записывается: нет папки для журнала
 menu-file = Файл
 menu-edit = Правка
+menu-new = Создать
+menu-from-images = Из изображений…
+menu-print-pdf = PDF для печати…
+menu-pdfa = PDF/A…
+menu-layout = Макет
+menu-go = Переход
+menu-insert = Вставить
+menu-margins = Поля
 menu-view = Вид
 menu-bookmarks = Закладки
 menu-window = Окно
@@ -209,7 +217,7 @@ save-as-pdf = Сохранить как PDF…
 print = Печать…
 print-all-tabs = Печать всех вкладок…
 export = Экспорт
-export-text = Текст…
+export-text = Обычный текст…
 export-markdown = Markdown…
 export-word = Word…
 export-excel = Excel…
@@ -345,6 +353,21 @@ markup-move-right = Сдвинуть вправо
 markup-move-up = Сдвинуть вверх
 markup-move-down = Сдвинуть вниз
 markup-delete-note = Удалить примечание
+markup-remove-highlight = Убрать выделение
+markup-remove-underline = Убрать подчёркивание
+markup-remove-strike = Убрать зачёркивание
+markup-remove-squiggly = Убрать волнистое подчёркивание
+markup-remove-text-mark = Убрать разметку текста
+markup-delete-drawing = Удалить рисунок
+markup-delete-shape = Удалить фигуру
+markup-delete-text-box = Удалить текстовое поле
+markup-delete-callout = Удалить выноску
+markup-delete-measurement = Удалить измерение
+markup-remove-redaction = Убрать отметку скрытия
+markup-delete-annotation = Удалить аннотацию
+edit-delete-image = Удалить изображение
+edit-delete-text = Удалить текст
+markup-edit-note = Изменить примечание
 page-n = Страница { $n }
 page-failed = Не удалось показать эту страницу
 page-incomplete = Не удалось отрисовать страницу целиком. Попробуйте уменьшить разрешение.
@@ -1706,7 +1729,7 @@ default-app-toast = Открывать PDF в { $name }
 default-app-toast-about = Теперь PDF-файлы открываются в другом приложении.
 ocr-models = Распознавание текста
 ocr-auto = Автоматическое распознавание текста
-ocr-auto-about = Распознаёт текст на сканированных страницах во время чтения. Если выключено, распознавайте страницы по мере необходимости в меню «Файл».
+ocr-auto-about = Распознаёт текст на сканированных страницах во время чтения. Если выключено, распознавайте страницы по мере необходимости в меню «Инструменты».
 ocr-models-about = Лучше распознаёт сканы. 31 МБ, загружается при первой необходимости.
 all-commands = Все команды…
 mark-up = Разметка
@@ -2583,7 +2606,7 @@ create-pdf-from-images = Создать PDF из изображений…
 # Start screen drop zone hint: people can drop PDFs or image files; $keys is the shortcut (⌘O).
 start-drop-hint-media = Перетащите сюда PDF или изображения либо нажмите { $keys }
 # File -> Export submenu: save pages as PNG, JPEG or WebP images.
-export-page-images = Изображения…
+export-page-images = Страницы как изображения…
 # Command palette and dialog title for export-page-images.
 export-as-images = Экспортировать страницы как изображения
 # Page thumbnail context menu: export selected pages as images.
@@ -3254,6 +3277,20 @@ a11y-sec-person = Нужна проверка
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = Не пройдено: { $fail } из { $total }
 a11y-sec-all-pass = Пройдено проверок: { $total }
+a11y-status-pass = Пройдено
+a11y-status-fail = Не пройдено
+a11y-status-warn = Предупреждение
+a11y-status-info = Сведения
+a11y-status-not-applicable = Не применимо
+a11y-pane-label = Виды инспектора
+a11y-sec-warns = { $count ->
+    [one] { $count } предупреждение
+    [few] { $count } предупреждения
+    [many] { $count } предупреждений
+   *[other] { $count } предупреждения
+}
+a11y-figure-alt-saved = Сохранён альтернативный текст для страницы { $page }, рисунок { $index }
+a11y-figure-decorative-saved = Страница { $page }, рисунок { $index } помечен как декоративный
 # Head strip states.
 a11y-checking-pages = Проверка страниц: { $pages }…
 a11y-head-fails = { $fail ->
@@ -3516,6 +3553,30 @@ cert-changed = Документ изменился. Снова откройте 
 cert-encrypted = PDF, защищённый паролем, нельзя подписать. Удалите пароль, затем подпишите копию.
 cert-about-field = Подпишите поле «{ $field }» в копии файла «{ $name }».
 cert-time-privacy = Сервер получает хеш подписи, а для архивной метки времени — ещё и хеш документа. PDF остаётся на этом устройстве.
+cert-group-ready = Готовы к подписанию
+cert-status-unmarked = Не для подписи
+cert-status-cant-sign = Не может подписать
+cert-status-future = Ещё не действует
+cert-status-blocked = Заблокирован
+cert-status-other-use = Другое назначение
+cert-status-key = Неподдерживаемый ключ
+cert-unmarked-off = Этот сертификат не отмечен для подписания документов. Его можно разрешить в настройках.
+cert-unmarked-on = Разрешён в настройках. Подписи, сделанные с помощью этого сертификата, могут оказаться недоверенными.
+cert-future = Этот сертификат не действует до { $date }. Выберите другой сертификат.
+cert-cant-sign = Этот сертификат не разрешает цифровые подписи. Выберите другой сертификат.
+cert-blocked = Ваша система или организация не разрешает подписывать этим сертификатом. Выберите другой сертификат.
+cert-other-use = Этот сертификат предназначен для других целей, а не для подписания документов. Выберите другой сертификат.
+cert-key-unsupported = Тип или размер ключа этого сертификата не поддерживается. Выберите другой сертификат.
+cert-issued-for = Выдан для: { $purposes }
+cert-use-sign-in = Вход
+cert-use-smart-card = Вход по смарт-карте
+cert-use-email = Электронная почта
+cert-use-website = Веб-сайты
+cert-use-software = Программное обеспечение
+cert-use-timestamp = Метки времени
+cert-use-status = Статус сертификата
+cert-unlock-again = Разблокируйте сертификат ещё раз, чтобы применить новый параметр.
+cert-none-found = Сертификаты с закрытым ключом не найдены. Выберите другой файл или токен.
 
 signatures-title = Подписи
 signature-details = Сведения о подписи
@@ -4077,6 +4138,9 @@ sig-eutl-try-again = Повторить
 
 ## Settings rows for signatures and cloud signing providers.
 settings-signatures = Подписи
+settings-signing = Подписание
+settings-non-doc-certs = Разрешить сертификаты, не отмеченные для подписи
+settings-non-doc-certs-about = Включает сертификаты для входа и электронной почты, например на корпоративных смарт-картах. Подписи, созданные с их помощью, могут оказаться недоверенными.
 settings-cloud-providers = Поставщики облачной подписи
 settings-cloud-remove = Удалить
 settings-cloud-remove-named = Удалить { $name }

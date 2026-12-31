@@ -185,14 +185,14 @@ vello = { path = "vendor/vello" }
 # compile a bare -2147483648 literal to 0x7fffffff (#920).
 vello_shaders = { path = "vendor/vello_shaders" }
 
-# OpenHarmony Rune tree: littlezhuxzz/rune unified OHOS fork (fdf860a21c) merged with upstream
-# 7939f54ef, including the darkline OHOS C ABI adapters, emulator CPU fallback,
+# OpenHarmony Rune tree: littlezhuxzz/rune unified OHOS fork merged with upstream
+# d93f5599, including the darkline OHOS C ABI adapters, emulator CPU fallback,
 # opencode camera/screen/network/runtime-permission bridges, and RuneCord voice/SIP UX.
 [patch."https://github.com/anomalyco/rune"]
-rune = { git = "https://github.com/littlezhuxzz/rune", rev = "fdf860a21cec07d754a0adab9dbcacc2857d9be4" }
-rune-kit = { git = "https://github.com/littlezhuxzz/rune", rev = "fdf860a21cec07d754a0adab9dbcacc2857d9be4" }
-rune-theme-opencode = { git = "https://github.com/littlezhuxzz/rune", rev = "fdf860a21cec07d754a0adab9dbcacc2857d9be4" }
-rune-gpu = { git = "https://github.com/littlezhuxzz/rune", rev = "fdf860a21cec07d754a0adab9dbcacc2857d9be4" }
-rune-core = { git = "https://github.com/littlezhuxzz/rune", rev = "fdf860a21cec07d754a0adab9dbcacc2857d9be4" }
-rune-render-core = { git = "https://github.com/littlezhuxzz/rune", rev = "fdf860a21cec07d754a0adab9dbcacc2857d9be4" }
-rune-wgsl = { git = "https://github.com/littlezhuxzz/rune", rev = "fdf860a21cec07d754a0adab9dbcacc2857d9be4" }
+rune = { git = "https://github.com/littlezhuxzz/rune", rev = "b97dae4d9a4493f43d58287dc1d8bb46365bffd9" }
+rune-kit = { git = "https://github.com/littlezhuxzz/rune", rev = "b97dae4d9a4493f43d58287dc1d8bb46365bffd9" }
+rune-theme-opencode = { git = "https://github.com/littlezhuxzz/rune", rev = "b97dae4d9a4493f43d58287dc1d8bb46365bffd9" }
+rune-gpu = { git = "https://github.com/littlezhuxzz/rune", rev = "b97dae4d9a4493f43d58287dc1d8bb46365bffd9" }
+rune-core = { git = "https://github.com/littlezhuxzz/rune", rev = "b97dae4d9a4493f43d58287dc1d8bb46365bffd9" }
+rune-render-core = { git = "https://github.com/littlezhuxzz/rune", rev = "b97dae4d9a4493f43d58287dc1d8bb46365bffd9" }
+rune-wgsl = { git = "https://github.com/littlezhuxzz/rune", rev = "b97dae4d9a4493f43d58287dc1d8bb46365bffd9" }

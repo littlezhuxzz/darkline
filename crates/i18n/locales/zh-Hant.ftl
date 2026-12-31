@@ -166,6 +166,14 @@ log-file = 記錄檔
 log-not-written = 未寫入：沒有放置記錄檔的資料夾
 menu-file = 檔案
 menu-edit = 編輯
+menu-new = 新增
+menu-from-images = 從影像…
+menu-print-pdf = 列印用 PDF…
+menu-pdfa = PDF/A…
+menu-layout = 版面配置
+menu-go = 前往
+menu-insert = 插入
+menu-margins = 頁邊距
 menu-view = 顯示
 menu-bookmarks = 書籤
 menu-window = 視窗
@@ -179,7 +187,7 @@ save-as-pdf = 儲存為 PDF…
 print = 列印…
 print-all-tabs = 列印所有標籤頁…
 export = 匯出
-export-text = 文字…
+export-text = 純文字…
 export-markdown = Markdown…
 export-word = Word…
 export-excel = Excel…
@@ -308,6 +316,21 @@ markup-move-right = 右移
 markup-move-up = 上移
 markup-move-down = 下移
 markup-delete-note = 刪除註記
+markup-remove-highlight = 移除螢光標示
+markup-remove-underline = 移除底線
+markup-remove-strike = 移除刪除線
+markup-remove-squiggly = 移除波浪底線
+markup-remove-text-mark = 移除文字標示
+markup-delete-drawing = 刪除墨跡
+markup-delete-shape = 刪除形狀
+markup-delete-text-box = 刪除文字方塊
+markup-delete-callout = 刪除標註
+markup-delete-measurement = 刪除測量值
+markup-remove-redaction = 移除塗黑標示
+markup-delete-annotation = 刪除註解
+edit-delete-image = 刪除影像
+edit-delete-text = 刪除文字
+markup-edit-note = 編輯註記
 page-n = 第 { $n } 頁
 page-failed = 無法顯示此頁面
 page-incomplete = 無法完整繪製頁面。請嘗試降低解析度。
@@ -1562,7 +1585,7 @@ default-app-toast = 以 { $name } 打開 PDF
 default-app-toast-about = PDF 檔案現在會以其他 App 打開。
 ocr-models = 文字辨識
 ocr-auto = 自動文字辨識
-ocr-auto-about = 閱讀時辨識掃描頁面中的文字。關閉時，可在「檔案」選單中視需要辨識頁面。
+ocr-auto-about = 閱讀時辨識掃描頁面中的文字。關閉時，可在「工具」選單中視需要辨識頁面。
 ocr-models-about = 讓掃描檔的辨識更準確。31 MB，首次需要時下載。
 all-commands = 所有指令…
 mark-up = 標示
@@ -2408,7 +2431,7 @@ create-pdf-from-images = 從影像建立 PDF…
 # Start screen drop zone hint: people can drop PDFs or image files; $keys is the shortcut (⌘O).
 start-drop-hint-media = 將 PDF 或影像拖放到這裡，或按 { $keys }
 # File -> Export submenu: save pages as PNG, JPEG or WebP images.
-export-page-images = 影像…
+export-page-images = 將頁面匯出為影像…
 # Command palette and dialog title for export-page-images.
 export-as-images = 將頁面匯出為影像
 # Page thumbnail context menu: export selected pages as images.
@@ -2895,6 +2918,17 @@ a11y-sec-person = 需要人工確認
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = { $total } 項中有 { $fail } 項未通過
 a11y-sec-all-pass = 全部 { $total } 項皆通過
+a11y-status-pass = 通過
+a11y-status-fail = 未通過
+a11y-status-warn = 警告
+a11y-status-info = 資訊
+a11y-status-not-applicable = 不適用
+a11y-pane-label = 檢查器檢視
+a11y-sec-warns = { $count ->
+   *[other] { $count } 項警告
+}
+a11y-figure-alt-saved = 已為第 { $page } 頁的圖形 { $index } 儲存替代文字
+a11y-figure-decorative-saved = 已將第 { $page } 頁的圖形 { $index } 標記為裝飾
 # Head strip states.
 a11y-checking-pages = 正在檢查 { $pages } 頁…
 a11y-head-fails = { $fail ->
@@ -3127,6 +3161,47 @@ cert-changed = 文件已變更。請重新開啟簽署對話框以檢查文件�
 cert-encrypted = 受密碼保護的 PDF 無法簽署。請先移除密碼，再簽署副本。
 cert-about-field = 在「{ $name }」的副本中簽署「{ $field }」欄位。
 cert-time-privacy = 伺服器會收到簽章的雜湊值。加入封存時間戳記時，也會傳送文件的雜湊值。PDF 會留在此裝置上。
+
+# Certificate picker, heading over certificates that can sign.
+cert-group-ready = 可簽署
+# Badge and picker heading. Keep it short.
+cert-status-unmarked = 未標示為簽署
+# Badge and picker heading. Keep it short.
+cert-status-cant-sign = 無法簽署
+# Badge. Keep it short.
+cert-status-future = 尚未生效
+# Badge. Keep it short.
+cert-status-blocked = 已封鎖
+# Badge: the certificate was issued for something else. Keep it short.
+cert-status-other-use = 其他用途
+# Badge. Keep it short.
+cert-status-key = 不支援的金鑰
+
+# Notice while the setting is off; an Open settings button follows.
+cert-unmarked-off = 此憑證未標示用於文件簽署。你可以在設定中允許使用。
+# Notice while the setting is on.
+cert-unmarked-on = 已在設定中允許使用。使用此憑證製作的簽章可能會顯示為不受信任。
+# $date is the first day the certificate is valid.
+cert-future = 此憑證要到 { $date } 才有效。請選擇其他憑證。
+cert-cant-sign = 此憑證不允許數位簽章。請選擇其他憑證。
+cert-blocked = 你的系統或組織不允許使用此憑證簽署。請選擇其他憑證。
+cert-other-use = 此憑證用於其他用途，並非文件簽署。請選擇其他憑證。
+cert-key-unsupported = 不支援此憑證的金鑰類型或大小。請選擇其他憑證。
+
+# $purposes is a list of the uses below, separated by “ · ”.
+cert-issued-for = 簽發用途：{ $purposes }
+cert-use-sign-in = 登入
+cert-use-smart-card = 智慧卡登入
+cert-use-email = 電子郵件
+cert-use-website = 網站
+cert-use-software = 軟體
+cert-use-timestamp = 時間戳記
+cert-use-status = 憑證狀態
+
+# Above the PIN or password after the setting was turned on.
+cert-unlock-again = 請再次解鎖憑證以使用新設定。
+# The chosen file or token has no usable certificate and key pair.
+cert-none-found = 找不到具有私密金鑰的憑證。請選擇其他檔案或權杖。
 
 signatures-title = 簽章
 signature-details = 簽章詳細資訊
@@ -3790,6 +3865,12 @@ cert-cloud-wait-signing = 正在簽署…
 cert-cloud-pin-needed = 請輸入簽署 PIN 以繼續。
 
 settings-verification = 驗證
+# Settings section heading for signing with certificates.
+settings-signing = 簽署
+# Settings switch: allow certificates without a document-signing purpose.
+settings-non-doc-certs = 允許未標示用於簽署的憑證
+# The description under that switch.
+settings-non-doc-certs-about = 包括登入和電子郵件憑證，例如公司智慧卡上的憑證。使用這些憑證製作的簽章可能會顯示為不受信任。
 settings-cloud-add = 加入供應商…
 settings-cloud-empty = 尚無雲端供應商
 settings-cloud-about = 加入 CSC v2 供應商以使用遠端憑證簽署。

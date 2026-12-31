@@ -219,6 +219,14 @@ log-file = ملف السجل
 log-not-written = لم تتم الكتابة: لا يوجد مجلد للسجلات
 menu-file = ملف
 menu-edit = تحرير
+menu-new = جديد
+menu-from-images = من صور…
+menu-print-pdf = PDF جاهز للطباعة…
+menu-pdfa = PDF/A…
+menu-layout = التخطيط
+menu-go = انتقال
+menu-insert = إدراج
+menu-margins = الهوامش
 menu-view = عرض
 menu-bookmarks = الإشارات المرجعية
 menu-window = نافذة
@@ -232,7 +240,7 @@ save-as-pdf = حفظ بصيغة PDF…
 print = طباعة…
 print-all-tabs = طباعة كل علامات التبويب…
 export = تصدير
-export-text = نص…
+export-text = نص عادي…
 export-markdown = Markdown…
 export-word = Word…
 export-excel = Excel…
@@ -366,6 +374,21 @@ markup-move-right = انقل لليمين
 markup-move-up = انقل للأعلى
 markup-move-down = انقل للأسفل
 markup-delete-note = حذف الملاحظة
+markup-remove-highlight = إزالة التظليل
+markup-remove-underline = إزالة التسطير
+markup-remove-strike = إزالة الشطب
+markup-remove-squiggly = إزالة التسطير المتموج
+markup-remove-text-mark = إزالة علامة النص
+markup-delete-drawing = حذف الرسم
+markup-delete-shape = حذف الشكل
+markup-delete-text-box = حذف مربع النص
+markup-delete-callout = حذف وسيلة الشرح
+markup-delete-measurement = حذف القياس
+markup-remove-redaction = إزالة علامة الحجب
+markup-delete-annotation = حذف التعليق التوضيحي
+edit-delete-image = حذف الصورة
+edit-delete-text = حذف النص
+markup-edit-note = تحرير الملاحظة
 page-n = صفحة { $n }
 page-failed = تعذر عرض هذه الصفحة
 page-incomplete = تعذّر رسم الصفحة بالكامل. جرّب دقة أقل.
@@ -1787,7 +1810,7 @@ default-app-toast = فتح ملفات PDF باستخدام { $name }
 default-app-toast-about = تُفتح ملفات PDF الآن في تطبيق آخر.
 ocr-models = التعرف على النص
 ocr-auto = التعرف التلقائي على النص
-ocr-auto-about = يتعرف على النص في الصفحات الممسوحة ضوئيًا أثناء القراءة. عند إيقافه، استخدم قائمة «ملف» للتعرف على الصفحات عند الحاجة.
+ocr-auto-about = يتعرف على النص في الصفحات الممسوحة ضوئيًا أثناء القراءة. عند إيقافه، استخدم قائمة «الأدوات» للتعرف على الصفحات عند الحاجة.
 ocr-models-about = يحسّن قراءة الصفحات الممسوحة ضوئيًا. 31 ميغابايت، يُنزَّل عند الحاجة إليه أول مرة.
 all-commands = جميع الأوامر…
 mark-up = تعليم
@@ -2674,7 +2697,7 @@ see-whats-new = اطّلع على الجديد
 merge-pdfs = دمج ملفات PDF…
 create-pdf-from-images = إنشاء PDF من الصور…
 start-drop-hint-media = أفلت ملفات PDF أو الصور هنا، أو اضغط { $keys }
-export-page-images = الصور…
+export-page-images = الصفحات كصور…
 export-as-images = تصدير الصفحات كصور
 page-export-as-images = تصدير كصور…
 export-embedded-images = الصور المضمّنة…
@@ -3384,6 +3407,22 @@ a11y-sec-person = يحتاج إلى شخص
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = فشل { $fail } من أصل { $total }
 a11y-sec-all-pass = نجحت جميع الفحوص ({ $total })
+a11y-status-pass = نجح
+a11y-status-fail = فشل
+a11y-status-warn = تحذير
+a11y-status-info = معلومة
+a11y-status-not-applicable = لا ينطبق
+a11y-pane-label = طرق عرض الفاحص
+a11y-sec-warns = { $count ->
+    [zero] لا توجد تحذيرات
+    [one] تحذير واحد
+    [two] تحذيران
+    [few] { $count } تحذيرات
+    [many] { $count } تحذيرًا
+   *[other] { $count } تحذير
+}
+a11y-figure-alt-saved = تم حفظ النص البديل للصفحة { $page }، الشكل { $index }
+a11y-figure-decorative-saved = تم تحديد الصفحة { $page }، الشكل { $index } كعنصر زخرفي
 # Head strip states.
 a11y-checking-pages = جارٍ فحص الصفحات ({ $pages })…
 a11y-head-fails = { $fail ->
@@ -3666,6 +3705,33 @@ cert-changed = تغيّر المستند. أعد فتح مربع حوار الت
 cert-encrypted = لا يمكن توقيع ملف PDF محمي بكلمة سر. أزل كلمة السر، ثم وقّع نسخة.
 cert-about-field = وقّع الحقل «{ $field }» في نسخة من «{ $name }».
 cert-time-privacy = يتلقى الخادم بصمة التوقيع وبصمة المستند عند إضافة طابع زمني للأرشفة. يبقى ملف PDF على هذا الجهاز.
+cert-group-ready = جاهزة للتوقيع
+cert-status-unmarked = غير مخصصة للتوقيع
+cert-status-cant-sign = لا يمكنها التوقيع
+cert-status-future = غير سارية بعد
+cert-status-blocked = محظورة
+cert-status-other-use = لاستخدامات أخرى
+cert-status-key = مفتاح غير مدعوم
+
+cert-unmarked-off = هذه الشهادة غير مخصصة لتوقيع المستندات. يمكنك السماح بها في الإعدادات.
+cert-unmarked-on = مسموح بها في الإعدادات. قد تظهر التوقيعات الموقّعة بهذه الشهادة على أنها غير موثوقة.
+cert-future = هذه الشهادة غير سارية حتى { $date }. اختر شهادة أخرى.
+cert-cant-sign = هذه الشهادة لا تسمح بالتوقيعات الرقمية. اختر شهادة أخرى.
+cert-blocked = لا يسمح نظامك أو مؤسستك بالتوقيع باستخدام هذه الشهادة. اختر شهادة أخرى.
+cert-other-use = هذه الشهادة مخصصة لاستخدامات أخرى، وليس لتوقيع المستندات. اختر شهادة أخرى.
+cert-key-unsupported = نوع مفتاح هذه الشهادة أو حجمه غير مدعوم. اختر شهادة أخرى.
+
+cert-issued-for = صادرة لـ: { $purposes }
+cert-use-sign-in = تسجيل الدخول
+cert-use-smart-card = تسجيل الدخول بالبطاقة الذكية
+cert-use-email = البريد الإلكتروني
+cert-use-website = المواقع الإلكترونية
+cert-use-software = البرامج
+cert-use-timestamp = الطوابع الزمنية
+cert-use-status = حالة الشهادة
+
+cert-unlock-again = افتح قفل الشهادة مرة أخرى لاستخدام الإعداد الجديد.
+cert-none-found = لم يُعثر على شهادات بمفتاح خاص. اختر ملفًا أو رمزًا مميزًا آخر.
 
 signatures-title = التوقيعات
 signature-details = تفاصيل التوقيع
@@ -4256,6 +4322,9 @@ cert-cloud-wait-signing = جارٍ التوقيع…
 cert-cloud-pin-needed = أدخل رمز PIN للتوقيع للمتابعة.
 
 settings-verification = التحقق
+settings-signing = التوقيع
+settings-non-doc-certs = السماح بالشهادات غير المخصصة للتوقيع
+settings-non-doc-certs-about = تتضمن شهادات تسجيل الدخول والبريد الإلكتروني، مثل تلك الموجودة على البطاقات الذكية للشركات. قد تظهر التوقيعات الموقّعة بها على أنها غير موثوقة.
 settings-cloud-add = إضافة مزوّد…
 settings-cloud-empty = لا يوجد مزوّدون سحابيون بعد
 settings-cloud-about = أضف مزوّد CSC v2 للتوقيع بشهادة عن بُعد.

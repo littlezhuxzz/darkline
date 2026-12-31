@@ -202,6 +202,14 @@ log-file = Arquivo de log
 log-not-written = Não gravado: não há pasta de logs
 menu-file = Arquivo
 menu-edit = Editar
+menu-new = Novo
+menu-from-images = De imagens…
+menu-print-pdf = PDF pronto para impressão…
+menu-pdfa = PDF/A…
+menu-layout = Layout
+menu-go = Ir
+menu-insert = Inserir
+menu-margins = Margens
 menu-view = Visualizar
 menu-bookmarks = Favoritos
 menu-window = Janela
@@ -215,7 +223,7 @@ save-as-pdf = Salvar como PDF…
 print = Imprimir…
 print-all-tabs = Imprimir todas as abas…
 export = Exportar
-export-text = Texto…
+export-text = Texto sem formatação…
 export-markdown = Markdown…
 export-word = Word…
 export-excel = Excel…
@@ -349,6 +357,21 @@ markup-move-right = Mover para a direita
 markup-move-up = Mover para cima
 markup-move-down = Mover para baixo
 markup-delete-note = Apagar nota
+markup-remove-highlight = Remover realce
+markup-remove-underline = Remover sublinhado
+markup-remove-strike = Remover rasurado
+markup-remove-squiggly = Remover sublinhado ondulado
+markup-remove-text-mark = Remover marcação de texto
+markup-delete-drawing = Apagar desenho
+markup-delete-shape = Apagar forma
+markup-delete-text-box = Apagar caixa de texto
+markup-delete-callout = Apagar balão de chamada
+markup-delete-measurement = Apagar medição
+markup-remove-redaction = Remover marca de tarja
+markup-delete-annotation = Apagar anotação
+edit-delete-image = Apagar imagem
+edit-delete-text = Apagar texto
+markup-edit-note = Editar nota
 page-n = Página { $n }
 page-failed = Não foi possível mostrar esta página
 page-incomplete = Não foi possível desenhar a página inteira. Tente uma resolução menor.
@@ -1685,7 +1708,7 @@ default-app-toast = Abrir PDFs com o { $name }
 default-app-toast-about = Os arquivos PDF agora abrem em outro app.
 ocr-models = Reconhecimento de texto
 ocr-auto = Reconhecimento automático de texto
-ocr-auto-about = Reconhece texto em páginas digitalizadas enquanto você lê. Se desativado, use o menu Arquivo para reconhecer páginas sob demanda.
+ocr-auto-about = Reconhece texto em páginas digitalizadas enquanto você lê. Se desativado, use o menu Ferramentas para reconhecer páginas sob demanda.
 ocr-models-about = Lê digitalizações melhor. 31 MB, baixados quando necessário pela primeira vez.
 all-commands = Todos os comandos…
 mark-up = Marcação
@@ -2543,7 +2566,7 @@ create-pdf-from-images = Criar PDF a partir de imagens…
 # Start screen drop zone hint: people can drop PDFs or image files; $keys is the shortcut (⌘O).
 start-drop-hint-media = Solte PDFs ou imagens aqui, ou pressione { $keys }
 # File -> Export submenu: save pages as PNG, JPEG or WebP images.
-export-page-images = Imagens…
+export-page-images = Páginas como imagens…
 # Command palette and dialog title for export-page-images.
 export-as-images = Exportar páginas como imagens
 # Page thumbnail context menu: export selected pages as images.
@@ -3142,6 +3165,18 @@ a11y-sec-person = Precisa de uma pessoa
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = { $fail } de { $total } falham
 a11y-sec-all-pass = Todas as { $total } passam
+a11y-status-pass = Aprovado
+a11y-status-fail = Falha
+a11y-status-warn = Aviso
+a11y-status-info = Info
+a11y-status-not-applicable = Não se aplica
+a11y-pane-label = Visualizações do inspetor
+a11y-sec-warns = { $count ->
+    [one] 1 aviso
+   *[other] { $count } avisos
+}
+a11y-figure-alt-saved = Texto alternativo salvo para a página { $page }, figura { $index }
+a11y-figure-decorative-saved = Página { $page }, figura { $index } marcada como decorativa
 # Head strip states.
 a11y-checking-pages = Verificando { $pages } páginas…
 a11y-head-fails = { $fail ->
@@ -3941,3 +3976,36 @@ cert-cloud-ca-custom = Certificado de AC personalizado
 cert-cloud-digest = O PDF fica neste dispositivo. Só o hash é enviado para assinatura.
 cert-cloud-unverified = Não verificado
 cert-options = Opções
+
+## Signing certificate settings and picker status.
+settings-signing = Assinatura
+settings-non-doc-certs = Permitir certificados não marcados para assinatura
+settings-non-doc-certs-about = Inclui certificados de login e de e-mail, como os de cartões inteligentes da empresa. As assinaturas feitas com eles podem aparecer como não confiáveis.
+
+cert-group-ready = Prontos para assinar
+cert-status-unmarked = Não marcado para assinatura
+cert-status-cant-sign = Não pode assinar
+cert-status-future = Ainda não válido
+cert-status-blocked = Bloqueado
+cert-status-other-use = Para outros usos
+cert-status-key = Chave não suportada
+
+cert-unmarked-off = Este certificado não está marcado para assinatura de documentos. Você pode permiti-lo nas Configurações.
+cert-unmarked-on = Permitido nas Configurações. As assinaturas feitas com este certificado podem aparecer como não confiáveis.
+cert-future = Este certificado não é válido até { $date }. Escolha outro certificado.
+cert-cant-sign = Este certificado não permite assinaturas digitais. Escolha outro certificado.
+cert-blocked = Seu sistema ou sua organização não permite assinar com este certificado. Escolha outro certificado.
+cert-other-use = Este certificado é para outros usos, não para assinatura de documentos. Escolha outro certificado.
+cert-key-unsupported = O tipo ou tamanho de chave deste certificado não é suportado. Escolha outro certificado.
+
+cert-issued-for = Emitido para: { $purposes }
+cert-use-sign-in = Login
+cert-use-smart-card = Login com cartão inteligente
+cert-use-email = E-mail
+cert-use-website = Sites
+cert-use-software = Software
+cert-use-timestamp = Carimbos de tempo
+cert-use-status = Status do certificado
+
+cert-unlock-again = Desbloqueie o certificado novamente para usar a nova configuração.
+cert-none-found = Nenhum certificado com chave privada foi encontrado. Escolha outro arquivo ou token.

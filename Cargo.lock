@@ -1031,7 +1031,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2951,7 +2951,7 @@ dependencies = [
 [[package]]
 name = "procwatch"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
 ]
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "reader-cli"
-version = "1.9.3"
+version = "1.9.16"
 dependencies = [
  "clap",
  "flate2",
@@ -3190,7 +3190,7 @@ dependencies = [
 
 [[package]]
 name = "reader-desktop"
-version = "1.9.3"
+version = "1.9.16"
 dependencies = [
  "base64 0.22.1",
  "embed-resource",
@@ -3426,6 +3426,8 @@ dependencies = [
  "kurbo",
  "libc",
  "memmap2",
+ "objc2",
+ "objc2-foundation",
  "png",
  "rayon",
  "reader-core",
@@ -3865,7 +3867,7 @@ dependencies = [
 [[package]]
 name = "rune"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -3914,7 +3916,7 @@ dependencies = [
 [[package]]
 name = "rune-a11y"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-core",
  "rune-dbus",
@@ -3926,17 +3928,17 @@ dependencies = [
 [[package]]
 name = "rune-alloc"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-audio"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-codecs"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-deflate",
 ]
@@ -3944,7 +3946,7 @@ dependencies = [
 [[package]]
 name = "rune-core"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "js-sys",
  "libc",
@@ -3960,7 +3962,7 @@ dependencies = [
 [[package]]
 name = "rune-cpu-boot"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "procwatch",
@@ -3973,7 +3975,7 @@ dependencies = [
 [[package]]
 name = "rune-dbus"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
  "rune-core",
@@ -3982,12 +3984,12 @@ dependencies = [
 [[package]]
 name = "rune-deflate"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-devtools"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "libc",
@@ -4015,7 +4017,7 @@ dependencies = [
 [[package]]
 name = "rune-edit"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "js-sys",
  "rune-core",
@@ -4026,7 +4028,7 @@ dependencies = [
 [[package]]
 name = "rune-el"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "procwatch",
  "rune-a11y",
@@ -4048,7 +4050,7 @@ dependencies = [
 [[package]]
 name = "rune-font"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-alloc",
  "rune-unicode",
@@ -4057,7 +4059,7 @@ dependencies = [
 [[package]]
 name = "rune-gpu"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -4078,7 +4080,7 @@ dependencies = [
 [[package]]
 name = "rune-headless"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune",
 ]
@@ -4086,7 +4088,7 @@ dependencies = [
 [[package]]
 name = "rune-host"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -4125,12 +4127,12 @@ dependencies = [
 [[package]]
 name = "rune-hunspell"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-image"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "js-sys",
  "procwatch",
@@ -4149,22 +4151,22 @@ dependencies = [
 [[package]]
 name = "rune-jpeg"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-json"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-justify"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-kit"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-kit-core",
 ]
@@ -4172,7 +4174,7 @@ dependencies = [
 [[package]]
 name = "rune-kit-core"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "procwatch",
  "rune",
@@ -4185,12 +4187,12 @@ dependencies = [
 [[package]]
 name = "rune-layout"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-media-av"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -4211,7 +4213,7 @@ dependencies = [
 [[package]]
 name = "rune-media-surface"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -4230,7 +4232,7 @@ dependencies = [
 [[package]]
 name = "rune-motion"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-alloc",
 ]
@@ -4238,12 +4240,12 @@ dependencies = [
 [[package]]
 name = "rune-objc"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-paint"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "rune-core",
@@ -4253,7 +4255,7 @@ dependencies = [
 [[package]]
 name = "rune-present"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-core",
  "rune-motion",
@@ -4262,7 +4264,7 @@ dependencies = [
 [[package]]
 name = "rune-preview"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
  "rune-json",
@@ -4271,7 +4273,7 @@ dependencies = [
 [[package]]
 name = "rune-rand"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
 ]
@@ -4279,7 +4281,7 @@ dependencies = [
 [[package]]
 name = "rune-render-core"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "libc",
@@ -4299,7 +4301,7 @@ dependencies = [
 [[package]]
 name = "rune-render-fx"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "procwatch",
@@ -4319,7 +4321,7 @@ dependencies = [
 [[package]]
 name = "rune-runtime"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "procwatch",
@@ -4343,7 +4345,7 @@ dependencies = [
 [[package]]
 name = "rune-runtime-a11y"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "procwatch",
  "rune-a11y",
@@ -4359,7 +4361,7 @@ dependencies = [
 [[package]]
 name = "rune-runtime-paint"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "procwatch",
@@ -4382,7 +4384,7 @@ dependencies = [
 [[package]]
 name = "rune-shape"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-core",
 ]
@@ -4390,7 +4392,7 @@ dependencies = [
 [[package]]
 name = "rune-shell"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "js-sys",
  "libc",
@@ -4418,7 +4420,7 @@ dependencies = [
 [[package]]
 name = "rune-spell"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "js-sys",
  "procwatch",
@@ -4434,7 +4436,7 @@ dependencies = [
 [[package]]
 name = "rune-staging"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-core",
  "rune-gpu",
@@ -4443,7 +4445,7 @@ dependencies = [
 [[package]]
 name = "rune-svg"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-core",
  "rune-deflate",
@@ -4452,7 +4454,7 @@ dependencies = [
 [[package]]
 name = "rune-text"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
  "procwatch",
@@ -4476,7 +4478,7 @@ dependencies = [
 [[package]]
 name = "rune-text-fonts"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
  "procwatch",
@@ -4493,7 +4495,7 @@ dependencies = [
 [[package]]
 name = "rune-text-raster"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -4517,7 +4519,7 @@ dependencies = [
 [[package]]
 name = "rune-text-types"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "js-sys",
  "rune-core",
@@ -4530,7 +4532,7 @@ dependencies = [
 [[package]]
 name = "rune-theme-opencode"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune",
  "rune-json",
@@ -4540,12 +4542,12 @@ dependencies = [
 [[package]]
 name = "rune-time"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-transfer"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "js-sys",
  "libc",
@@ -4563,12 +4565,12 @@ dependencies = [
 [[package]]
 name = "rune-unicode"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-unix"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
 ]
@@ -4576,7 +4578,7 @@ dependencies = [
 [[package]]
 name = "rune-vector"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-core",
  "rune-deflate",
@@ -4588,7 +4590,7 @@ dependencies = [
 [[package]]
 name = "rune-vk-ffi"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
 ]
@@ -4596,7 +4598,7 @@ dependencies = [
 [[package]]
 name = "rune-wayland"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
 ]
@@ -4604,17 +4606,17 @@ dependencies = [
 [[package]]
 name = "rune-webp"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-wgsl"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-wgsl-gpu"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-gpu",
  "rune-wgsl",
@@ -4623,7 +4625,7 @@ dependencies = [
 [[package]]
 name = "rune-win-com"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "rune-core",
  "rune-win32",
@@ -4632,12 +4634,12 @@ dependencies = [
 [[package]]
 name = "rune-win32"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 
 [[package]]
 name = "rune-window"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "js-sys",
  "libc",
@@ -4657,7 +4659,7 @@ dependencies = [
 [[package]]
 name = "rune-x11"
 version = "0.0.1"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
 ]
@@ -4665,7 +4667,7 @@ dependencies = [
 [[package]]
 name = "rune-xkb"
 version = "0.1.0"
-source = "git+https://github.com/littlezhuxzz/rune?rev=fdf860a21cec07d754a0adab9dbcacc2857d9be4#fdf860a21cec07d754a0adab9dbcacc2857d9be4"
+source = "git+https://github.com/littlezhuxzz/rune?rev=b97dae4d9a4493f43d58287dc1d8bb46365bffd9#b97dae4d9a4493f43d58287dc1d8bb46365bffd9"
 dependencies = [
  "libc",
 ]
@@ -4721,7 +4723,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5287,7 +5289,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6360,9 +6362,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.9.0"
+version = "6.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4adc72f1c326825fe21d3f56b348c70f0c300910f33154204b9b661f0803142"
+checksum = "8be2b504253f0d71dd7b6ac3c8e192b8074715b8a1ab368be6701223a8f35788"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -6386,9 +6388,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.9.0"
+version = "6.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20a1d9475002d1c9c4384c132dc115c530a26780472885d271202e1c7366e375"
+checksum = "18e51f77d7cf7051b9b5857d3e9b96f441b6465aa7b32c50010ee87b67b9b404"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6398,9 +6400,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_utils"
-version = "6.2.0"
+version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
+checksum = "a7e8e49bed430910cae6500b5908ba2ed2cecdcf7a1a545a28cf0b7b31bc7434"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6554,12 +6556,12 @@ checksum = "458b3e7a977f14499066b6bdb63d69da30ce337d6c160f077e6c575c82a44db9"
 
 [[package]]
 name = "zocket"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17f93525a9098423fbb5e6106aec63a65c00ef72ead7e25b8c494b68ba6ce66c"
+checksum = "be8eafa6d56f6eb4297814ce6df32f8a08a4f48a045e6afcc64704ef7c5cb291"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -6576,14 +6578,14 @@ dependencies = [
 
 [[package]]
 name = "zruntime"
-version = "0.2.5"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
+checksum = "e2cd8a3fd6e3ebdf7f59450972a15f22d86fb97c6e6b07b574f9c7391ec20e4f"
 dependencies = [
  "futures-core",
  "futures-io",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zocket",
 ]
 

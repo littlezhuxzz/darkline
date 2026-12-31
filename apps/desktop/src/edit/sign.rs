@@ -130,7 +130,7 @@ pub struct Create {
     /// 0 draw, 1 type, 2 image.
     pub mode: usize,
     pub strokes: Vec<Vec<[f32; 2]>>,
-    image: Option<Signature>,
+    pub image: Option<Signature>,
     paste: Option<Paste>,
     pub ink: usize,
     anim: graph::Animation,
@@ -205,7 +205,7 @@ fn fit(t: &Thumb, max: [f32; 2]) -> [f32; 2] {
 // ---- The library ----
 
 /// The person's saved signatures, by id (an agent's `sign` with one of them).
-#[cfg(feature = "agents")]
+#[cfg(all(feature = "agents", not(feature = "mas")))]
 pub(crate) fn saved(s: &App) -> Vec<(String, Signature)> {
     crate::store::signatures_load(s.dirs.as_ref())
 }
@@ -620,6 +620,7 @@ fn current_image_request(s: &App, request: u64) -> bool {
 }
 
 fn read_image_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let _scope = crate::files::acquire_scope(path);
     let too_large = || std::io::Error::new(std::io::ErrorKind::FileTooLarge, "image too large");
     #[cfg(feature = "fs")]
     {
@@ -686,6 +687,7 @@ fn choose_image(s: &mut App, tx: &mut Tx) {
 fn apply_clipboard(s: &mut App, content: &rune::ClipboardContent) {
     // When files are copied, the clipboard image can be a file icon.
     if let Some(path) = content.files().iter().find(|p| super::image_pages::is_image(p)) {
+        crate::files::remember_scope(path);
         use_image_file(s, path, read_image_file(path));
     } else if content.files().is_empty()
         && let Some(image) = content.image()
@@ -1097,7 +1099,7 @@ pub fn reset(s: &mut App) {
 
 // ---- Sign's ▾, its menu and the dialog ----
 
-/// Sign (the toolbar, Edit ▸ Sign…): the last-used signature (or the newest kept), to put down
+/// Sign (the toolbar, Tools ▸ Sign…): the last-used signature (or the newest kept), to put down
 /// with a click (again: put away), or New Signature with none kept yet. Sign's ▾ lists them all.
 pub fn start(s: &mut App) {
     if placing(s) {
@@ -1213,7 +1215,7 @@ fn pad(s: &App, c: &Create, k: &Kit) -> El {
                         _ => shape.stroke(pts, STROKE, color),
                     };
                 }
-                p.child(canvas(shape).absolute(0.0, 0.0).size(PAD[0], PAD[1]))
+                p.child(canvas(shape).absolute(0.0, 0.0).size(PAD[0], PAD[1]).a11y_hidden())
             } else {
                 p.child(el().absolute(0.0, 0.0).size(PAD[0], PAD[1]).center().child(text(t::sign_here()).font(k.ty.small).color(paper.c.text_faint)))
             };
@@ -1226,7 +1228,7 @@ fn pad(s: &App, c: &Create, k: &Kit) -> El {
         for st in &c.strokes {
             shape = if st.len() == 1 { shape.line(st[0], st[0], STROKE, LineCap::Round, color) } else { shape.stroke(st.clone(), STROKE, color) };
         }
-        p = p.child(canvas(shape).absolute(0.0, 0.0).size(PAD[0], PAD[1]));
+        p = p.child(canvas(shape).absolute(0.0, 0.0).size(PAD[0], PAD[1]).a11y_hidden());
         if c.strokes.is_empty() {
             p = p.child(text(t::sign_here()).font(k.ty.small).color(paper.c.text_faint).absolute(24.0, BASELINE + 6.0));
         }
@@ -1245,7 +1247,7 @@ fn pad(s: &App, c: &Create, k: &Kit) -> El {
 }
 
 fn inks(c: &Create, k: &Kit) -> El {
-    row().gap(6.0).role("radiogroup").label(t::sign_ink()).children((0..INKS.len()).map(|i| {
+    row().gap(6.0).role("radiogroup").label(t::sign_ink()).focus_group().children((0..INKS.len()).map(|i| {
         let on = i == c.ink;
         let ring = if on { k.c.border_focus } else { Color { a: 0.0, ..k.c.border_focus } };
         el().key(format!("sign-ink-{i}"))
@@ -1260,6 +1262,7 @@ fn inks(c: &Create, k: &Kit) -> El {
             .radius(12.0)
             .border(2.0, ring)
             .child(super::markup::swatch(ink_color(i), 16.0, k).border(1.0, if i==0 {k.c.text_faint} else {k.c.border_base}))
+            .hit_slop(2.0)
             .on_press(move |s: &mut App| {
                 if let Some(c) = s.edit.sg.create.as_mut() {
                     c.ink = i;
@@ -2027,5 +2030,34 @@ mod tests {
 
         rt.update(|s, _| s.edit.sg.create.as_mut().unwrap().mode = 2);
         assert!(cmd.is_enabled(&rt.state), "enabled in Image mode");
+    }
+
+    #[cfg(feature = "fs")]
+    #[test]
+    fn placed_signature_does_not_create_a_note_in_desktop() {
+        crate::init_headless_process();
+        let dir = std::env::temp_dir().join(format!("reader-sig-note-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sig-note-check.pdf");
+        std::fs::write(&path, reader_ops::edit::blank_pdf(400.0, 300.0)).unwrap();
+
+        let mut rt = crate::build_headless_app((1180.0, 860.0)).headless_runtime((1180.0, 860.0), rune::Env::new(true, 1.0));
+        rt.update(|s, _| s.open_path(path.clone()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(crate::edit::notes::count(&rt.state), 0);
+
+        let sig = engine::drawn(&[vec![[0.0, 10.0], [80.0, 10.0]]], 3.0, [0.0, 0.0, 0.0]).unwrap();
+        let (id, date) = annots::stamp();
+        let mut applied = false;
+        rt.update(|s, _| {
+            applied = crate::edit::apply(s, Op::AddSignature { page: 0, rect: [40.0, 80.0, 200.0, 120.0], sig, id, date }).is_some();
+        });
+        assert!(applied, "AddSignature must apply to the document");
+        rt.frame(1.0 / 60.0);
+        let doc = rt.state.tab().unwrap().doc.as_ref().unwrap();
+        assert!(doc.annots(0).iter().any(|a| a.subtype == "Stamp"), "placed signature Stamp must be present on page 0");
+        assert_eq!(crate::edit::notes::count(&rt.state), 0, "visual signature must not be counted as a note");
+        assert!(crate::edit::notes::placed(doc, 0, 1.0, 100.0).is_empty(), "visual signature must not place a comment marker");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

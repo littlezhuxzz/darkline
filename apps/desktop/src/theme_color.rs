@@ -52,8 +52,32 @@ const BLACK_AND_WHITE: &str = "black-and-white";
 static CHOSEN: AtomicUsize = AtomicUsize::new(UNREAD);
 const UNREAD: usize = usize::MAX;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CHOSEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with thread-local theme colour `n` (0: Black and white) without mutating global state
+/// or writing `settings.toml`; restores the previous override even on panic.
+#[cfg(test)]
+pub fn with_test<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<usize>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_CHOSEN.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_CHOSEN.with(|c| c.replace(Some(n.min(ALL.len()))));
+    let _guard = Guard(prev);
+    f()
+}
+
 /// The colour chosen: 0 for Black and white, else `ALL[n - 1]`.
 pub fn chosen() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_CHOSEN.with(std::cell::Cell::get) {
+        return n;
+    }
     match CHOSEN.load(Ordering::Relaxed) {
         UNREAD => reread(),
         n => n,
@@ -125,6 +149,7 @@ pub fn setting(k: &Kit) -> El {
             .radius(12.0)
             .border(2.0, if on { k.c.text_base } else { Color::TRANSPARENT })
             .child(crate::edit::markup::swatch(fill, 18.0, k))
+            .hit_slop(1.0)
             .on_press(move |_: &mut App, tx: &mut Tx| set(n, tx))
     });
     let group = rune::row().key("theme-colours").role("radiogroup").label(t::theme_colour()).gap(4.0).focus_group().children(swatches);

@@ -321,6 +321,20 @@ pub struct PageAnnot {
     pub markup: Option<Markup>,
 }
 
+impl PageAnnot {
+    /// A visual signature placed here is a stamp named by `stamp`, outside the stamp library.
+    pub fn is_signature(&self, d: &EditDoc) -> bool {
+        self.subtype == "Stamp"
+            && super::stamps::placed(d, self.annot).is_none()
+            && d.get_dict(self.annot).is_some_and(|a| matches!(d.dget(&a, b"NM"), Some(Obj::Str(s)) if decode_text(&s).starts_with("reader-")))
+    }
+}
+
+/// A free-text annotation can declare a callout by intent or by its leader line.
+pub fn is_callout(d: &EditDoc, annot: Ref) -> bool {
+    d.get_dict(annot).is_some_and(|a| a.has(b"CL") || d.dget(&a, b"IT").is_some_and(|it| it.as_name() == Some(b"FreeTextCallout")))
+}
+
 /// A note icon's side, in points.
 pub const NOTE: f64 = 20.0;
 
@@ -2365,18 +2379,45 @@ fn set_annots(d: &mut EditDoc, page: Ref, holder: Option<Ref>, list: Vec<Obj>) -
     Ok(())
 }
 
-/// The page's annotations (those that are objects of their own; popups left out).
-pub fn list(d: &EditDoc, page: usize) -> Result<Vec<PageAnnot>> {
+/// An annotation on a page, including direct dictionaries written inline in `/Annots` (which
+/// have no object reference of their own).
+#[derive(Clone, Debug)]
+pub struct ListedAnnot {
+    pub annot: Option<Ref>,
+    pub subtype: String,
+    /// Its rectangle, in page space.
+    pub rect: [f64; 4],
+    /// What it is, for the kinds the editor makes.
+    pub markup: Option<Markup>,
+}
+
+/// Every annotation on `page` except popups and media, including direct dictionaries written
+/// inline in `/Annots`.
+pub fn list_all(d: &EditDoc, page: usize) -> Result<Vec<ListedAnnot>> {
     let pr = d.page(page)?;
     let g = PageGeom::of(d, pr);
     let mut out = Vec::new();
     for o in annots(d, pr).1 {
-        let Obj::Ref(r) = o else { continue };
-        let Some(a) = d.get_dict(r) else { continue };
+        let (annot, a) = match o {
+            Obj::Ref(r) => match d.get_dict(r) {
+                Some(a) => (Some(r), a),
+                None => continue,
+            },
+            Obj::Dict(a) => (None, a),
+            _ => continue,
+        };
         let Some((st, rect)) = shown(d, &a) else { continue };
-        out.push(PageAnnot { annot: r, subtype: st, rect: g_rect(&g, rect), markup: markup_of(d, &g, &a) });
+        out.push(ListedAnnot { annot, subtype: st, rect: g_rect(&g, rect), markup: markup_of(d, &g, &a) });
     }
     Ok(out)
+}
+
+/// The page's annotations (those that are objects of their own; popups left out).
+pub fn list(d: &EditDoc, page: usize) -> Result<Vec<PageAnnot>> {
+    Ok(list_all(d, page)?
+        .into_iter()
+        .filter_map(|a| a.annot.map(|annot| PageAnnot { annot, subtype: a.subtype, rect: a.rect, markup: a.markup }))
+        .collect())
 }
 
 /// An annotation `list` gives: its subtype and rectangle (none for a popup, media, or one without
