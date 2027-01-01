@@ -534,8 +534,11 @@ impl PdfView {
     /// Re-lay out after the widget's allocated Rune rect or display scale changed.
     pub fn set_bounds(&mut self, rect: [f32; 4]) -> bool {
         let resized = (rect[2] - self.bounds[2]).abs() > 0.5 || (rect[3] - self.bounds[3]).abs() > 0.5;
-        self.bounds = rect;
+        self.bounds[0] = rect[0];
+        self.bounds[1] = rect[1];
         if resized {
+            self.bounds[2] = rect[2];
+            self.bounds[3] = rect[3];
             self.relayout();
             true
         } else {
@@ -643,18 +646,24 @@ impl PdfView {
             return;
         }
         let vp = self.effective_viewport();
-        if self.view.layout.arrange.grid() {
-            self.view.layout.arrange = Arrange::default();
-        }
-        if let Some(z) = self.view.fit_zoom(fit, vp) {
-            let page = self.view.current_page(vp);
+        let leaving_grid = self.view.layout.arrange.grid();
+        let page = self.view.current_page(vp);
+        let arrange = if leaving_grid { Arrange::default() } else { self.view.layout.arrange };
+        if let Some(z) = self.view.fit_zoom_in(arrange, fit, vp) {
+            if leaving_grid {
+                self.view.layout.arrange = arrange;
+                self.view.current = None;
+            }
             self.view.zoom_to(z, [vp[0] * 0.5, 0.0], vp, self.scale);
             self.view.centre_across(vp);
-            if fit == Fit::Page {
+            if fit == Fit::Page || leaving_grid {
                 self.view.go_to(page, None, vp, self.scale);
             } else {
                 self.view.apply_scroll(vp, self.scale);
             }
+        } else if leaving_grid {
+            let fallback_z = self.view.fit_zoom_in(arrange, Fit::Width, vp).unwrap_or(self.view.layout.zoom);
+            self.view.rearrange(arrange, fallback_z, [vp[0] * 0.5, vp[1] * 0.5], Some(page), None, true, vp, self.scale);
         }
         self.sync();
         self.emit_camera_changes();
@@ -1217,6 +1226,14 @@ impl PdfView {
         self.events.push(PdfViewEvent::LinkClicked { page, target });
     }
 
+    fn activate_link_index(&mut self, page: usize, index: usize) -> bool {
+        let Some(doc) = self.doc.clone() else { return false };
+        let Ok(semantics) = doc.page_semantics(page) else { return false };
+        let Some(link) = semantics.links.get(index).cloned() else { return false };
+        self.activate_link(page, link.target);
+        true
+    }
+
     fn on_secondary_press(&mut self, p: PointerEvent) {
         self.view.stop_scroll_motion();
         let vp = self.effective_viewport();
@@ -1357,6 +1374,7 @@ where
         empty_placeholder: None,
         on_event: None,
         reduced_motion: false,
+        a11y_active: false,
     }
 }
 
@@ -1373,6 +1391,7 @@ pub struct PdfViewBuilder<'a, S, G, M> {
     empty_placeholder: Option<El>,
     on_event: Option<EventCallback<S>>,
     reduced_motion: bool,
+    a11y_active: bool,
 }
 
 impl<'a, S, G, M> PdfViewBuilder<'a, S, G, M>
@@ -1412,6 +1431,13 @@ where
         self
     }
 
+    /// Attach the invisible, pointer-transparent semantic accessibility overlay for up to
+    /// [`crate::a11y::MAX_A11Y_PAGES`] visible pages (off by default).
+    pub fn a11y_active(mut self, on: bool) -> Self {
+        self.a11y_active = on;
+        self
+    }
+
     /// Register a host callback that receives [`PdfViewEvent`]s as soon as interactions produce
     /// them. Events dispatched to this callback are drained so they aren't duplicated in
     /// [`PdfView::take_events`].
@@ -1423,6 +1449,7 @@ where
     /// Build the Rune [`El`] ready to drop into any Rune `col()`, `row()`, or sub-rect container.
     pub fn build(self) -> El {
         let pdf = (self.get)(self.state);
+        let a11y_active = self.a11y_active;
         pdf.reduced_motion.set(self.reduced_motion);
         let theme = self.theme_override.unwrap_or(&pdf.theme);
         let get_mut = self.get_mut;
@@ -1446,6 +1473,7 @@ where
             .w_full()
             .min_h(0.0)
             .clip_soft(0.0)
+            .a11y_clip()
             .focusable(true)
             .fill(viewport_bg(pdf.doc.is_some(), theme));
 
@@ -1511,6 +1539,7 @@ where
             }
         });
 
+        let d_a11y = dispatch.clone();
         if self.handle_keys {
             let d_key = dispatch;
             body = body.on_key(move |s: &mut S, e: &KeyEvent, tx: &mut Tx| {
@@ -1552,9 +1581,18 @@ where
         let pages = v.with_flips(vis);
         let passing = |i: &usize| v.flip(*i).is_some_and(|f| f.passing);
         let grid = l.arrange.grid();
+        let a11y_pages = if a11y_active && !grid {
+            let active = v.current_page([pdf.effective_viewport()[0], height]);
+            crate::a11y::limit_pages(pages.clone().filter(|i| !v.flip(*i).is_some_and(|f| f.leaving)), active)
+        } else {
+            Vec::new()
+        };
 
         for i in pages.clone().filter(passing).chain(pages.filter(|i| !passing(i))) {
             let r = l.page_rect(i);
+            let a11y = a11y_pages.contains(&i);
+            let a11y_label = a11y.then(|| a11y_page_label(doc, i));
+            let page_dispatch = d_a11y.clone();
             let ctx = PageLayer {
                 doc: Some(doc),
                 view: v,
@@ -1570,7 +1608,30 @@ where
                 &ctx,
                 |root| apply_theme_elevation(root, theme),
                 |e| e,
-                |e| if grid { grid_marks_el(v, &pdf.search, i, r, theme, e) } else { e },
+                |e| {
+                    let e = if grid { grid_marks_el(v, &pdf.search, i, r, theme, e) } else { e };
+                    let Some(label) = a11y_label else { return e };
+                    let link_scope = root_key.clone();
+                    let overlay = crate::a11y::page_overlay_scoped::<S>(
+                        &root_key,
+                        doc,
+                        i,
+                        l.zoom,
+                        r.width(),
+                        r.height(),
+                        label,
+                        move |s: &mut S, key, action, tx| {
+                            if action != rune::a11y::Action::Click {
+                                return false;
+                            }
+                            let Some((page, index)) = crate::a11y::parse_scoped_link_key(&link_scope, key) else { return false };
+                            let handled = (get_mut)(s).activate_link_index(page, index);
+                            page_dispatch(s, tx);
+                            handled
+                        },
+                    );
+                    e.child(overlay)
+                },
             );
             world = world.child(p);
         }
@@ -1578,5 +1639,65 @@ where
         body = body.child(world).dir(rune::Direction::Ltr);
         let bars = scroll_bars_el(v, theme);
         col().key(root_key).grow(1.0).w_full().min_h(0.0).child(body).child(bars)
+    }
+}
+
+fn a11y_page_label(doc: &reader_core::Document, page: usize) -> String {
+    let label = doc.page_label(page).filter(|s| !s.trim().is_empty());
+    match label {
+        Some(label) => format!("{label} / {}", doc.page_count()),
+        None => format!("{} / {}", page + 1, doc.page_count()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_half_point_set_bounds_does_not_drift_viewport_without_relayout() {
+        let mut pdf = PdfView::new();
+        assert!(pdf.set_bounds([0.0, 0.0, 256.0, 600.0]));
+        assert_eq!(pdf.viewport(), [256.0, 600.0]);
+        assert!(!pdf.set_bounds([4.0, 8.0, 256.5, 600.0]));
+        assert_eq!(pdf.bounds(), [4.0, 8.0, 256.0, 600.0]);
+        assert!(pdf.set_bounds([4.0, 8.0, 257.0, 600.0]));
+        assert_eq!(pdf.viewport(), [257.0, 600.0]);
+    }
+
+    #[test]
+    fn set_fit_leaving_grid_fits_selected_page_and_clears_grid_current() {
+        let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
+        let mut offs = vec![0usize];
+        let mut push = |body: &[u8]| {
+            offs.push(pdf_bytes.len());
+            pdf_bytes.extend_from_slice(body);
+        };
+        push(b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n");
+        push(b"2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >> endobj\n");
+        push(b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\n");
+        push(b"4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\n");
+        push(b"5 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 792 612] >> endobj\n");
+        push(b"6 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\n");
+        let xref = pdf_bytes.len();
+        pdf_bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len()).as_bytes());
+        for o in &offs[1..] {
+            pdf_bytes.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        pdf_bytes.extend_from_slice(format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offs.len()).as_bytes());
+
+        let mut pdf = PdfView::new();
+        pdf.set_bounds([0.0, 0.0, 2560.0, 1440.0]);
+        pdf.open_bytes(&pdf_bytes, None).expect("open valid pdf");
+        pdf.set_arrange(Arrange { per_row: 4, cover: false, r2l: false });
+        pdf.go_to_page(2);
+        assert_eq!(pdf.current_page(), 2);
+
+        pdf.set_fit(Fit::Width);
+        assert_eq!(pdf.arrange(), Arrange::default());
+        assert_eq!(pdf.view.current, None);
+        assert_eq!(pdf.current_page(), 2);
+        let want = (2560.0 - 2.0 * crate::layout::GAP) / 792.0;
+        assert!((pdf.zoom() - want).abs() < 0.02, "got zoom {}, want {want}", pdf.zoom());
     }
 }

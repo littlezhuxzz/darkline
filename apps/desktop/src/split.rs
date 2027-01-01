@@ -323,6 +323,7 @@ pub fn focus(s: &mut App, side: usize) {
     // Find searches the focused document: one document keeps it open.
     if !same {
         s.search_open = false;
+        crate::search_sidebar::sync_input(s);
     }
     s.mark_dirty();
 }
@@ -351,6 +352,7 @@ pub fn activated(s: &mut App, i: usize) -> bool {
         s.goto_open = false;
         crate::edit::bookmarks::clear_selection(s);
         crate::edit::sync_panel(s);
+        crate::search_sidebar::sync_input(s);
         crate::tiles::let_go(s);
         arrange(s);
         s.mark_dirty();
@@ -474,6 +476,8 @@ pub fn adopt(s: &mut App, i: usize, focused: bool) {
     }
     if focused {
         swap(s);
+        s.search_open = false;
+        crate::search_sidebar::sync_input(s);
     }
     arrange(s);
     // Two documents start as the last such split was left.
@@ -1003,6 +1007,8 @@ pub fn view(s: &App, k: &Kit, dark: bool) -> El {
         .key("split-grip")
         .absolute(gx, gy)
         .size(gw, gh)
+        .role("separator")
+        .label(t::split_view())
         .cursor(if sp.stacked { Cursor::ResizeRow } else { Cursor::ResizeColumn })
         .on_drag(|s: &mut App, d: &mut Drag, _tx: &mut Tx| divider_drag(s, d))
         .on_secondary_press(|s: &mut App, p: PointerPress, tx: &mut Tx| menu(s, p, tx));
@@ -1020,6 +1026,10 @@ pub fn view(s: &App, k: &Kit, dark: bool) -> El {
             .role("button")
             .label(t::sync_scrolling())
             .help(sync_help(sp))
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, c.border_focus)
+            .checked(on)
             .child(face)
             .on_press(|s: &mut App| toggle_sync(s))
             .on_secondary_press(|s: &mut App, p: PointerPress, tx: &mut Tx| menu(s, p, tx));
@@ -1131,6 +1141,7 @@ fn header(s: &App, k: &Kit, side: usize, alone: bool) -> El {
                     .control_size(ControlSize::Small)
                     .label_with(move |font, ink| text(label).font(font.features(crate::chrome::TNUM)).color(ink))
                     .help(t::go_to_page_help())
+                    .shortcut(crate::keymap::label("go-to-page"))
                     .on_press(move |s: &mut App, tx: &mut Tx| {
                         focus(s, side);
                         crate::commands::open_goto(s, tx);

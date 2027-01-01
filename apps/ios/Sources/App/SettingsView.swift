@@ -125,7 +125,15 @@ private struct PaneSection: View {
     @AppStorage(Feedback.hapticsKey) private var haptics = true
     @AppStorage(DebugLog.key) private var debugLogs = false
     @State private var nothingLogged = false
+    /// Format switches changed here: the registry is asked again on the next body.
+    @State private var formatsTick = 0
     private let signatures = SignatureLibrary.shared
+
+    /// The registered built-in formats and whether each is on now.
+    private var builtinFormats: [Core.FormatInfo] {
+        _ = formatsTick
+        return Core.formats()?.formats ?? []
+    }
 
     var body: some View {
         switch pane {
@@ -169,6 +177,25 @@ private struct PaneSection: View {
                 }
                 .controlTint()
                 .accessibilityIdentifier("models-3d-switch")
+            }
+            // The built-in read-only formats, each switched on or off (hidden when this build has none).
+            let formats = builtinFormats
+            if !formats.isEmpty {
+                Section {
+                    ForEach(formats) { f in
+                        Toggle(isOn: Binding(get: { f.enabled }, set: { on in
+                            Core.setFormatEnabled(code: f.code, enabled: on)
+                            formatsTick &+= 1
+                        })) {
+                            Text(f.name)
+                            Text(Strings.formatReadOnlyDesc(f.name))
+                        }
+                        .controlTint()
+                        .accessibilityIdentifier("format-\(f.code)-switch")
+                    }
+                } header: {
+                    Text(Strings.pluginsBuiltinFormats)
+                }
             }
         case .reading:
             section {
@@ -382,7 +409,7 @@ private struct PageAppearanceEditor: View {
                 Circle().fill(Color(uiColor: ThemeColor.rgb(swatch.ink))).frame(width: 12, height: 12)
             }
             .frame(width: 32, height: 32)
-            .overlay(Circle().strokeBorder(Color(.borderStrong), lineWidth: 1))
+            .overlay(Circle().strokeBorder(Color(uiColor: Palette.borderStrong), lineWidth: 1))
             .padding(4)
             .overlay(Circle().strokeBorder(on ? Color.primary : Color.clear, lineWidth: 2))
             .frame(width: 44, height: 44)

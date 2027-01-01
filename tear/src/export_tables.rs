@@ -2,9 +2,12 @@
 //! without borders (one on each side of a rule down a wide gutter or one alone on a side) and
 //! three-column section tables (distinct headings sharing column labels, headings matching an
 //! earlier table on the preceding page, and genuine continuations with exact headers, "(continued)"
-//! headers or bare data rows), exported to Markdown (automatic and stream-only) and Excel after
-//! each page is added. Every table must come out whole and on its own, and Excel must join across a
-//! page break only for genuine continuations on the same side and within the same section.
+//! headers or bare data rows), and multi-level group heading tables (flush-right parent headings
+//! over subheaded groups, partial middle levels and parenthetical unit columns), exported to
+//! Markdown (automatic and stream-only), JSON and Excel after each page is added. Every table must
+//! come out whole and on its own, every column under a multi-level heading must keep all its
+//! headings, and Excel must join across a page break only for genuine continuations on the same
+//! side and within the same section.
 
 use crate::common;
 use reader_core::{CancelToken, Document};
@@ -36,11 +39,65 @@ const BUG_TIGHT_CURRENCY: &str = "detached-currency-shifted";
 /// Planted via `--bug-name`: forces `header_rows = 1` on headerless numeric tables so row 0
 /// opening balances are treated as header text and skipped by numeric sums.
 const BUG_HEADERLESS_HEADER: &str = "headerless-row0-forced-header";
+/// Planted via `--bug-name`: sets footnotes between rollforward tables at full table font size so
+/// the rule-run footnote break does not trigger and the two tables merge/drop rows.
+const BUG_ROLLFORWARD_FOOTNOTES: &str = "rollforward-footnotes-merged";
+/// Planted via `--bug-name`: omits the rightmost column's segment from segmented subtotal rules so
+/// horizontal-rule detection clips the rightmost column while the oracle expects all columns intact.
+const BUG_SEGMENTED_SUBTOTALS: &str = "segmented-subtotal-right-col-dropped";
+/// Planted via `--bug-name`: moves a top-level parent heading onto the right-hand group's columns
+/// so the exporter stops propagating it across its own group's columns (the text stays in the PDF
+/// on one column) while the oracle expects it on every column of its group in JSON and Excel.
+const BUG_MULTILEVEL_HEADINGS: &str = "multilevel-group-heading-dropped";
 /// Row labels: words, as a ledger's are (a column of amounts beside one isn't a ledger of its own).
 const LABELS: [&str; 12] = ["North", "South", "East", "West", "Online", "Store", "Retail", "Export", "Import", "Direct", "Partner", "Mail"];
 const HEADS: [[&str; 2]; 2] = [["Region", "Sales"], ["Channel", "Orders"]];
 const CATEGORIES: [&str; 4] = ["Retail", "Energy", "Health", "Media"];
 const SUMMARY_HEAD: [&str; 3] = ["Summary", "Region", "Total"];
+const MULTILEVEL_COL_RIGHT: [f32; 6] = [245.0, 305.0, 365.0, 425.0, 485.0, 545.0];
+const MULTILEVEL_HEADERS: [[&str; 6]; 3] = [
+    [
+        "Lifetime loss Not impaired (Stage 2) 2024",
+        "Lifetime loss Not impaired (Stage 2) 2023",
+        "Lifetime loss Impaired (Stage 3) 2024",
+        "Lifetime loss Impaired (Stage 3) 2023",
+        "Total 2024",
+        "Total 2023 (adj.)",
+    ],
+    [
+        "Loans 2024",
+        "Loans 2023",
+        "Financial investments 2024",
+        "Financial investments 2023",
+        "Other assets 2024",
+        "Other assets 2023",
+    ],
+    [
+        "2024 Amt ($)",
+        "2024 Amt (%)",
+        "2023 Amt ($)",
+        "2023 Amt (%)",
+        "2022 Amt ($)",
+        "2022 Amt (%)",
+    ],
+];
+const MULTILEVEL_LEVELS: [&[&[(f32, &str)]]; 3] = [
+    &[
+        &[(425.0, "Lifetime loss"), (545.0, "Total")],
+        &[(305.0, "Not impaired"), (425.0, "Impaired")],
+        &[(305.0, "(Stage 2)"), (425.0, "(Stage 3)")],
+    ],
+    &[
+        &[(425.0, "Financial"), (545.0, "Other")],
+        &[(305.0, "Loans"), (425.0, "investments"), (545.0, "assets")],
+    ],
+    &[&[(305.0, "2024"), (425.0, "2023"), (545.0, "2022")]],
+];
+const MULTILEVEL_YEARS: [[&str; 6]; 3] = [
+    ["2024", "2023", "2024", "2023", "2024", "2023 (adj.)"],
+    ["2024", "2023", "2024", "2023", "2024", "2023"],
+    ["Amt ($)", "Amt (%)", "Amt ($)", "Amt (%)", "Amt ($)", "Amt (%)"],
+];
 /// Where a right-hand ledger's labels start (its amounts 110 points further on); the rule is at 250.
 const RIGHT_AT: [u32; 3] = [320, 340, 380];
 const TOP: u32 = 700;
@@ -124,8 +181,9 @@ pub enum HeaderlessStyle {
 /// three-column section table (new section or continuation), two stacked sections separated by
 /// prose, a weighted holdings summary, a heading beside an open cell border / frame above a
 /// small table, a tight-gap financial/academic numeric table, two consecutive booktabs tables, a
-/// headerless numeric rollforward table (lattice, hybrid or stream), or two stacked horizontal-
-/// ruled rollforward tables with multi-tier headers and empty spacer bands.
+/// headerless numeric rollforward table (lattice, hybrid or stream), two stacked horizontal-
+/// ruled rollforward tables with multi-tier headers and empty spacer bands, or a multi-level
+/// grouped heading table (full parent over subgroups, partial middle levels or parenthetical units).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Page {
     Pair { left: usize, right: usize, at: u32 },
@@ -157,6 +215,16 @@ pub enum Page {
         cols: u8,
         rows_a: u8,
         rows_b: u8,
+        footnotes: bool,
+    },
+    SegmentedSubtotals {
+        cols: u8,
+        rows_a: u8,
+        rows_b: u8,
+        gap_tenths: u8,
+    },
+    MultiLevelHeadings {
+        variant: u8,
     },
 }
 
@@ -173,7 +241,9 @@ impl Page {
             | Page::TightNumeric { .. }
             | Page::BooktabsPair { .. }
             | Page::Headerless { .. }
-            | Page::RollforwardPair { .. } => Vec::new(),
+            | Page::RollforwardPair { .. }
+            | Page::SegmentedSubtotals { .. }
+            | Page::MultiLevelHeadings { .. } => Vec::new(),
         }
     }
 }
@@ -439,7 +509,7 @@ fn rollforward_pair_rows(page: usize, second: bool, cols: u8, body_rows: u8) -> 
     for c in 0..nc {
         let yr = if c % 2 == 0 { "2024" } else { "2023" };
         let grp = c / 2 + 1;
-        if c % 2 == 1 {
+        if nc >= 4 || c % 2 == 1 {
             head.push(format!("Group {grp} {yr}"));
         } else {
             head.push(yr.to_string());
@@ -554,10 +624,116 @@ fn bordered_heading(page: usize) -> String {
     format!("{} Heading {}", LABELS[(page + 2) % LABELS.len()], page + 1)
 }
 
+/// Rows of a multi-section segmented-subtotal table: section A items, subtotal A, section B items,
+/// subtotal B, and grand total (with detached currency signs on the grand total row).
+fn segmented_subtotal_rows(page: usize, cols: u8, rows_a: u8, rows_b: u8) -> (Vec<Vec<String>>, Vec<Vec<f64>>) {
+    let nc = cols as usize;
+    let mut rows = Vec::new();
+    let mut nums = Vec::new();
+    let mut sub_a = vec![0i64; nc];
+    for r in 0..rows_a as usize {
+        let mut row = vec![format!("Line A{} p{}", r + 1, page + 1)];
+        let mut nv = Vec::with_capacity(nc);
+        for c in 0..nc {
+            let v = ((page + 1) * 100 + (r + 1) * 37 + (c + 1) * 19) as i64;
+            sub_a[c] += v;
+            row.push(v.to_string());
+            nv.push(v as f64);
+        }
+        rows.push(row);
+        nums.push(nv);
+    }
+    let mut sub_a_row = vec!["Subtotal A".to_string()];
+    let mut sub_a_nums = Vec::with_capacity(nc);
+    for &v in &sub_a {
+        sub_a_row.push(v.to_string());
+        sub_a_nums.push(v as f64);
+    }
+    rows.push(sub_a_row);
+    nums.push(sub_a_nums);
+
+    let mut sub_b = vec![0i64; nc];
+    for r in 0..rows_b as usize {
+        let mut row = vec![format!("Line B{} p{}", r + 1, page + 1)];
+        let mut nv = Vec::with_capacity(nc);
+        for c in 0..nc {
+            let v = ((page + 1) * 130 + (r + 1) * 41 + (c + 1) * 23) as i64;
+            sub_b[c] += v;
+            row.push(v.to_string());
+            nv.push(v as f64);
+        }
+        rows.push(row);
+        nums.push(nv);
+    }
+    let mut sub_b_row = vec!["Subtotal B".to_string()];
+    let mut sub_b_nums = Vec::with_capacity(nc);
+    for &v in &sub_b {
+        sub_b_row.push(v.to_string());
+        sub_b_nums.push(v as f64);
+    }
+    rows.push(sub_b_row);
+    nums.push(sub_b_nums);
+
+    let mut grand_row = vec!["Grand total".to_string()];
+    let mut grand_nums = Vec::with_capacity(nc);
+    for c in 0..nc {
+        let v = sub_a[c] + sub_b[c];
+        grand_row.push(format!("$ {v}"));
+        grand_nums.push(v as f64);
+    }
+    rows.push(grand_row);
+    nums.push(grand_nums);
+    (rows, nums)
+}
 fn draw_row3(c: &mut String, y: u32, row: &[String]) {
     text_at(c, 40, y, &row[0]);
     text_at(c, 240, y, &row[1]);
     text_at(c, 430, y, &row[2]);
+}
+
+/// Helvetica advance width in points at 7.5 pt for the multi-level heading labels, so each flush
+/// right label's right edge says which columns it heads.
+fn multilevel_width(s: &str) -> f32 {
+    let em: f32 = s
+        .chars()
+        .map(|ch| match ch {
+            'i' | 'l' | 'j' => 0.222,
+            ' ' | 't' | 'f' | 'I' | '.' | ',' | '/' => 0.278,
+            '(' | ')' | 'r' | '-' => 0.333,
+            's' | 'c' | 'k' | 'v' | 'x' | 'y' | 'z' => 0.5,
+            'F' | 'T' => 0.611,
+            'S' => 0.667,
+            'N' | 'D' => 0.722,
+            'O' => 0.778,
+            'm' => 0.833,
+            _ => 0.556,
+        })
+        .sum();
+    em * 7.5
+}
+
+fn flush_right(c: &mut String, right: f32, y: f32, s: &str) {
+    text_at_f(c, 7.5, right - multilevel_width(s), y, s);
+}
+
+fn multilevel_headers(variant: u8) -> Vec<String> {
+    MULTILEVEL_HEADERS[usize::from(variant.min(2))].iter().map(|s| (*s).to_string()).collect()
+}
+
+fn multilevel_rows(variant: u8) -> Vec<Vec<String>> {
+    let mut head = vec![String::new()];
+    head.extend(multilevel_headers(variant));
+    let mut out = vec![head];
+    for (label, values) in [
+        ("Opening", ["240", "170", "486", "664", "726", "834"]),
+        ("Additions", ["54", "48", "107", "123", "161", "171"]),
+        ("Closing", ["294", "218", "593", "787", "887", "1,005"]),
+    ] {
+        let mut row = vec![label.to_string()];
+        row.extend(values.iter().map(|s| (*s).to_string()));
+        out.push(row);
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -575,6 +751,9 @@ fn document(pages: &[Page], bug: Option<&str>) -> Vec<u8> {
     let cover_border = bug == Some(BUG_BORDER);
     let merge_tight = bug == Some(BUG_TIGHT_MERGE);
     let shift_currency = bug == Some(BUG_TIGHT_CURRENCY);
+    let merge_rf_footnotes = bug == Some(BUG_ROLLFORWARD_FOOTNOTES);
+    let drop_seg_right = bug == Some(BUG_SEGMENTED_SUBTOTALS);
+    let drop_multilevel = bug == Some(BUG_MULTILEVEL_HEADINGS);
     let n = pages.len();
     let mut objs = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_string()];
     let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
@@ -837,7 +1016,7 @@ fn document(pages: &[Page], bug: Option<&str>) -> Vec<u8> {
                 }
                 last = None;
             }
-            Page::RollforwardPair { cols, rows_a, rows_b } => {
+            Page::RollforwardPair { cols, rows_a, rows_b, footnotes } => {
                 let nc = cols as usize;
                 let x0 = 40.0_f32;
                 let x_first = 200.0_f32;
@@ -884,8 +1063,121 @@ fn document(pages: &[Page], bug: Option<&str>) -> Vec<u8> {
                 let da = headerless_rows(p, cols, rows_a);
                 let db = headerless_rows(p + 11, cols, rows_b);
                 let bot_a = draw_rf(&mut c, 744.0, &format!("Allowance rollforward schedule {}", p + 1), &da);
-                let bot_b = draw_rf(&mut c, bot_a - 30.0, &rollforward_title_b(p), &db);
+                let start_b = if footnotes {
+                    let fsz = if merge_rf_footnotes { 7.5_f32 } else { 5.5_f32 };
+                    text_at_f(&mut c, fsz, x0 + 4.0, bot_a - 10.0, "1");
+                    text_at_f(&mut c, fsz, x0 + 11.0, bot_a - 10.0, "Including investor-level adjustments.");
+                    text_at_f(&mut c, fsz, x0 + 4.0, bot_a - 18.0, "2");
+                    text_at_f(&mut c, fsz, x0 + 11.0, bot_a - 18.0, "Impairments of 526 million are included.");
+                    text_at_f(&mut c, fsz, x0 + 11.0, bot_a - 26.0, "The first segment accounts for 485 million.");
+                    bot_a - 58.0
+                } else {
+                    bot_a - 30.0
+                };
+                let bot_b = draw_rf(&mut c, start_b, &rollforward_title_b(p), &db);
                 text_at_f(&mut c, 7.0, x0 + 4.0, bot_b - 16.0, &format!("Note: Figures on page {} are in reporting currency.", p + 1));
+                last = None;
+            }
+            Page::SegmentedSubtotals { cols, rows_a, rows_b, gap_tenths } => {
+                let lead = format!("Statement {} for {} segments.", p + 1, CATEGORIES[p % CATEGORIES.len()]);
+                text_at_f(&mut c, 10.0, 44.0, 745.0, &lead);
+                let nc = cols as usize;
+                let gap = gap_tenths as f32 / 10.0;
+                let x0 = 44.0_f32;
+                let col_w = 72.0_f32;
+                let x_first = 564.0 - nc as f32 * col_w - (nc.saturating_sub(1)) as f32 * gap;
+                let col_spans: Vec<(f32, f32)> = (0..nc)
+                    .map(|k| {
+                        let a = x_first + k as f32 * (col_w + gap);
+                        (a, a + col_w)
+                    })
+                    .collect();
+                let seg_rule = |out: &mut String, ry: f32, skip_last: bool| {
+                    // Label cell rule touches column 0's rule; later columns are separated by `gap`.
+                    *out += &format!("{x0:.2} {ry:.2} m {:.2} {ry:.2} l S\n", col_spans[0].0);
+                    let limit = if skip_last { nc.saturating_sub(1) } else { nc };
+                    for &(a, b) in &col_spans[..limit] {
+                        *out += &format!("{a:.2} {ry:.2} m {b:.2} {ry:.2} l S\n");
+                    }
+                };
+                let double_trailing_rule = |out: &mut String, ry: f32, skip_last: bool| {
+                    let limit = if skip_last { nc.saturating_sub(1) } else { nc };
+                    for off in [0.0_f32, 2.2] {
+                        let yy = ry - off;
+                        for &(a, b) in &col_spans[..limit] {
+                            *out += &format!("{a:.2} {yy:.2} m {b:.2} {yy:.2} l S\n");
+                        }
+                    }
+                };
+                let (data, _) = segmented_subtotal_rows(p, cols, rows_a, rows_b);
+                let sz = 9.0_f32;
+                let mut y = 710.0_f32;
+                seg_rule(&mut c, y + 10.0, drop_seg_right);
+                let sub_a_idx = rows_a as usize;
+                let sub_b_idx = rows_a as usize + 1 + rows_b as usize;
+                let grand_idx = data.len() - 1;
+                for (ri, row) in data.iter().enumerate() {
+                    if ri == sub_a_idx || ri == sub_b_idx || ri == grand_idx {
+                        seg_rule(&mut c, y + 10.0, drop_seg_right);
+                    }
+                    text_at_f(&mut c, sz, x0 + 6.0, y, &row[0]);
+                    for (k, &(a, b)) in col_spans.iter().enumerate() {
+                        let cell = &row[k + 1];
+                        if let Some(num) = cell.strip_prefix("$ ") {
+                            text_at_f(&mut c, sz, a + 3.0, y, "$");
+                            text_at_f(&mut c, sz, b - 2.0 - helv_width(sz, num), y, num);
+                        } else {
+                            text_at_f(&mut c, sz, b - 2.0 - helv_width(sz, cell), y, cell);
+                        }
+                    }
+                    if ri == grand_idx {
+                        double_trailing_rule(&mut c, y - 3.5, drop_seg_right);
+                    }
+                    y -= 16.0;
+                }
+                last = None;
+            }
+            Page::MultiLevelHeadings { variant } => {
+                let v = usize::from(variant.min(2));
+                let lead = format!("Exposure schedule {} for {} portfolio.", p + 1, CATEGORIES[p % CATEGORIES.len()]);
+                let note = format!("Figures for {} portfolio on page {} are in millions.", LABELS[p % LABELS.len()], p + 1);
+                text_at_f(&mut c, 8.0, 40.0, 746.0, &lead);
+                let mut y = 740.0_f32;
+                let rule = |c: &mut String, y: f32| *c += &format!("40 {y:.2} m 560 {y:.2} l S\n");
+                rule(&mut c, y);
+                for level in MULTILEVEL_LEVELS[v] {
+                    for &(x, text) in *level {
+                        // On the planted bug, draw the parent heading inside column 5 so it collides
+                        // with the right-hand group heading: group recognition fails and the raw
+                        // grid keeps it on that one column instead of spreading it over its group.
+                        let x = if drop_multilevel {
+                            match (v, text) {
+                                (0, "Lifetime loss") | (1, "Financial") | (2, "2024") => 495.0,
+                                _ => x,
+                            }
+                        } else {
+                            x
+                        };
+                        flush_right(&mut c, x, y - 9.0, text);
+                    }
+                    y -= 12.0;
+                }
+                rule(&mut c, y);
+                for (x, label) in MULTILEVEL_COL_RIGHT.iter().zip(MULTILEVEL_YEARS[v]) {
+                    flush_right(&mut c, *x, y - 9.0, label);
+                }
+                y -= 12.0;
+                rule(&mut c, y);
+                let rows = multilevel_rows(variant);
+                for row in &rows[1..] {
+                    text_at_f(&mut c, 7.5, 44.0, y - 9.0, &row[0]);
+                    for (x, val) in MULTILEVEL_COL_RIGHT.iter().zip(&row[1..]) {
+                        flush_right(&mut c, *x, y - 9.0, val);
+                    }
+                    y -= 12.0;
+                    rule(&mut c, y);
+                }
+                text_at_f(&mut c, 8.0, 40.0, y - 24.0, &note);
                 last = None;
             }
         }
@@ -958,9 +1250,17 @@ fn want_md(pages: &[Page]) -> Vec<Vec<Vec<String>>> {
                 out.push(headerless_rows(p, cols, count));
                 last_sec = None;
             }
-            Page::RollforwardPair { cols, rows_a, rows_b } => {
+            Page::RollforwardPair { cols, rows_a, rows_b, .. } => {
                 out.push(rollforward_pair_rows(p, false, cols, rows_a));
                 out.push(rollforward_pair_rows(p, true, cols, rows_b));
+                last_sec = None;
+            }
+            Page::SegmentedSubtotals { cols, rows_a, rows_b, .. } => {
+                out.push(segmented_subtotal_rows(p, cols, rows_a, rows_b).0);
+                last_sec = None;
+            }
+            Page::MultiLevelHeadings { variant } => {
+                out.push(multilevel_rows(variant));
                 last_sec = None;
             }
         }
@@ -980,6 +1280,8 @@ fn want_page_cols(page: Page) -> Vec<usize> {
         Page::BooktabsPair { cols_a, cols_b, .. } => vec![cols_a as usize + 1, cols_b as usize + 1],
         Page::Headerless { cols, .. } => vec![cols as usize + 1],
         Page::RollforwardPair { cols, .. } => vec![cols as usize + 1, cols as usize + 1],
+        Page::SegmentedSubtotals { cols, .. } => vec![cols as usize + 1],
+        Page::MultiLevelHeadings { .. } => vec![7],
     }
 }
 
@@ -1055,6 +1357,14 @@ fn want_sheets(pages: &[Page]) -> Vec<usize> {
                 out.push(rows_b as usize + 1);
                 last = None;
             }
+            Page::SegmentedSubtotals { rows_a, rows_b, .. } => {
+                out.push(rows_a as usize + rows_b as usize + 3);
+                last = None;
+            }
+            Page::MultiLevelHeadings { .. } => {
+                out.push(4);
+                last = None;
+            }
         }
     }
     out
@@ -1094,6 +1404,8 @@ pub struct Exported {
     header_rows: Vec<usize>,
     page_xs: Vec<Vec<Vec<f64>>>,
     page_spans: Vec<Vec<PageSpans>>,
+    json_flow: Value,
+    sheet_headers: Vec<Vec<String>>,
 }
 
 fn run(doc: &Document, pages: usize, opts: Options) -> Result<Vec<u8>, Failure> {
@@ -1202,6 +1514,110 @@ fn sheets(xlsx: Vec<u8>) -> Result<(Vec<usize>, Vec<SheetSummary>), Failure> {
     Ok((counts, details))
 }
 
+/// The first row's cell strings, by column, of each exported worksheet.
+fn sheet_header_rows(xlsx: &[u8]) -> Result<Vec<Vec<String>>, Failure> {
+    let mut zip = common::ok("xlsx-headers-zip", zip::ZipArchive::new(std::io::Cursor::new(xlsx)))?;
+    let mut shared = Vec::new();
+    if let Ok(mut f) = zip.by_name("xl/sharedStrings.xml") {
+        let mut xml = String::new();
+        common::ok("xlsx-shared-strings", f.read_to_string(&mut xml))?;
+        let doc = common::ok("xlsx-shared-strings-xml", roxmltree::Document::parse(&xml))?;
+        for si in doc.descendants().filter(|n| n.has_tag_name("si")) {
+            let mut text = String::new();
+            for t in si.descendants().filter(|n| n.has_tag_name("t")) {
+                if let Some(s) = t.text() {
+                    text.push_str(s);
+                }
+            }
+            shared.push(text);
+        }
+    }
+    let mut out = Vec::new();
+    for i in 1.. {
+        let Ok(mut f) = zip.by_name(&format!("xl/worksheets/sheet{i}.xml")) else { break };
+        let mut xml = String::new();
+        common::ok("xlsx-headers-sheet", f.read_to_string(&mut xml))?;
+        let doc = common::ok("xlsx-headers-sheet-xml", roxmltree::Document::parse(&xml))?;
+        let mut cells: Vec<String> = Vec::new();
+        for c in doc.descendants().filter(|n| n.has_tag_name("c")) {
+            let Some(cell_ref) = c.attribute("r") else { continue };
+            let col_str: String = cell_ref.chars().take_while(|ch| ch.is_ascii_uppercase()).collect();
+            let row: usize = cell_ref[col_str.len()..].parse().unwrap_or(0);
+            if row != 1 || col_str.is_empty() {
+                continue;
+            }
+            let col_idx = col_str.bytes().fold(0usize, |acc, b| acc * 26 + (b - b'A' + 1) as usize).saturating_sub(1);
+            let value = match c.attribute("t") {
+                Some("s") => c
+                    .children()
+                    .find(|n| n.is_element() && n.has_tag_name("v"))
+                    .and_then(|v| v.text())
+                    .and_then(|raw| raw.trim().parse::<usize>().ok())
+                    .and_then(|idx| shared.get(idx))
+                    .cloned()
+                    .unwrap_or_default(),
+                Some("inlineStr") => {
+                    let mut text = String::new();
+                    for t in c.descendants().filter(|n| n.has_tag_name("t")) {
+                        if let Some(s) = t.text() {
+                            text.push_str(s);
+                        }
+                    }
+                    text
+                }
+                _ => c
+                    .children()
+                    .find(|n| n.is_element() && n.has_tag_name("v"))
+                    .and_then(|v| v.text())
+                    .unwrap_or("")
+                    .to_string(),
+            };
+            if cells.len() <= col_idx {
+                cells.resize(col_idx + 1, String::new());
+            }
+            cells[col_idx] = value;
+        }
+        out.push(cells);
+    }
+    Ok(out)
+}
+
+/// The 1-based page a JSON flow block came from, by its region or its source lines.
+fn json_block_page(block: &Value) -> Option<usize> {
+    block
+        .get("region")
+        .and_then(|r| r.get("page"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            block
+                .get("source")
+                .and_then(Value::as_array)
+                .and_then(|s| s.first())
+                .and_then(|e| e.get("page"))
+                .and_then(Value::as_u64)
+        })
+        .map(|p| p as usize)
+}
+
+/// Data-column headers (row 0 after the label column) of the JSON table on `page`.
+fn json_page_headers(json: &Value, page: usize) -> Result<Vec<String>, Failure> {
+    let blocks = json["blocks"].as_array().ok_or_else(|| Failure::assert("multilevel-json", "JSON flow has no blocks".to_string()))?;
+    let tables: Vec<&Value> = blocks.iter().filter(|b| b["kind"] == "table" && json_block_page(b) == Some(page)).collect();
+    if tables.len() != 1 {
+        return Err(Failure::assert("multilevel-json-table", format!("page {page}: expected 1 JSON table, got {}", tables.len())));
+    }
+    let rows = tables[0]["rows"].as_array().ok_or_else(|| Failure::assert("multilevel-json-rows", format!("page {page}: table has no rows")))?;
+    let header = rows
+        .first()
+        .and_then(Value::as_array)
+        .ok_or_else(|| Failure::assert("multilevel-json-header", format!("page {page}: table has no header row")))?;
+    header
+        .iter()
+        .skip(1)
+        .map(|v| v.as_str().map(str::to_string).ok_or_else(|| Failure::assert("multilevel-json-cell", format!("page {page}: header cell is not a string"))))
+        .collect()
+}
+
 pub struct ExportHost;
 
 pub struct Trial {
@@ -1220,7 +1636,18 @@ impl Host for ExportHost {
 
     fn act(&self, t: &mut Trial, pages: Vec<Page>, ctx: &HostCtx) -> Result<Exported, Failure> {
         let bug = ctx.bug.as_deref();
-        let md_bug = bug.filter(|b| matches!(*b, BUG | BUG_WEIGHT | BUG_BORDER | BUG_TIGHT_MERGE | BUG_TIGHT_CURRENCY));
+        let md_bug = bug.filter(|b| {
+            matches!(
+                *b,
+                BUG | BUG_WEIGHT
+                    | BUG_BORDER
+                    | BUG_TIGHT_MERGE
+                    | BUG_TIGHT_CURRENCY
+                    | BUG_ROLLFORWARD_FOOTNOTES
+                    | BUG_SEGMENTED_SUBTOTALS
+                    | BUG_MULTILEVEL_HEADINGS
+            )
+        });
         let path = t.dir.join("doc.pdf");
         common::ok("write", std::fs::write(&path, document(&pages, md_bug)))?;
         let doc = common::ok("open", Document::open(&path))?;
@@ -1264,15 +1691,24 @@ impl Host for ExportHost {
                 _ => None,
             })
             .collect();
+        let json_bytes = common::ok("json", serde_json::to_vec(&flowed.to_json()))?;
+        let json_flow: Value = serde_json::from_slice(&json_bytes).map_err(|e| Failure::assert("json-parse", e.to_string()))?;
         let mut xlsx_bytes = run(xdoc, pages.len(), Options { format: Format::Xlsx, ..Default::default() })?;
         if bug == Some(BUG_HEADERLESS_HEADER) {
             xlsx_bytes = force_row1_text_in_xlsx(xlsx_bytes)?;
         }
+        let sheet_headers = sheet_header_rows(&xlsx_bytes)?;
         let (sheet_counts, sheet_details) = sheets(xlsx_bytes)?;
         let non_rf_pages: Vec<usize> = pages
             .iter()
             .enumerate()
-            .filter_map(|(idx, p)| (!matches!(p, Page::RollforwardPair { .. })).then_some(idx))
+            .filter_map(|(idx, p)| {
+                (!matches!(
+                    p,
+                    Page::RollforwardPair { .. } | Page::SegmentedSubtotals { .. } | Page::MultiLevelHeadings { .. }
+                ))
+                .then_some(idx)
+            })
             .collect();
         let stream_non_rf = if non_rf_pages.len() == pages.len() {
             md_tables(&stream_md)
@@ -1295,6 +1731,8 @@ impl Host for ExportHost {
             header_rows,
             page_xs,
             page_spans,
+            json_flow,
+            sheet_headers,
         })
     }
 
@@ -1399,6 +1837,9 @@ impl Test for ExportTables {
                 c.push(Choice::exact(Page::Bordered { kind, close }).weight(6));
             }
         }
+        for variant in 0..=2 {
+            c.push(Choice::exact(Page::MultiLevelHeadings { variant }).weight(30));
+        }
         c.push(
             Choice::generated(
                 "tight-numeric",
@@ -1476,6 +1917,22 @@ impl Test for ExportTables {
                         ("cols", g::frequency(vec![(1, g::constant(2u8)), (1, g::constant(4u8))])),
                         ("rows_a", g::int(3, 5)),
                         ("rows_b", g::int(3, 4)),
+                        ("footnotes", g::boolean()),
+                    ]),
+                )]),
+            )
+            .weight(70),
+        );
+        c.push(
+            Choice::generated(
+                "segmented-subtotals",
+                g::object([(
+                    "SegmentedSubtotals",
+                    g::object([
+                        ("cols", g::int(2, 4)),
+                        ("rows_a", g::int(2, 3)),
+                        ("rows_b", g::int(2, 3)),
+                        ("gap_tenths", g::frequency(vec![(1, g::constant(35u8)), (1, g::constant(45u8)), (1, g::constant(65u8))])),
                     ]),
                 )]),
             )
@@ -1495,11 +1952,11 @@ impl Test for ExportTables {
         let pages = &w.state.pages;
         let want = want_md(pages);
         expect_eq!("markdown-ledgers-whole-and-alone", got.auto, want);
-        if pages.iter().any(|p| matches!(p, Page::RollforwardPair { .. })) {
+        if pages.iter().any(|p| matches!(p, Page::RollforwardPair { .. } | Page::SegmentedSubtotals { .. } | Page::MultiLevelHeadings { .. })) {
             let want_non_rf: Vec<Vec<Vec<String>>> = pages
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| !matches!(p, Page::RollforwardPair { .. }))
+                .filter(|(_, p)| !matches!(p, Page::RollforwardPair { .. } | Page::SegmentedSubtotals { .. } | Page::MultiLevelHeadings { .. }))
                 .flat_map(|(p, page)| {
                     let mut single = Vec::new();
                     let all = want_md(&pages[..=p]);
@@ -1611,13 +2068,29 @@ impl Test for ExportTables {
                     sheet_cursor += 1;
                     last_join = None;
                 }
-                Page::RollforwardPair { cols, rows_a, rows_b } => {
+                Page::RollforwardPair { cols, rows_a, rows_b, footnotes } => {
                     let title_b = rollforward_title_b(p);
                     if !has_standalone_line(&got.auto_md, &title_b) {
                         return Err(Failure::assert(
                             "rollforward-title-kept",
                             format!("page {}: title {title_b:?} missing outside tables:\n{}", p + 1, got.auto_md),
                         ));
+                    }
+                    if footnotes {
+                        let non_table: String = got
+                            .auto_md
+                            .lines()
+                            .filter(|l| !l.trim_start().starts_with('|'))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        for kept in ["investor-level adjustments", "Impairments of 526 million", "485 million"] {
+                            if !non_table.contains(kept) {
+                                return Err(Failure::assert(
+                                    "rollforward-footnotes-kept",
+                                    format!("page {}: footnote {kept:?} missing outside tables:\n{}", p + 1, got.auto_md),
+                                ));
+                            }
+                        }
                     }
                     for (sub, count) in [(0usize, rows_a as usize), (1usize, rows_b as usize)] {
                         let hr = got.header_rows.get(table_cursor + sub).copied();
@@ -1662,6 +2135,69 @@ impl Test for ExportTables {
                     }
                     table_cursor += 2;
                     sheet_cursor += 2;
+                    last_join = None;
+                }
+                Page::SegmentedSubtotals { cols, rows_a, rows_b, .. } => {
+                    let hr = got.header_rows.get(table_cursor).copied();
+                    expect_eq!("segmented-subtotals-header-rows", hr, Some(0));
+                    let sheet = got
+                        .sheet_details
+                        .get(sheet_cursor)
+                        .ok_or_else(|| Failure::assert("segmented-subtotals-sheet", format!("missing sheet for page {}", p + 1)))?;
+                    let (_, want_nums) = segmented_subtotal_rows(p, cols, rows_a, rows_b);
+                    let ra = rows_a as usize;
+                    let rb = rows_b as usize;
+                    for col in 0..cols as usize {
+                        for (ri, want_row) in want_nums.iter().enumerate() {
+                            let got_v = sheet
+                                .row_nums
+                                .get(ri)
+                                .and_then(|r| r.get(col))
+                                .copied()
+                                .flatten()
+                                .ok_or_else(|| {
+                                    Failure::assert(
+                                        "segmented-subtotals-numeric",
+                                        format!("page {} row {ri} col {col}: missing or non-numeric cell", p + 1),
+                                    )
+                                })?;
+                            if (got_v - want_row[col]).abs() > 1e-6 {
+                                return Err(Failure::assert(
+                                    "segmented-subtotals-value",
+                                    format!("page {} row {ri} col {col}: got {got_v}, want {}", p + 1, want_row[col]),
+                                ));
+                            }
+                        }
+                        let sum_a: f64 = (0..ra).map(|r| sheet.row_nums[r][col].unwrap()).sum();
+                        let sub_a = sheet.row_nums[ra][col].unwrap();
+                        let sum_b: f64 = (ra + 1..ra + 1 + rb).map(|r| sheet.row_nums[r][col].unwrap()).sum();
+                        let sub_b = sheet.row_nums[ra + 1 + rb][col].unwrap();
+                        let grand = sheet.row_nums[ra + rb + 2][col].unwrap();
+                        if (sum_a - sub_a).abs() > 1e-6 || (sum_b - sub_b).abs() > 1e-6 || (sub_a + sub_b - grand).abs() > 1e-6 {
+                            return Err(Failure::assert(
+                                "segmented-subtotals-reconcile",
+                                format!("page {} col {col}: subtotals do not reconcile", p + 1),
+                            ));
+                        }
+                    }
+                    table_cursor += 1;
+                    sheet_cursor += 1;
+                    last_join = None;
+                }
+                Page::MultiLevelHeadings { variant } => {
+                    let hr = got.header_rows.get(table_cursor).copied();
+                    expect_eq!("multilevel-header-rows", hr, Some(1));
+                    let want = multilevel_headers(variant);
+                    let got_json = json_page_headers(&got.json_flow, p + 1)?;
+                    expect_eq!("multilevel-json-headers", got_json, want.clone());
+                    let sheet = got
+                        .sheet_headers
+                        .get(sheet_cursor)
+                        .ok_or_else(|| Failure::assert("multilevel-xlsx-sheet", format!("missing sheet {sheet_cursor} for page {}", p + 1)))?;
+                    let got_xlsx: Vec<String> = sheet.get(1..).map(|cells| cells.to_vec()).unwrap_or_default();
+                    expect_eq!("multilevel-xlsx-headers", got_xlsx, want);
+                    table_cursor += 1;
+                    sheet_cursor += 1;
                     last_join = None;
                 }
             }

@@ -40,6 +40,23 @@ find-no-matches = Нет совпадений
 find-hit-page = стр. { $page }
 previous-match = Предыдущее совпадение
 next-match = Следующее совпадение
+search-panel = Поиск
+search-results = Результаты поиска
+search-document = Поиск в документе
+search-searching = Идёт поиск…
+search-matches-searching = { $count ->
+    [one] { $count } совпадение…
+    [few] { $count } совпадения…
+    [many] { $count } совпадений…
+   *[other] { $count } совпадения…
+}
+search-sidebar-empty = Совпадения в этом документе отобразятся здесь. Введите слово или фразу выше для поиска.
+search-no-matches-for = Нет совпадений по запросу «{ $query }».
+search-match-case = Учитывать регистр
+search-whole-word = Только слово целиком
+search-regex = Использовать регулярное выражение
+search-result-row = { $page }, { $snippet }, совпадение { $index }
+search-result-loading = { $page }, совпадение { $index }
 replace-with = Заменить на
 replace-match = Заменить
 replace-all = Заменить все
@@ -3277,6 +3294,20 @@ a11y-sec-person = Нужна проверка
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = Не пройдено: { $fail } из { $total }
 a11y-sec-all-pass = Пройдено проверок: { $total }
+a11y-status-pass = Пройдено
+a11y-status-fail = Не пройдено
+a11y-status-warn = Предупреждение
+a11y-status-info = Сведения
+a11y-status-not-applicable = Не применимо
+a11y-pane-label = Виды инспектора
+a11y-sec-warns = { $count ->
+    [one] { $count } предупреждение
+    [few] { $count } предупреждения
+    [many] { $count } предупреждений
+   *[other] { $count } предупреждения
+}
+a11y-figure-alt-saved = Сохранён альтернативный текст для страницы { $page }, рисунок { $index }
+a11y-figure-decorative-saved = Страница { $page }, рисунок { $index } помечен как декоративный
 # Head strip states.
 a11y-checking-pages = Проверка страниц: { $pages }…
 a11y-head-fails = { $fail ->
@@ -4145,3 +4176,28 @@ cert-cloud-ca-custom = Свой сертификат УЦ
 cert-cloud-digest = PDF остаётся на устройстве. Для подписи отправляется только хеш.
 cert-cloud-unverified = Не проверено
 cert-options = Параметры
+open-filter-documents = Документы
+open-dialog-title-document = Открыть документ
+book-original = Оригинал
+book-line-spacing = Межстрочный интервал
+book-spacing-compact = Компактный
+book-spacing-normal = Обычный
+book-spacing-relaxed = Свободный
+book-margins-narrow = Узкие
+book-margins-normal = Обычные
+book-margins-wide = Широкие
+book-alignment = Выравнивание
+book-align-left = По левому краю
+book-align-right = По правому краю
+book-align-justified = По ширине
+book-hyphenate = Переносить слова
+book-keep-styles = Сохранять стили книги
+link-preview-go-to-note = Перейти к примечанию
+
+rename-file = Переименовать…
+rename-file-title = Переименовать файл
+rename-file-reserved = «{ $name }» — зарезервированное имя файла. Выберите другое имя.
+rename-file-trailing = Имя файла не может заканчиваться пробелом или точкой.
+rename-file-denied = Не удалось переименовать этот файл. Проверьте права доступа к папке или сохраните копию.
+rename-file-failed = Не удалось переименовать этот файл. Попробуйте другое имя или сохраните копию.
+rename-file-done = Переименовано в { $name }

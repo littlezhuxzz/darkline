@@ -40,6 +40,20 @@ find-no-matches = Tidak ada hasil
 find-hit-page = halaman { $page }
 previous-match = Hasil sebelumnya
 next-match = Hasil berikutnya
+search-panel = Cari
+search-results = Hasil pencarian
+search-document = Cari dokumen
+search-searching = Mencari…
+search-matches-searching = { $count ->
+   *[other] { $count } hasil…
+}
+search-sidebar-empty = Hasil pencarian di dokumen ini ditampilkan di sini. Masukkan kata atau frasa di atas untuk mencari.
+search-no-matches-for = Tidak ada hasil untuk “{ $query }”.
+search-match-case = Cocokkan huruf besar/kecil
+search-whole-word = Cocokkan seluruh kata
+search-regex = Gunakan ekspresi reguler
+search-result-row = { $page }, { $snippet }, hasil { $index }
+search-result-loading = { $page }, hasil { $index }
 replace-with = Ganti dengan
 replace-match = Ganti
 replace-all = Ganti semua
@@ -2923,6 +2937,17 @@ a11y-sec-person = Perlu ditinjau manusia
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = { $fail } dari { $total } gagal
 a11y-sec-all-pass = Semua { $total } lulus
+a11y-status-pass = Lulus
+a11y-status-fail = Gagal
+a11y-status-warn = Peringatan
+a11y-status-info = Info
+a11y-status-not-applicable = Tidak berlaku
+a11y-pane-label = Tampilan pemeriksa
+a11y-sec-warns = { $count ->
+   *[other] { $count } peringatan
+}
+a11y-figure-alt-saved = Teks alternatif disimpan untuk halaman { $page }, gambar { $index }
+a11y-figure-decorative-saved = Halaman { $page }, gambar { $index } ditandai sebagai dekoratif
 # Head strip states.
 a11y-checking-pages = Memeriksa { $pages } halaman…
 a11y-head-fails = { $fail } pemeriksaan gagal · { $review } perlu ditinjau manusia
@@ -3711,3 +3736,28 @@ cert-use-status = Status sertifikat
 
 cert-unlock-again = Buka kunci sertifikat lagi untuk menggunakan pengaturan baru.
 cert-none-found = Tidak ditemukan sertifikat dengan kunci privat. Pilih file atau token lain.
+open-filter-documents = Dokumen
+open-dialog-title-document = Buka dokumen
+book-original = Asli
+book-line-spacing = Spasi baris
+book-spacing-compact = Rapat
+book-spacing-normal = Normal
+book-spacing-relaxed = Renggang
+book-margins-narrow = Sempit
+book-margins-normal = Normal
+book-margins-wide = Lebar
+book-alignment = Perataan
+book-align-left = Kiri
+book-align-right = Kanan
+book-align-justified = Rata kiri-kanan
+book-hyphenate = Tambahkan tanda hubung pada kata
+book-keep-styles = Pertahankan gaya buku
+link-preview-go-to-note = Pergi ke catatan
+
+rename-file = Ganti nama…
+rename-file-title = Ganti nama file
+rename-file-reserved = “{ $name }” adalah nama file yang dicadangkan. Pilih nama lain.
+rename-file-trailing = Nama file tidak boleh diakhiri dengan spasi atau titik.
+rename-file-denied = Tidak dapat mengganti nama file ini. Periksa izin folder, atau simpan salinan sebagai gantinya.
+rename-file-failed = Tidak dapat mengganti nama file ini. Coba nama lain, atau simpan salinan sebagai gantinya.
+rename-file-done = Diganti nama menjadi { $name }

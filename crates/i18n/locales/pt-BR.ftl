@@ -40,6 +40,22 @@ find-no-matches = Sem resultados
 find-hit-page = página { $page }
 previous-match = Ocorrência anterior
 next-match = Próxima ocorrência
+search-panel = Pesquisar
+search-results = Resultados da pesquisa
+search-document = Pesquisar no documento
+search-searching = Pesquisando…
+search-matches-searching = { $count ->
+    [one] { $count } ocorrência…
+    [many] { $count } de ocorrências…
+   *[other] { $count } ocorrências…
+}
+search-sidebar-empty = As ocorrências deste documento aparecem aqui. Digite uma palavra ou frase acima para pesquisar.
+search-no-matches-for = Nenhum resultado para “{ $query }”.
+search-match-case = Diferenciar maiúsculas de minúsculas
+search-whole-word = Palavra inteira
+search-regex = Usar expressão regular
+search-result-row = { $page }, { $snippet }, ocorrência { $index }
+search-result-loading = { $page }, ocorrência { $index }
 replace-with = Substituir por
 replace-match = Substituir
 replace-all = Substituir tudo
@@ -3165,6 +3181,18 @@ a11y-sec-person = Precisa de uma pessoa
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = { $fail } de { $total } falham
 a11y-sec-all-pass = Todas as { $total } passam
+a11y-status-pass = Aprovado
+a11y-status-fail = Falha
+a11y-status-warn = Aviso
+a11y-status-info = Info
+a11y-status-not-applicable = Não se aplica
+a11y-pane-label = Visualizações do inspetor
+a11y-sec-warns = { $count ->
+    [one] 1 aviso
+   *[other] { $count } avisos
+}
+a11y-figure-alt-saved = Texto alternativo salvo para a página { $page }, figura { $index }
+a11y-figure-decorative-saved = Página { $page }, figura { $index } marcada como decorativa
 # Head strip states.
 a11y-checking-pages = Verificando { $pages } páginas…
 a11y-head-fails = { $fail ->
@@ -3997,3 +4025,28 @@ cert-use-status = Status do certificado
 
 cert-unlock-again = Desbloqueie o certificado novamente para usar a nova configuração.
 cert-none-found = Nenhum certificado com chave privada foi encontrado. Escolha outro arquivo ou token.
+open-filter-documents = Documentos
+open-dialog-title-document = Abrir documento
+book-original = Original
+book-line-spacing = Espaçamento entre linhas
+book-spacing-compact = Compacto
+book-spacing-normal = Normal
+book-spacing-relaxed = Espaçoso
+book-margins-narrow = Estreitas
+book-margins-normal = Normais
+book-margins-wide = Largas
+book-alignment = Alinhamento
+book-align-left = Esquerda
+book-align-right = Direita
+book-align-justified = Justificado
+book-hyphenate = Dividir palavras com hífen
+book-keep-styles = Manter os estilos do livro
+link-preview-go-to-note = Ir para a nota
+
+rename-file = Renomear…
+rename-file-title = Renomear arquivo
+rename-file-reserved = “{ $name }” é um nome de arquivo reservado. Escolha outro nome.
+rename-file-trailing = Um nome de arquivo não pode terminar com um espaço ou um ponto.
+rename-file-denied = Não foi possível renomear este arquivo. Verifique as permissões da pasta ou salve uma cópia.
+rename-file-failed = Não foi possível renomear este arquivo. Tente outro nome ou salve uma cópia.
+rename-file-done = Renomeado para { $name }

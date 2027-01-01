@@ -40,6 +40,20 @@ find-no-matches = 該当なし
 find-hit-page = { $page } ページ
 previous-match = 前を検索
 next-match = 次を検索
+search-panel = 検索
+search-results = 検索結果
+search-document = 書類を検索
+search-searching = 検索中…
+search-matches-searching = { $count ->
+   *[other] { $count }件一致…
+}
+search-sidebar-empty = この書類の一致はここに表示されます。検索するには、上に単語またはフレーズを入力してください。
+search-no-matches-for = 「{ $query }」に一致する結果はありません。
+search-match-case = 大文字と小文字を区別
+search-whole-word = 単語単位で検索
+search-regex = 正規表現を使用
+search-result-row = { $page }、{ $snippet }、一致 { $index }
+search-result-loading = { $page }、一致 { $index }
 replace-with = 置換後の文字列
 replace-match = 置換
 replace-all = すべて置換
@@ -2905,6 +2919,18 @@ a11y-sec-person = 要確認
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = { $total }件中{ $fail }件が不合格
 a11y-sec-all-pass = { $total }件すべて合格
+a11y-status-pass = 合格
+a11y-status-fail = 不合格
+a11y-status-warn = 警告
+a11y-status-info = 情報
+a11y-status-not-applicable = 該当なし
+a11y-pane-label = 検査ビュー
+a11y-sec-warns = { $count ->
+    [one] 1件の警告
+   *[other] { $count }件の警告
+}
+a11y-figure-alt-saved = { $page }ページの図 { $index } の代替テキストを保存しました
+a11y-figure-decorative-saved = { $page }ページの図 { $index } を装飾としてマークしました
 # Head strip states.
 a11y-checking-pages = { $pages }ページを確認中…
 a11y-head-fails = { $fail ->
@@ -3745,3 +3771,28 @@ cert-cloud-ca-custom = カスタム CA 証明書
 cert-cloud-digest = PDF は端末に残り、署名にはハッシュのみが送信されます。
 cert-cloud-unverified = 未検証
 cert-options = オプション
+open-filter-documents = 書類
+open-dialog-title-document = 書類を開く
+book-original = オリジナル
+book-line-spacing = 行間
+book-spacing-compact = コンパクト
+book-spacing-normal = 標準
+book-spacing-relaxed = ゆったり
+book-margins-narrow = 狭い
+book-margins-normal = 標準
+book-margins-wide = 広い
+book-alignment = 配置
+book-align-left = 左
+book-align-right = 右
+book-align-justified = 両端揃え
+book-hyphenate = 単語をハイフンで区切る
+book-keep-styles = 書籍のスタイルを保持
+link-preview-go-to-note = ノートへ移動
+
+rename-file = 名前を変更…
+rename-file-title = ファイルの名前を変更
+rename-file-reserved = 「{ $name }」は予約されたファイル名です。別の名前を選んでください。
+rename-file-trailing = ファイル名の末尾にスペースやピリオドは使用できません。
+rename-file-denied = このファイルの名前を変更できませんでした。フォルダの権限を確認するか、代わりにコピーを保存してください。
+rename-file-failed = このファイルの名前を変更できませんでした。別の名前を試すか、代わりにコピーを保存してください。
+rename-file-done = { $name } に名前を変更しました

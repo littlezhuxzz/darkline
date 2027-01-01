@@ -170,7 +170,7 @@ pub fn column(app: &App, k: &Kit, dark: bool) -> El {
                 block(s, &tab.reading, row, &st, &i, crate::chrome::kit(i.dark)).key(row.key.clone())
             },
         )
-        .virtual_rows_version((r.lo, r.hi, r.doc, (st.size.to_bits(), st.sans, st.theme as u8, dark, super::serif_gen()), r.regions.len(), r.flipped.len(), tab.search.query.clone(), r.landed.as_ref().map(|l| l.0.clone()), tab.search.current))
+        .virtual_rows_version((r.lo, r.hi, r.doc, (st.size.to_bits(), st.sans, st.theme as u8, dark, super::serif_gen()), r.regions.len(), r.flipped.len(), tab.search.query.clone(), tab.search.options, r.landed.as_ref().map(|l| l.0.clone()), tab.search.current))
         .on_visible_rows(|s: &mut App, v| {
             let before = super::current_page(s);
             let Some(tab) = s.tab_mut() else { return false };
@@ -209,10 +209,11 @@ fn block(s: &App, r: &Reading, rw: &super::Row, st: &Style, i: &Ink, k: &Kit) ->
     let key = rw.key.clone();
     let tab = s.tab();
     let query = tab.map_or("", |t| t.search.query.as_str());
-    let current = tab.and_then(|t| t.search.current).and_then(|(p, n)| super::hit_row(r, query, p, n));
+    let opts = tab.map_or_else(Default::default, |t| t.search.options);
+    let current = tab.and_then(|t| t.search.current).and_then(|(p, n)| super::hit_row(r, query, opts, p, n));
     let landed = r.landed.as_ref().is_some_and(|(k, _)| *k == key);
     // A block's text is its first piece (copy.rs).
-    let para = |spans: &[FlowSpan], font: TextStyle, ink: Color| inline(spans, font, ink, i, &key, &rw.text, query, current.as_ref()).key(super::copy::piece_key(&key, 0));
+    let para = |spans: &[FlowSpan], font: TextStyle, ink: Color| inline(spans, font, ink, i, &key, &rw.text, (query, opts), current.as_ref()).key(super::copy::piece_key(&key, 0));
     let e = match &rw.block.block {
         Block::Page { page, reflows, empty } => {
             let rule = || el().h(1.0).grow(1.0).fill(i.line);
@@ -243,6 +244,7 @@ fn block(s: &App, r: &Reading, rw: &super::Row, st: &Style, i: &Ink, k: &Kit) ->
                 .role("heading")
                 .level(6)
                 .label(if *empty { format!("{}, {}", t::page_n(p + 1), t::reading_page_no_text()) } else { t::page_n(p + 1).to_string() })
+                .hit_slop_xy(0.0, 6.0)
                 .cursor(rune::Cursor::Pointer)
                 .on_press({
                     let key = key.clone();
@@ -340,15 +342,24 @@ fn block(s: &App, r: &Reading, rw: &super::Row, st: &Style, i: &Ink, k: &Kit) ->
                     let go = move |s: &mut App| crate::nav::jump(s, move |s| super::go(s, p, top));
                     c = c.child(
                         row()
-                            .w_full()
-                            .pl(*depth as f32 * em * 1.1)
-                            .gap(em * 0.6)
-                            .cursor(rune::Cursor::Pointer)
-                            .on_press(go)
-                            .child(text(title).font(body(st)).color(i.text).wrap_anywhere().selectable(true).selection_color(i.selection).key(super::copy::piece_key(&key, piece - 2)).grow(1.0).shrink().min_w(0.0))
-                            .child(text(num).font(body(st).features("'tnum' 1")).color(i.muted).selectable(true).selection_color(i.selection).key(super::copy::piece_key(&key, piece - 1)))
+                            .key(format!("li{n}"))
                             .role("listitem")
-                            .key(format!("li{n}")),
+                            .w_full()
+                            .child(
+                                row()
+                                    .w_full()
+                                    .pl(*depth as f32 * em * 1.1)
+                                    .gap(em * 0.6)
+                                    .cursor(rune::Cursor::Pointer)
+                                    .role("button")
+                                    .focusable(true)
+                                    .press_on_return()
+                                    .focus_ring(2.0, 2.0, i.accent)
+                                    .min_h(24.0)
+                                    .on_press(go)
+                                    .child(text(title).font(body(st)).color(i.text).wrap_anywhere().selectable(true).selection_color(i.selection).key(super::copy::piece_key(&key, piece - 2)).grow(1.0).shrink().min_w(0.0))
+                                    .child(text(num).font(body(st).features("'tnum' 1")).color(i.muted).selectable(true).selection_color(i.selection).key(super::copy::piece_key(&key, piece - 1))),
+                            ),
                     );
                     continue;
                 }
@@ -357,11 +368,11 @@ fn block(s: &App, r: &Reading, rw: &super::Row, st: &Style, i: &Ink, k: &Kit) ->
                     _ => "•".to_string(),
                 };
                 // The search's hits in it, as in a paragraph (they weren't shown in a list).
-                let hits: Vec<TextHighlight> = super::matches(&words, query)
+                let hits: Vec<TextHighlight> = super::matches(&words, query, opts)
                     .into_iter()
                     .map(|m| {
                         let cur = current.as_ref().is_some_and(|(k, c)| *k == key && c.start == m.start + at && c.end == m.end + at);
-                        let h = TextHighlight::new(m, if cur { i.current } else { i.hit });
+                        let h = TextHighlight::new(m, if cur { i.current } else { i.hit }).mark(true);
                         if cur { h.key("hit") } else { h }
                     })
                     .collect();
@@ -392,7 +403,7 @@ fn block(s: &App, r: &Reading, rw: &super::Row, st: &Style, i: &Ink, k: &Kit) ->
                         f.italic = true;
                         // As wide as its tile or the run, so its words start at their own side
                         // (an Arabic run's shared caption sat at the left).
-                        Some(inline(t_, f, i.muted, i, &r.rows[c].key, &r.rows[c].text, query, current.as_ref()).key(super::copy::piece_key(&r.rows[c].key, 0)).w_full().dir(direction(&r.rows[c].text)))
+                        Some(inline(t_, f, i.muted, i, &r.rows[c].key, &r.rows[c].text, (query, opts), current.as_ref()).key(super::copy::piece_key(&r.rows[c].key, 0)).w_full().dir(direction(&r.rows[c].text)))
                     }
                     _ => None,
                 };
@@ -433,7 +444,7 @@ pub(super) fn direction(text: &str) -> rune::Direction {
 /// Inline spans as one text: bold, italic, code, raised marks, links (a footnote mark opens its
 /// note; a page link goes there in the column; a web link opens), and the search's hits.
 #[allow(clippy::too_many_arguments)]
-fn inline(spans: &[FlowSpan], font: TextStyle, ink: Color, i: &Ink, key: &str, plain: &str, query: &str, current: Option<&(String, std::ops::Range<usize>)>) -> El {
+fn inline(spans: &[FlowSpan], font: TextStyle, ink: Color, i: &Ink, key: &str, plain: &str, (query, opts): (&str, reader_core::SearchOptions), current: Option<&(String, std::ops::Range<usize>)>) -> El {
     let mut s = String::new();
     let mut styled = Vec::new();
     let mut links = Vec::new();
@@ -470,11 +481,13 @@ fn inline(spans: &[FlowSpan], font: TextStyle, ink: Color, i: &Ink, key: &str, p
         styled.push(st);
     }
     debug_assert_eq!(s, plain);
-    let hits: Vec<TextHighlight> = super::matches(&s, query)
-        .into_iter()
+    let ranges = super::matches(&s, query, opts);
+    let hits: Vec<TextHighlight> = ranges
+        .iter()
+        .cloned()
         .map(|m| {
             let cur = current.is_some_and(|(k, c)| k == key && *c == m);
-            let h = TextHighlight::new(m, if cur { i.current } else { i.hit });
+            let h = TextHighlight::new(m, if cur { i.current } else { i.hit }).mark(true);
             if cur { h.key("hit") } else { h }
         })
         .collect();
@@ -776,6 +789,9 @@ pub fn aa_button(s: &App, k: &Kit) -> El {
 }
 
 pub fn layers(s: &App, k: &Kit, layer: &mut Vec<El>) {
+    // The book text options popover shares this window layer, and is open while PDF Reading
+    // mode is not active.
+    crate::book_style::layers(s, k, layer);
     if !super::active(s) {
         return;
     }

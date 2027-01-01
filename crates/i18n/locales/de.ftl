@@ -40,6 +40,21 @@ find-no-matches = Keine Treffer
 find-hit-page = Seite { $page }
 previous-match = Vorheriger Treffer
 next-match = Nächster Treffer
+search-panel = Suchen
+search-results = Suchergebnisse
+search-document = Dokument durchsuchen
+search-searching = Suche läuft …
+search-matches-searching = { $count ->
+    [one] { $count } Treffer …
+   *[other] { $count } Treffer …
+}
+search-sidebar-empty = Treffer in diesem Dokument erscheinen hier. Oben ein Wort oder einen Ausdruck eingeben, um zu suchen.
+search-no-matches-for = Keine Treffer für „{ $query }“.
+search-match-case = Groß-/Kleinschreibung beachten
+search-whole-word = Ganzes Wort
+search-regex = Regulären Ausdruck verwenden
+search-result-row = { $page }, { $snippet }, Treffer { $index }
+search-result-loading = { $page }, Treffer { $index }
 replace-with = Ersetzen durch
 replace-match = Ersetzen
 replace-all = Alle ersetzen
@@ -3113,6 +3128,18 @@ a11y-sec-person = Braucht eine Person
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = { $fail } von { $total } schlagen fehl
 a11y-sec-all-pass = Alle { $total } bestanden
+a11y-status-pass = Bestanden
+a11y-status-fail = Nicht bestanden
+a11y-status-warn = Warnung
+a11y-status-info = Info
+a11y-status-not-applicable = Nicht anwendbar
+a11y-pane-label = Ansichten des Prüfers
+a11y-sec-warns = { $count ->
+    [one] 1 Warnung
+   *[other] { $count } Warnungen
+}
+a11y-figure-alt-saved = Alternativtext für Seite { $page }, Abbildung { $index } gespeichert
+a11y-figure-decorative-saved = Seite { $page }, Abbildung { $index } als dekorativ markiert
 # Head strip states.
 a11y-checking-pages = { $pages } Seiten werden geprüft …
 a11y-head-fails = { $fail ->
@@ -3933,3 +3960,28 @@ cert-cloud-ca-custom = Eigenes CA-Zertifikat
 cert-cloud-digest = Die PDF bleibt hier. Nur ihr Hash wird zum Signieren gesendet.
 cert-cloud-unverified = Ungeprüft
 cert-options = Optionen
+open-filter-documents = Dokumente
+open-dialog-title-document = Dokument öffnen
+book-original = Original
+book-line-spacing = Zeilenabstand
+book-spacing-compact = Kompakt
+book-spacing-normal = Normal
+book-spacing-relaxed = Locker
+book-margins-narrow = Schmal
+book-margins-normal = Normal
+book-margins-wide = Breit
+book-alignment = Ausrichtung
+book-align-left = Links
+book-align-right = Rechts
+book-align-justified = Blocksatz
+book-hyphenate = Silbentrennung
+book-keep-styles = Buchstile beibehalten
+link-preview-go-to-note = Zur Notiz gehen
+
+rename-file = Umbenennen …
+rename-file-title = Datei umbenennen
+rename-file-reserved = „{ $name }“ ist ein reservierter Dateiname. Wähle einen anderen Namen.
+rename-file-trailing = Ein Dateiname kann nicht mit einem Leerzeichen oder einem Punkt enden.
+rename-file-denied = Diese Datei konnte nicht umbenannt werden. Prüfe die Ordnerberechtigungen oder speichere stattdessen eine Kopie.
+rename-file-failed = Diese Datei konnte nicht umbenannt werden. Versuche einen anderen Namen oder speichere stattdessen eine Kopie.
+rename-file-done = Umbenannt in { $name }

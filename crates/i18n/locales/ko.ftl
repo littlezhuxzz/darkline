@@ -40,6 +40,20 @@ find-no-matches = 일치 항목 없음
 find-hit-page = { $page }페이지
 previous-match = 이전 일치
 next-match = 다음 일치
+search-panel = 검색
+search-results = 검색 결과
+search-document = 문서 검색
+search-searching = 검색 중…
+search-matches-searching = { $count ->
+   *[other] 일치 항목 { $count }개…
+}
+search-sidebar-empty = 이 문서의 일치 항목이 여기에 표시됩니다. 위에 단어나 구문을 입력하면 검색할 수 있습니다.
+search-no-matches-for = ‘{ $query }’와(과) 일치하는 결과가 없습니다.
+search-match-case = 대/소문자 구분
+search-whole-word = 전체 단어 일치
+search-regex = 정규식 사용
+search-result-row = { $page }, { $snippet }, 일치 항목 { $index }
+search-result-loading = { $page }, 일치 항목 { $index }
 replace-with = 바꿀 내용
 replace-match = 바꾸기
 replace-all = 모두 바꾸기
@@ -2906,6 +2920,17 @@ a11y-sec-person = 사람 확인 필요
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = { $total }개 중 { $fail }개 실패
 a11y-sec-all-pass = { $total }개 모두 통과
+a11y-status-pass = 통과
+a11y-status-fail = 실패
+a11y-status-warn = 경고
+a11y-status-info = 정보
+a11y-status-not-applicable = 해당 없음
+a11y-pane-label = 검사 보기
+a11y-sec-warns = { $count ->
+   *[other] 경고 { $count }개
+}
+a11y-figure-alt-saved = { $page }페이지의 그림 { $index }에 대체 텍스트를 저장했습니다
+a11y-figure-decorative-saved = { $page }페이지의 그림 { $index }을 장식용으로 표시했습니다
 # Head strip states.
 a11y-checking-pages = { $pages }페이지 확인 중…
 a11y-head-fails = { $fail ->
@@ -3712,3 +3737,28 @@ cert-use-status = 인증서 상태
 
 cert-unlock-again = 새 설정을 사용하려면 인증서 잠금을 다시 해제하세요.
 cert-none-found = 개인 키가 있는 인증서를 찾을 수 없습니다. 다른 파일 또는 토큰을 선택하세요.
+open-filter-documents = 문서
+open-dialog-title-document = 문서 열기
+book-original = 원본
+book-line-spacing = 줄 간격
+book-spacing-compact = 좁게
+book-spacing-normal = 보통
+book-spacing-relaxed = 넓게
+book-margins-narrow = 좁게
+book-margins-normal = 보통
+book-margins-wide = 넓게
+book-alignment = 정렬
+book-align-left = 왼쪽
+book-align-right = 오른쪽
+book-align-justified = 양쪽 맞춤
+book-hyphenate = 하이픈으로 단어 나누기
+book-keep-styles = 책 스타일 유지
+link-preview-go-to-note = 메모로 이동
+
+rename-file = 이름 변경…
+rename-file-title = 파일 이름 변경
+rename-file-reserved = “{ $name }”은(는) 예약된 파일 이름입니다. 다른 이름을 선택하십시오.
+rename-file-trailing = 파일 이름은 공백이나 마침표로 끝날 수 없습니다.
+rename-file-denied = 이 파일의 이름을 변경할 수 없습니다. 폴더 권한을 확인하거나 대신 복사본을 저장하십시오.
+rename-file-failed = 이 파일의 이름을 변경할 수 없습니다. 다른 이름을 시도하거나 대신 복사본을 저장하십시오.
+rename-file-done = 이름이 { $name }(으)로 변경되었습니다

@@ -137,7 +137,7 @@ fn split(id: &str) -> Option<Split> {
     })
 }
 
-const ARROW_W: f32 = 16.0;
+const ARROW_W: f32 = 20.0;
 
 /// Give the page and zoom numbers the same inset as the icons beside them. The full text
 /// button inset would push Draw out of a 900 pt window with Large icons.
@@ -149,6 +149,10 @@ fn tool_w(k: &Kit, e: &Command, labels: bool) -> f32 {
     let main = if labels {
         let end = if pair { SEAM_PAD } else { TOOL_PAD };
         button_content_w(k, label(e)) + TOOL_PAD + end
+    } else if pair {
+        // The arrow's 20 pt keeps the pair's icon width unchanged (44/28 before) and leaves
+        // room for its 4 pt outer hit slop.
+        icon_side(k) - 4.0
     } else {
         icon_side(k)
     };
@@ -183,10 +187,15 @@ pub fn wide_w(s: &App, k: &Kit) -> f32 {
 fn ends_as(s: &App, k: &Kit, labels: bool, narrow: bool, zoom: f32) -> (f32, f32) {
     let n = s.tab().map_or(1, |t| t.view.layout.len());
     let step = icon_step(k);
-    let read = match (narrow, labels) {
-        (true, _) => 0.0,
-        (false, true) => button_w(k, t::reading_read()) + 2.0,
-        (false, false) => step,
+    let reflowable = s.tab().and_then(|t| t.doc.as_ref()).is_some_and(|d| d.capabilities().is_reflowable());
+    let read = if reflowable {
+        0.0
+    } else {
+        match (narrow, labels) {
+            (true, _) => 0.0,
+            (false, true) => button_w(k, t::reading_read()) + 2.0,
+            (false, false) => step,
+        }
     };
     let signatures = if cfg!(feature = "fs") && s.tab().is_some_and(|t| t.edit.signed) { step } else { 0.0 };
     // Undo and Redo, outside Reading mode: they live in the left flex spacer, and reserving their
@@ -200,8 +209,9 @@ fn ends_as(s: &App, k: &Kit, labels: bool, narrow: bool, zoom: f32) -> (f32, f32
         0 => step,
         c => button_w(k, &c.to_string()) + 2.0,
     };
-    // Width beside Page Layout while drawing (`markup::width_button`).
-    let buttons = if narrow { 3.0 } else { 5.0 } + if s.edit.mk.tool.draws() { 1.0 } else { 0.0 };
+    // Width beside Page Layout while drawing (`markup::width_button`); the Aa book button sits
+    // where Reading mode's button is for other documents.
+    let buttons = if narrow { 3.0 } else { 5.0 } + if reflowable { 1.0 } else { 0.0 } + if s.edit.mk.tool.draws() { 1.0 } else { 0.0 };
     let pct = t::zoom_percent(format_args!("{:.0}", zoom * 100.0));
     let trail = buttons * step + number(&pct).max(56.0) + notes + 6.0;
     (lead, trail)
@@ -336,7 +346,7 @@ fn tool_button(s: &App, k: &Kit, e: &'static Command, labels: bool) -> El {
         if pair.is_some() { b.skin_with(segment) } else { b }.build(k).px(TOOL_PAD)
     } else {
         let b = IconButton::new(glyph).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Large).pressed(on).help(e.name()).shortcut(keys).on_press(move |s: &mut App, tx: &mut Tx| e.run(s, tx));
-        if pair.is_some() { b.skin_with(segment) } else { b }.build(k)
+        if pair.is_some() { b.skin_with(segment).width(icon_side(k) - 4.0) } else { b }.build(k)
     };
     let main = main.key(format!("tool-{id}")).preserve_focus_on_press(true);
     let Some(pair) = pair else { return main };
@@ -370,11 +380,18 @@ fn segment(mut skin: rune_kit::ButtonSkin) -> rune_kit::ButtonSkin {
 
 pub fn arrow_button(k: &Kit, key: &str, name: &str, open: bool, f: impl Fn(&mut App) + 'static) -> El {
     let r = btn_metrics(k).radius;
-    IconButton::from_el_with(|ink| rune::icon(&ic::CHEVRON_DOWN, 12.0).color(ink))
+    let e = IconButton::from_el_with(|ink| rune::icon(&ic::CHEVRON_DOWN, 12.0).color(ink))
         .variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Large).width(ARROW_W)
         .skin_with(segment).help(t::tool_options(name)).expanded(open).on_press(f)
         .build(k).corners([0.0, r, r, 0.0])
-        .key(key.to_string()).preserve_focus_on_press(true)
+        .key(key.to_string()).preserve_focus_on_press(true);
+    // The seam side takes no slop, so the pair's main target keeps every point. Only the arrow's
+    // outer edge widens by the toolbar gap to the 24 pt minimum target.
+    if reader_i18n::Language::current().rtl() {
+        e.hit_slop_edges(0.0, 0.0, 0.0, 4.0)
+    } else {
+        e.hit_slop_edges(0.0, 4.0, 0.0, 0.0)
+    }
 }
 
 /// Each text mark offers just its own colours. Draw also offers shapes and fills.
@@ -484,17 +501,23 @@ pub fn more(s: &App, k: &Kit, rest: &[&'static Command]) -> Menu {
     }
     // Every tool by what it's for, first: the panel it opens is under this button (toolbox.rs).
     if let Some(e) = crate::commands::by_id(crate::toolbox::ID).filter(|e| e.is_enabled(s)) {
-        m = m.item(MenuItem::new(e.title()).key("more-all-tools").icon(&crate::toolbox::TOOLBOX).on_select_tx(move |s: &mut App, tx: &mut Tx| {
+        let mut i = MenuItem::new(e.title()).key("more-all-tools").icon(&crate::toolbox::TOOLBOX).on_select_tx(move |s: &mut App, tx: &mut Tx| {
             s.custom.menu = None;
             s.custom.page_appearance_open = false;
             e.run(s, tx);
-        })).separator();
+        });
+        let keys = crate::keymap::label(e.id());
+        if !keys.is_empty() {
+            i = i.shortcut(keys);
+        }
+        m = m.item(i).separator();
     }
     if let Some(e) = crate::commands::by_id("ask-opencode").filter(|e| e.is_enabled(s)) {
         m = m.item(item(e).icon(&ic::MCP)).separator();
     }
-    // Reading mode, when a narrow toolbar has no room for its button.
-    if crate::chrome::narrow_frame(s) {
+    // Reading mode, when a narrow toolbar has no room for its button and the document is not a
+    // reflowable book (which has its own Text options instead).
+    if crate::chrome::narrow_frame(s) && !crate::commands::has_reflowable_document(s) {
         let keys = crate::keymap::label("reading-mode");
         let i = MenuItem::new(t::reading_mode()).key("more-reading-mode").icon(&crate::reading::view::READER).checked(crate::reading::active(s)).on_select(|s: &mut App| {
             s.custom.menu = None;
@@ -502,6 +525,14 @@ pub fn more(s: &App, k: &Kit, rest: &[&'static Command]) -> Menu {
             crate::nav::jump(s, crate::reading::toggle);
         });
         m = m.item(if keys.is_empty() { i } else { i.shortcut(keys) }).separator();
+    }
+    if crate::commands::has_reflowable_document(s) {
+        let i = MenuItem::new(t::mobile_text_options()).key("more-text-options").icon(&crate::reading::view::AA).on_select_tx(|s: &mut App, tx: &mut Tx| {
+            s.custom.menu = None;
+            s.custom.page_appearance_open = false;
+            crate::book_style::toggle_and_focus(s, tx);
+        });
+        m = m.item(i).separator();
     }
     if let Some(e) = crate::commands::by_id("dark-pages").filter(|e| e.is_enabled(s)) {
         m = m.item(item(e).icon(&ic::APPEARANCE).checked(s.dark_pages()));
@@ -1537,6 +1568,20 @@ mod tests {
                     assert_more_fits(&rt, &ctx);
                 }
             }
+        });
+    }
+
+    #[test]
+    fn split_arrow_outer_slop_keeps_main_clicks_and_audit_clean() {
+        crate::config::with_test("", || {
+            let mut rt = rune::Runtime::new(test_app([1200.0, 800.0], 3, 1.0), toolbar_view, (1200.0, 800.0), rune::Env::new(false, 1.0));
+            settle(&mut rt);
+            let issues = rt.a11y_audit();
+            assert!(issues.is_empty(), "toolbar audit defects: {issues:?}");
+            let main = rect(&rt, "tool-highlight");
+            click_at(&mut rt, main[0] + main[2] - 2.0, main[1] + main[3] * 0.5);
+            assert!(pressed(&rt.state, "highlight"), "rightmost 2 pt of the main split button belongs to main");
+            assert_eq!(rt.state.custom.menu, None, "the arrow menu did not open");
         });
     }
 

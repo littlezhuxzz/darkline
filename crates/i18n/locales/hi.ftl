@@ -40,6 +40,21 @@ find-no-matches = कोई मिलान नहीं
 find-hit-page = पृष्ठ { $page }
 previous-match = पिछला मिलान
 next-match = अगला मिलान
+search-panel = खोजें
+search-results = खोज परिणाम
+search-document = दस्तावेज़ खोजें
+search-searching = खोज की जा रही है…
+search-matches-searching = { $count ->
+    [one] { $count } मिलान…
+   *[other] { $count } मिलान…
+}
+search-sidebar-empty = इस दस्तावेज़ के मिलान यहाँ दिखाई देते हैं। खोजने के लिए ऊपर एक शब्द या वाक्यांश दर्ज करें।
+search-no-matches-for = “{ $query }” से कोई मिलान नहीं।
+search-match-case = केस का मिलान करें
+search-whole-word = पूरे शब्द का मिलान करें
+search-regex = रेगुलर एक्सप्रेशन का उपयोग करें
+search-result-row = { $page }, { $snippet }, मिलान { $index }
+search-result-loading = { $page }, मिलान { $index }
 replace-with = इससे बदलें
 replace-match = बदलें
 replace-all = सभी बदलें
@@ -3099,6 +3114,18 @@ a11y-sec-person = व्यक्ति की ज़रूरत
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = { $total } में से { $fail } विफल
 a11y-sec-all-pass = सभी { $total } पास
+a11y-status-pass = पास
+a11y-status-fail = विफल
+a11y-status-warn = चेतावनी
+a11y-status-info = जानकारी
+a11y-status-not-applicable = लागू नहीं
+a11y-pane-label = निरीक्षक दृश्य
+a11y-sec-warns = { $count ->
+    [one] 1 चेतावनी
+   *[other] { $count } चेतावनियाँ
+}
+a11y-figure-alt-saved = पृष्ठ { $page }, चित्र { $index } के लिए वैकल्पिक टेक्स्ट सहेजा गया
+a11y-figure-decorative-saved = पृष्ठ { $page }, चित्र { $index } को सजावटी चिह्नित किया गया
 # Head strip states.
 a11y-checking-pages = { $pages } पृष्ठ जाँचे जा रहे हैं…
 a11y-head-fails = { $fail ->
@@ -3920,3 +3947,28 @@ cert-cloud-ca-custom = कस्टम CA प्रमाणपत्र
 cert-cloud-digest = PDF इसी डिवाइस पर रहती है। हस्ताक्षर के लिए केवल इसका हैश भेजा जाता है।
 cert-cloud-unverified = असत्यापित
 cert-options = विकल्प
+open-filter-documents = दस्तावेज़
+open-dialog-title-document = दस्तावेज़ खोलें
+book-original = मूल
+book-line-spacing = पंक्ति अंतराल
+book-spacing-compact = सघन
+book-spacing-normal = सामान्य
+book-spacing-relaxed = खुला
+book-margins-narrow = संकरा
+book-margins-normal = सामान्य
+book-margins-wide = चौड़ा
+book-alignment = संरेखण
+book-align-left = बाएँ
+book-align-right = दाएँ
+book-align-justified = दोनों ओर संरेखित
+book-hyphenate = शब्दों में हाइफ़न लगाएँ
+book-keep-styles = पुस्तक की शैलियाँ रखें
+link-preview-go-to-note = नोट पर जाएँ
+
+rename-file = नाम बदलें…
+rename-file-title = फ़ाइल का नाम बदलें
+rename-file-reserved = “{ $name }” एक आरक्षित फ़ाइल नाम है। कोई दूसरा नाम चुनें।
+rename-file-trailing = फ़ाइल का नाम स्पेस या पूर्ण विराम पर ख़त्म नहीं हो सकता।
+rename-file-denied = इस फ़ाइल का नाम नहीं बदला जा सका। फ़ोल्डर की अनुमतियाँ जाँचें, या इसके बजाय प्रति सहेजें।
+rename-file-failed = इस फ़ाइल का नाम नहीं बदला जा सका। कोई दूसरा नाम आज़माएँ, या इसके बजाय प्रति सहेजें।
+rename-file-done = { $name } में नाम बदला गया

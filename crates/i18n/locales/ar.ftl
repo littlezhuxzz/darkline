@@ -40,6 +40,25 @@ find-no-matches = لا توجد مطابقات
 find-hit-page = صفحة { $page }
 previous-match = المطابقة السابقة
 next-match = المطابقة التالية
+search-panel = بحث
+search-results = نتائج البحث
+search-document = البحث في المستند
+search-searching = جارٍ البحث…
+search-matches-searching = { $count ->
+    [zero] لا توجد مطابقات…
+    [one] مطابقة واحدة…
+    [two] مطابقتان…
+    [few] { $count } مطابقات…
+    [many] { $count } مطابقة…
+   *[other] { $count } مطابقة…
+}
+search-sidebar-empty = تظهر مطابقات هذا المستند هنا. اكتب كلمة أو عبارة أعلاه للبحث.
+search-no-matches-for = لا توجد نتائج للبحث "{ $query }".
+search-match-case = مطابقة حالة الأحرف
+search-whole-word = مطابقة الكلمة كاملة
+search-regex = استخدام تعبير نمطي
+search-result-row = { $page }، { $snippet }، المطابقة { $index }
+search-result-loading = { $page }، المطابقة { $index }
 replace-with = استبدال بـ
 replace-match = استبدال
 replace-all = استبدال الكل
@@ -3407,6 +3426,22 @@ a11y-sec-person = يحتاج إلى شخص
 # Section summary: how many checks failed in this section.
 a11y-sec-fails = فشل { $fail } من أصل { $total }
 a11y-sec-all-pass = نجحت جميع الفحوص ({ $total })
+a11y-status-pass = نجح
+a11y-status-fail = فشل
+a11y-status-warn = تحذير
+a11y-status-info = معلومة
+a11y-status-not-applicable = لا ينطبق
+a11y-pane-label = طرق عرض الفاحص
+a11y-sec-warns = { $count ->
+    [zero] لا توجد تحذيرات
+    [one] تحذير واحد
+    [two] تحذيران
+    [few] { $count } تحذيرات
+    [many] { $count } تحذيرًا
+   *[other] { $count } تحذير
+}
+a11y-figure-alt-saved = تم حفظ النص البديل للصفحة { $page }، الشكل { $index }
+a11y-figure-decorative-saved = تم تحديد الصفحة { $page }، الشكل { $index } كعنصر زخرفي
 # Head strip states.
 a11y-checking-pages = جارٍ فحص الصفحات ({ $pages })…
 a11y-head-fails = { $fail ->
@@ -4319,3 +4354,28 @@ cert-cloud-ca-custom = شهادة مرجع مصدّق مخصّصة
 cert-cloud-digest = يبقى ملف PDF على هذا الجهاز. تُرسل بصمته فقط للتوقيع.
 cert-cloud-unverified = غير متحقق منها
 cert-options = الخيارات
+open-filter-documents = المستندات
+open-dialog-title-document = فتح مستند
+book-original = الأصلي
+book-line-spacing = تباعد الأسطر
+book-spacing-compact = مدمج
+book-spacing-normal = عادي
+book-spacing-relaxed = مريح
+book-margins-narrow = ضيقة
+book-margins-normal = عادية
+book-margins-wide = واسعة
+book-alignment = المحاذاة
+book-align-left = يسار
+book-align-right = يمين
+book-align-justified = ضبط
+book-hyphenate = فصل الكلمات بشرطات
+book-keep-styles = الإبقاء على أنماط الكتاب
+link-preview-go-to-note = الانتقال إلى الملاحظة
+
+rename-file = إعادة تسمية…
+rename-file-title = إعادة تسمية الملف
+rename-file-reserved = «{ $name }» اسم ملف محجوز. اختر اسمًا آخر.
+rename-file-trailing = لا يمكن أن ينتهي اسم الملف بمسافة أو نقطة.
+rename-file-denied = تعذّرت إعادة تسمية هذا الملف. تحقق من أذونات المجلد، أو احفظ نسخة بدلًا من ذلك.
+rename-file-failed = تعذّرت إعادة تسمية هذا الملف. جرّب اسمًا آخر، أو احفظ نسخة بدلًا من ذلك.
+rename-file-done = أُعيدت التسمية إلى { $name }

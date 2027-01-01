@@ -105,7 +105,7 @@ struct HomeView: View {
         }
         .toolbar { toolbar }
         .sheet(isPresented: $settings) { SettingsView().presentationSizing(.page) }
-        .fileImporter(isPresented: $importing, allowedContentTypes: pickingFolder ? [.folder] : FileName.openPdfTypes) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: pickingFolder ? [.folder] : FileName.openDocumentTypes) { result in
             if case let .success(url) = result { if pickingFolder { pdfs.add(url) } else { window.open(url: url) } }
             pickingFolder = false
         }
@@ -683,14 +683,14 @@ private struct RecentRow: View {
             ZStack {
                 if let thumb, entry.locked != true {
                     Image(uiImage: thumb).resizable().aspectRatio(contentMode: .fit)
-                        .overlay(Rectangle().strokeBorder(Color(.border), lineWidth: 0.5))
+                        .overlay(Rectangle().strokeBorder(Color(uiColor: Palette.border), lineWidth: 0.5))
                 } else {
                     Rectangle().fill(Color(.layer01))
                         .aspectRatio(1 / 1.414, contentMode: .fit)
-                        .overlay(Rectangle().strokeBorder(Color(.border), lineWidth: 0.5))
+                        .overlay(Rectangle().strokeBorder(Color(uiColor: Palette.border), lineWidth: 0.5))
                 }
                 if entry.locked == true {
-                    Image(systemName: "lock.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(.icon))
+                    Image(systemName: "lock.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color(uiColor: Palette.icon))
                 }
             }
             .frame(width: Library.thumbWidth, height: 44)

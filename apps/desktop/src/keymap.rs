@@ -267,6 +267,7 @@ impl Layer {
                     || crate::scan::popover_open(s)
                     || crate::scene3d::popover_open(s)
                     || crate::overlay::popover_open(s)
+                    || crate::book_style::popover_open(s)
             }
             Palette => s.palette.open,
             ImageViewer => s.viewer.open.is_some(),
@@ -283,6 +284,7 @@ impl Layer {
                     || crate::media::asking(s)
                     || crate::edit::dialog_open(s)
                     || crate::groups::dialog_open(s)
+                    || crate::rename::dialog_open(s)
                     || crate::print::dialog_open(s)
                     || crate::js::dialog_open(s)
                     || s.pending_gotor.is_some()
@@ -680,6 +682,21 @@ fn with_state<R>(f: impl FnOnce(&State) -> R) -> R {
         Ok(st) => f(&st),
         Err(e) => f(&e.into_inner()),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_keymap<R>(toml: &str, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<State>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            TEST_STATE.with(|cell| *cell.borrow_mut() = prev);
+        }
+    }
+    crate::config::with_test(toml, || {
+        let _guard = Restore(TEST_STATE.with(|cell| cell.borrow_mut().replace(read())));
+        f()
+    })
 }
 
 /// The settings file changed: its shortcuts in use, and in the menu bar.

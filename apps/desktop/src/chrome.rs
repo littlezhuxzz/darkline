@@ -13,56 +13,100 @@ use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconBut
 use reader_i18n::t;
 use rune_theme_opencode::icons as ic;
 
-/// Kits by theme colour (Black and white first), appearance and blending, each built when first asked for.
-type Kits = [[[std::sync::OnceLock<Kit>; 2]; 2]; 1 + crate::theme_color::ALL.len()];
+/// Kits by theme colour (Black and white first), appearance, blending and OS increased contrast,
+/// each built when first asked for.
+type Kits = [[[[std::sync::OnceLock<Kit>; 2]; 2]; 2]; 1 + crate::theme_color::ALL.len()];
 
 const fn kits() -> Kits {
-    [const { [const { [const { std::sync::OnceLock::new() }; 2] }; 2] }; 1 + crate::theme_color::ALL.len()]
+    [const { [const { [const { [const { std::sync::OnceLock::new() }; 2] }; 2] }; 2] }; 1 + crate::theme_color::ALL.len()]
+}
+
+/// Whether the OS asked for increased contrast as the last view saw it (`Cx::system_increased_contrast`
+/// or a system contrast theme, `Cx::system_contrast`).
+#[cfg(not(test))]
+static INCREASED_CONTRAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+thread_local! {
+    static INCREASED_CONTRAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record whether the OS asks for increased contrast; the next `kit` call reflects it.
+pub fn set_increased_contrast(on: bool) {
+    #[cfg(not(test))]
+    INCREASED_CONTRAST.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    INCREASED_CONTRAST.with(|c| c.set(on));
+}
+
+/// Whether the OS asked for increased contrast (`set_increased_contrast`).
+pub fn increased_contrast() -> bool {
+    #[cfg(not(test))]
+    {
+        INCREASED_CONTRAST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    {
+        INCREASED_CONTRAST.with(|c| c.get())
+    }
+}
+
+/// The base kit for `dark` in theme colour `colour`, before increased-contrast derivation.
+fn base_kit(dark: bool, colour: usize) -> Kit {
+    let mut k = rune_theme_opencode::kit(dark).clone();
+    // A theme colour in place of the primary button's (OpenCode's Submit: near-black in light,
+    // near-white in dark), white on it; Black and white keeps it. Its sheen is light's 20% white in dark
+    // too: dark's 60%, made for a near-white fill, washed the colour out under the white words.
+    if let Some((fill, ink)) = crate::theme_color::primary(colour, dark) {
+        let c = &mut k.c;
+        (c.bg_icon_button_contrast, c.submit_fg, c.submit_icon) = (fill, ink, ink);
+        c.submit_highlight = Color::WHITE.alpha(0.2);
+    }
+    // Segments sized to their labels when an equal share would cut one (a long translation),
+    // and popovers that close on Escape wherever focus is.
+    (k.segments_fit_labels, k.popover_escape) = (true, true);
+    // A theme colour's accent in place of Rune's blue (msg-bot's --accent: 5.5:1 or more on
+    // every surface), so the selection, focus rings and the current page's ring are the
+    // colour's too; Black and white's neutral one (`theme_color`). The focus ring takes it too:
+    // the theme's border-focus is a light blue under the 3:1 a focus indicator needs.
+    if let Some(accent) = crate::theme_color::accent(colour, dark) {
+        let c = &mut k.c;
+        (c.bg_accent, c.text_accent, c.icon_accent, c.border_focus) = (accent, accent, accent, accent);
+    }
+    // A checked box in the primary button's colours, not the kit's neutral grey, which read
+    // as disabled; its unchecked edge is a 3:1+ grey in both appearances (0x70 in dark on
+    // #242424, 0x8A in light on #FAFAFA) instead of the faint border-weak.
+    let c = &k.c;
+    let unchecked_border = if dark { Color::srgb_u8(0x70, 0x70, 0x70) } else { Color::srgb_u8(0x8A, 0x8A, 0x8A) };
+    k.metrics.checkbox = Some(rune_kit::CheckboxColors {
+        fill: c.bg_icon_button_contrast,
+        border: c.bg_icon_button_contrast,
+        mark: c.submit_fg,
+        unchecked_border: Some(unchecked_border),
+        ..rune_kit::CheckboxColors::kit(&k)
+    });
+    // Checkbox labels read `std_text`, which the theme resolves to its legacy muted
+    // `text-base` grey; use the app's `text_base` so labels are crisp.
+    k.c.std_text = k.c.text_base;
+    k
 }
 
 /// The theme's kit for an appearance, in the theme colour chosen (`theme_color`): built once
-/// each, then shared.
+/// each, then shared. Under OS increased contrast, muted inks and borders lift and text is held
+/// to the 7:1 floor (`Kit::increased_contrast` + `Kit::legible_text`).
 pub fn kit(dark: bool) -> &'static Kit {
     static KITS: Kits = kits();
     let srgb = rune::theme::blends_srgb();
     let colour = crate::theme_color::chosen();
-    KITS[colour][dark as usize][srgb as usize].get_or_init(|| {
-        let mut k = rune_theme_opencode::kit(dark).clone();
-        // A theme colour in place of the primary button's (OpenCode's Submit: near-black in light,
-        // near-white in dark), white on it; Black and white keeps it. Its sheen is light's 20% white in dark
-        // too: dark's 60%, made for a near-white fill, washed the colour out under the white words.
-        if let Some((fill, ink)) = crate::theme_color::primary(colour, dark) {
-            let c = &mut k.c;
-            (c.bg_icon_button_contrast, c.submit_fg, c.submit_icon) = (fill, ink, ink);
-            c.submit_highlight = Color::WHITE.alpha(0.2);
+    let high = increased_contrast();
+    KITS[colour][dark as usize][srgb as usize][high as usize].get_or_init(|| {
+        let k = base_kit(dark, colour);
+        if high {
+            let mut k = k.increased_contrast().legible_text();
+            k.c.std_text = k.c.text_base;
+            k
+        } else {
+            k
         }
-        // Segments sized to their labels when an equal share would cut one (a long translation),
-        // and popovers that close on Escape wherever focus is.
-        (k.segments_fit_labels, k.popover_escape) = (true, true);
-        // A theme colour's accent in place of Rune's blue (msg-bot's --accent: 5.5:1 or more on
-        // every surface), so the selection, focus rings and the current page's ring are the
-        // colour's too; Black and white's neutral one (`theme_color`). The focus ring takes it too:
-        // the theme's border-focus is a light blue under the 3:1 a focus indicator needs.
-        if let Some(accent) = crate::theme_color::accent(colour, dark) {
-            let c = &mut k.c;
-            (c.bg_accent, c.text_accent, c.icon_accent, c.border_focus) = (accent, accent, accent, accent);
-        }
-        // A checked box in the primary button's colours, not the kit's neutral grey, which read
-        // as disabled; its unchecked edge is a 3:1+ grey in both appearances (0x70 in dark on
-        // #242424, 0x8A in light on #FAFAFA) instead of the faint border-weak.
-        let c = &k.c;
-        let unchecked_border = if dark { Color::srgb_u8(0x70, 0x70, 0x70) } else { Color::srgb_u8(0x8A, 0x8A, 0x8A) };
-        k.metrics.checkbox = Some(rune_kit::CheckboxColors {
-            fill: c.bg_icon_button_contrast,
-            border: c.bg_icon_button_contrast,
-            mark: c.submit_fg,
-            unchecked_border: Some(unchecked_border),
-            ..rune_kit::CheckboxColors::kit(&k)
-        });
-        // Checkbox labels read `std_text`, which the theme resolves to its legacy muted
-        // `text-base` grey; use the app's `text_base` so labels are crisp.
-        k.c.std_text = k.c.text_base;
-        k
     })
 }
 
@@ -76,7 +120,8 @@ pub fn switch_kit(dark: bool) -> &'static Kit {
     static KITS: Kits = kits();
     let srgb = rune::theme::blends_srgb();
     let colour = crate::theme_color::chosen();
-    KITS[colour][dark as usize][srgb as usize].get_or_init(|| {
+    let high = increased_contrast();
+    KITS[colour][dark as usize][srgb as usize][high as usize].get_or_init(|| {
         let mut k = kit(dark).clone();
         if colour == 0 && dark {
             // `kit(true)` already sets `bg_accent` to `MONO_ACCENT_DARK` (#8C8C8C).
@@ -96,7 +141,8 @@ pub fn switch_kit(dark: bool) -> &'static Kit {
 pub fn capsule_kit(dark: bool) -> &'static Kit {
     static KITS: Kits = kits();
     let srgb = rune::theme::blends_srgb();
-    KITS[crate::theme_color::chosen()][dark as usize][srgb as usize].get_or_init(|| {
+    let high = increased_contrast();
+    KITS[crate::theme_color::chosen()][dark as usize][srgb as usize][high as usize].get_or_init(|| {
         let mut k = kit(dark).clone();
         let mut icons = k.metrics.icon_button.unwrap_or_else(|| rune_kit::IconButtonMetrics::kit(&k));
         let mut buttons = k.metrics.button.unwrap_or_else(|| rune_kit::ButtonMetrics::kit(&k));
@@ -119,7 +165,8 @@ pub fn on_kit(dark: bool) -> &'static Kit {
     if colour == 0 {
         return kit(dark);
     }
-    KITS[colour][dark as usize][rune::theme::blends_srgb() as usize].get_or_init(|| {
+    let high = increased_contrast();
+    KITS[colour][dark as usize][rune::theme::blends_srgb() as usize][high as usize].get_or_init(|| {
         let mut k = kit(dark).clone();
         let c = &mut k.c;
         (c.text_base, c.text_muted, c.icon_base, c.icon_muted, c.pressed) = (c.text_accent, c.text_accent, c.icon_accent, c.icon_accent, c.bg_accent.alpha(0.14));
@@ -145,7 +192,8 @@ pub fn toolbar_kit(dark: bool, large_icons: bool) -> &'static Kit {
         return kit(dark);
     }
     static KITS: Kits = kits();
-    KITS[crate::theme_color::chosen()][dark as usize][rune::theme::blends_srgb() as usize].get_or_init(|| with_large_toolbar_icons(kit(dark)))
+    let high = increased_contrast();
+    KITS[crate::theme_color::chosen()][dark as usize][rune::theme::blends_srgb() as usize][high as usize].get_or_init(|| with_large_toolbar_icons(kit(dark)))
 }
 
 /// The kit an active toggle in the toolbar uses (`on_kit`, or scaled for Large icons).
@@ -154,7 +202,8 @@ pub fn toolbar_on_kit(dark: bool, large_icons: bool) -> &'static Kit {
         return on_kit(dark);
     }
     static KITS: Kits = kits();
-    KITS[crate::theme_color::chosen()][dark as usize][rune::theme::blends_srgb() as usize].get_or_init(|| with_large_toolbar_icons(on_kit(dark)))
+    let high = increased_contrast();
+    KITS[crate::theme_color::chosen()][dark as usize][rune::theme::blends_srgb() as usize][high as usize].get_or_init(|| with_large_toolbar_icons(on_kit(dark)))
 }
 
 /// A spinner's colour: the theme colour's accent, else (Black and white) `muted`.
@@ -370,7 +419,8 @@ fn horizontal_tab_kit(dark: bool) -> &'static Kit {
     static KITS: Kits = kits();
     let srgb = rune::theme::blends_srgb();
     let colour = crate::theme_color::chosen();
-    KITS[colour][dark as usize][srgb as usize].get_or_init(|| {
+    let high = increased_contrast();
+    KITS[colour][dark as usize][srgb as usize][high as usize].get_or_init(|| {
         let mut k = kit(dark).clone();
         k.c.pressed = Color::TRANSPARENT;
         k.c.hover = Color::TRANSPARENT;
@@ -521,6 +571,53 @@ fn horizontal_new_tab_button(k: &Kit, bar_h: f32, top_inset: f32) -> El {
         .preserve_focus_on_press(true)
 }
 
+/// Makes an active tab's filename open the Rename dialog on a clean click without drag, while
+/// keeping along-axis reorder (claimed by the enclosing `TabStrip` slot) and cross-axis tear-out
+/// into Split View working. Hidden from the accessibility tree so screen readers keep one `tab`
+/// node; `File ▸ Rename…`, the tab context menu and the command palette provide keyboard and
+/// screen-reader access.
+fn rename_title_trigger(el: El, tab_id: u64, vertical: bool) -> El {
+    el.key(format!("tab-title-{tab_id}"))
+        .focusable(false)
+        .no_focus_ring()
+        .a11y_hidden()
+        .click_slop(4.0)
+        // Declare the cross-axis so the enclosing tab slot (`claims_drag_axis(!vertical)`) still
+        // claims along-axis drags to reorder (and group-drop when tab groups exist).
+        .claims_drag_axis(vertical)
+        .drag_threshold(5.0)
+        .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+            if !s.tab_groups.is_empty() {
+                crate::rail::drag_tab(s, tab_id, d, tx);
+                return;
+            }
+            match d.phase {
+            rune::Phase::Down => tx.live_only(),
+            rune::Phase::Move => {
+                let across = if vertical { d.dx.abs() } else { d.dy.abs() };
+                let torn = across > 20.0;
+                if torn || s.split_drop.is_some() {
+                    crate::split::tear_move(s, d.window_point(), torn);
+                } else {
+                    tx.live_only();
+                }
+            }
+            rune::Phase::Up => {
+                if d.cancelled() {
+                    s.split_drop = None;
+                } else if s.split_drop.is_some() {
+                    crate::split::tear_out(s, &tab_id.to_string(), Some(d.window_point()));
+                } else {
+                    tx.live_only();
+                }
+            }
+            }
+        })
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            crate::rename::open_for_tab(s, tab_id, tx);
+        })
+}
+
 /// Visual 28 pt horizontal tab pill pinned at `top_inset` inside a full-height `t-{id}` slot so
 /// clicks, hover, middle-clicks, context menus and drag-reorder work from the top edge (`y = 0`)
 /// without altering the calm 28 pt pill appearance.
@@ -531,6 +628,7 @@ fn horizontal_tab_pill(
     status: Option<TabItemStatus>,
     density: TabDensity,
     active: bool,
+    can_rename_click: bool,
     grouped: bool,
     in_pair: bool,
     lifted: bool,
@@ -660,6 +758,13 @@ fn horizontal_tab_pill(
                 .child(make_label().truncate_fade_width(0.0));
             row().key("title").grow(1.0).shrink().min_w(0.0).child(rest).child(hovered)
         };
+        let title_el = if can_rename_click && density != TabDensity::Compact {
+            // Wrap at full pill height (28 pt) so the hit target meets accessibility minimums
+            // while keeping the inner title's own height and pinned hover fade unchanged.
+            rename_title_trigger(row().h_full().grow(1.0).shrink().min_w(0.0).center_y().child(title_el), tab_id, false)
+        } else {
+            title_el
+        };
         pill = pill.child(title_el);
     }
 
@@ -730,7 +835,8 @@ fn horizontal_tab_pill(
                 .build(k)
                 .key(format!("tab-close-{tab_id}"))
                 .focusable(false)
-                .no_focus_ring();
+                .no_focus_ring()
+                .hit_slop(2.0);
             let close = row().key("close").absolute(0.0, 0.0).instant_changes().child(button);
             slot = slot.child(if touch { close } else { close.transition(rune::Transition::none()).group_opacity(0.0, 1.0) });
         }
@@ -787,6 +893,7 @@ fn horizontal_strip(s: &App, k: &Kit, strip_w: Option<f32>, bar_h: f32, row_pad:
         let status = tab_status(tab);
         let tab_id = tab.id;
         let is_active = active_id == Some(tab_id);
+        let can_rename_click = is_active && !s.settings.open && crate::rename::can_rename_tab(s, tab);
         let grouped = paired == Some(tab_id);
         let in_pair = grouped || (paired.is_some() && is_active);
         let has_group_header = tab.group.is_some_and(|gid| prev_group != Some(gid) && s.tab_groups.iter().any(|g| g.id == gid));
@@ -824,8 +931,7 @@ fn horizontal_strip(s: &App, k: &Kit, strip_w: Option<f32>, bar_h: f32, row_pad:
             .drag_out(!s.tab_groups.is_empty())
             .help(title_full.clone())
             .decorate(move |e: El, density: TabDensity| {
-                let mut e = e
-                    .label(title_full)
+                let mut e = e.label(title_full)
                     .description_static(desc)
                     .on_middle_press(move |s: &mut App, tx: &mut Tx| {
                         if lock_w > 0.0 {
@@ -863,6 +969,7 @@ fn horizontal_strip(s: &App, k: &Kit, strip_w: Option<f32>, bar_h: f32, row_pad:
                     status,
                     density,
                     is_active,
+                    can_rename_click,
                     grouped,
                     in_pair,
                     lifted,
@@ -960,8 +1067,15 @@ pub(crate) fn strip(s: &App, k: &Kit, strip_w: Option<f32>, vertical: bool, comp
                     let mut e = e.label(tab.title.clone());
                     if !compact {
                         let (left, right) = (32.0, 26.0);
-                        let label = text(label.to_owned()).font(k.ty.ui_compact).color(if s.tab().is_some_and(|t| t.id == tab_id) { c.text_strong } else { c.text_base }).truncate_middle().w_full().a11y_hidden();
-                        e = e.child(row().pin(Some(left), Some(0.0), Some(right), Some(0.0)).center_y().child(label));
+                        let is_active = s.tab().is_some_and(|t| t.id == tab_id);
+                        let label = text(label.to_owned()).font(k.ty.ui_compact).color(if is_active { c.text_strong } else { c.text_base }).truncate_middle().w_full().a11y_hidden();
+                        let title_row = row().pin(Some(left), Some(0.0), Some(right), Some(0.0)).center_y().child(label);
+                        let title_row = if is_active && !s.settings.open && crate::rename::can_rename_tab(s, tab) {
+                            rename_title_trigger(title_row, tab_id, true)
+                        } else {
+                            title_row
+                        };
+                        e = e.child(title_row);
                     }
                     e
                 } else { e };
@@ -1086,6 +1200,7 @@ fn tab_menu(s: &mut App, id: u64, p: PointerPress, _tx: &mut Tx) {
     let muted = crate::media::tab_muted(s, id);
     // An untitled document lives only in the cache: nothing on disk to open again.
     let can_duplicate = s.tabs[i].doc.is_some() && !s.tabs[i].edit.untitled;
+    let can_rename = crate::rename::can_rename_tab(s, &s.tabs[i]);
     let rows = Rows::new()
         .item(Item::new("close", t::close_tab()).icon(&ic::CLOSE).shortcut_of("close-tab"))
         .item_if(n > 1, Item::new("others", t::close_other_tabs()))
@@ -1099,7 +1214,8 @@ fn tab_menu(s: &mut App, id: u64, p: PointerPress, _tx: &mut Tx) {
         )
         .item_if(other, Item::new("split", t::open_in_split_view()).icon(&ic::SPLIT))
         .item_if(other, Item::new("compare", t::compare_with_current_tab()).icon(&ic::OUTLINE_PAIR))
-        // A file on disk to show; the browser's are held in the page.
+        // A file on disk to rename or show; the browser's are held in the page (docs/plans.md).
+        .item_if(can_rename, Item::new("rename", t::rename_file()).icon(&ic::EDIT))
         .item_if(cfg!(feature = "fs") && !s.tabs[i].start, Item::new("reveal", reveal).icon(&ic::FOLDER));
     #[cfg(all(feature = "agents", not(feature = "mas")))]
     let rows = if let Some(c) = crate::commands::by_id("ask-opencode").filter(|_| crate::agents::handoff::for_tab(&s.tabs[i])) {
@@ -1144,6 +1260,10 @@ fn tab_menu(s: &mut App, id: u64, p: PointerPress, _tx: &mut Tx) {
             }
             ("compare", Some(_)) => {
                 crate::split::compare_tab(s, id);
+                Vec::new()
+            }
+            ("rename", Some(_)) => {
+                crate::rename::open_for_tab(s, id, tx);
                 Vec::new()
             }
             ("reveal", Some(i)) => {
@@ -1313,14 +1433,14 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
         }
         // Reading mode, beside where the pages are (hidden while the revision overlay replaces the pages).
         let overlaying = crate::overlay::active(s);
-        if !narrow && !overlaying {
+        if !narrow && !overlaying && !caps.is_reflowable() {
             lead = lead.child(crate::reading::view::toggle(s, tk, crate::tools::labels(s, tk)));
         }
         // Undo and Redo, each only while there's a step to take (no greyed-out buttons). They live
         // at the leading end of the left flex spacer (mirroring `width_btn` on the right) so they
         // leave no blank gap on clean documents and don't shift the centered tool group when they
         // appear; with only Redo left, Undo's place stays so Redo never slides under the pointer.
-        let reading = tab.reading.on;
+        let reading = tab.reading.on && !caps.is_reflowable();
         if !reading && editable {
             use reader_view_core::icons;
 
@@ -1331,12 +1451,12 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
                 let mut h = row().key("toolbar-history").gap(2.0).center_y();
                 if can_undo {
                     let help = crate::agents::undo_title_now().unwrap_or_else(|| t::undo().to_string());
-                    h = h.child(tool(&icons::UNDO, &help, crate::keymap::label("undo")).label(help).on_press(crate::edit::undo).build(tk).key("undo").preserve_focus_on_press(true));
+                    h = h.child(tool(&icons::UNDO, &help, crate::keymap::label("undo")).label(help).on_press(crate::commands::undo).build(tk).key("undo").preserve_focus_on_press(true));
                 } else {
                     h = h.child(el().size(side, side).key("undo-room").a11y_hidden());
                 }
                 if can_redo {
-                    h = h.child(tool(&icons::REDO, t::redo(), crate::keymap::label("redo")).label(t::redo()).on_press(crate::edit::redo).build(tk).key("redo").preserve_focus_on_press(true));
+                    h = h.child(tool(&icons::REDO, t::redo(), crate::keymap::label("redo")).label(t::redo()).on_press(crate::commands::redo).build(tk).key("redo").preserve_focus_on_press(true));
                 }
                 let w = if can_redo { 2.0 * side + 2.0 } else { side };
                 history = Some((h, w));
@@ -1413,6 +1533,9 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
             }));
         }
         if !overlaying {
+            if caps.is_reflowable() && !reading {
+                trail = trail.child(crate::book_style::button(s, tk));
+            }
             trail = trail
                 .child(
                     tool(&ic::MAGNIFYING_GLASS, t::find(), crate::keymap::label("find"))
@@ -1438,13 +1561,15 @@ pub fn toolbar(s: &App, k: &Kit) -> El {
                     .on_press(crate::edit::notes::toggle)
                     .build(tk)
             } else {
-                Button::new(n.to_string())
+                let shown = n.to_string();
+                Button::new(format!("{}, {n}", t::notes()))
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Large)
                     .icon(&ic::COMMENT)
                     .pressed(s.edit.nt.open)
                     .help(t::notes())
                     .shortcut(keys)
+                    .label_with(move |font, ink| text(shown.clone()).font(font).color(ink))
                     .on_press(crate::edit::notes::toggle)
                     .build(tk)
             };
@@ -1793,6 +1918,22 @@ pub fn find_bar(s: &App, k: &Kit) -> Option<El> {
         let side = ck.metrics.icon_button.unwrap_or_else(|| rune_kit::IconButtonMetrics::kit(ck)).get(ControlSize::Regular).size;
         vec![el().w(side), el().w(side)]
     };
+    let show_all = (!tab.reading.on).then(|| {
+        if hits {
+            IconButton::new(&ic::BULLET_LIST)
+                .variant(IconButtonVariant::GhostMuted)
+                .pressed(crate::search_sidebar::visible(s))
+                .help(t::mobile_show_matches())
+                .shortcut(crate::keymap::label("search-sidebar"))
+                .on_press(crate::search_sidebar::toggle_from_find)
+                .build(ck)
+                .key("find-show-all")
+                .preserve_focus_on_press(true)
+        } else {
+            let side = ck.metrics.icon_button.unwrap_or_else(|| rune_kit::IconButtonMetrics::kit(ck)).get(ControlSize::Regular).size;
+            el().w(side)
+        }
+    });
     let find = row()
         .h(32.0)
         .pl(if chevron.is_some() { 4.0 } else { 10.0 })
@@ -1814,6 +1955,7 @@ pub fn find_bar(s: &App, k: &Kit) -> Option<El> {
         })
         .children(recognise)
         .children(steps)
+        .children(show_all)
         .child(
             IconButton::new(&ic::XMARK_SMALL)
                 .variant(IconButtonVariant::GhostMuted)
@@ -1863,7 +2005,7 @@ pub fn pills(notes: &[String], below: Vec<El>, foot: f32, k: &Kit) -> Option<El>
 /// A note's pill: its words, small and muted, on the base, a capsule at least 24 pt high.
 pub fn note(key: String, words: &str, k: &Kit) -> El {
     let c = &k.c;
-    row().key(key).min_h(24.0).py(4.0).px(10.0).radius(12.0).center().shrink().min_w(0.0).fill(c.bg_base).child(text(words.to_string()).font(k.ty.small_medium).color(c.text_muted).wrap_anywhere().align(rune::Align::Center).shrink().min_w(0.0))
+    row().key(key).role("status").min_h(24.0).py(4.0).px(10.0).radius(12.0).center().shrink().min_w(0.0).fill(c.bg_base).child(text(words.to_string()).font(k.ty.small_medium).color(c.text_muted).wrap_anywhere().align(rune::Align::Center).shrink().min_w(0.0))
 }
 
 /// An error about a field or an object, under it (DESIGN.md: errors): the warning circle and the
@@ -1997,7 +2139,7 @@ pub fn top_notice(s: &App, p: El, k: &Kit) -> El {
         p
     };
     let top = if s.search_open { below_find(s) } else { INSET };
-    row().key("top-notice").pin(Some(0.0), Some(top), Some(0.0), None).px(16.0).justify_center().child(k.elevate(p, &k.elevation.floating))
+    row().key("top-notice").role("status").pin(Some(0.0), Some(top), Some(0.0), None).px(16.0).justify_center().child(k.elevate(p, &k.elevation.floating))
 }
 
 /// A neutral notice under the top bar while a read-only non-PDF document is open: its format,
@@ -2132,7 +2274,7 @@ fn dialog_header(title: &str, description: Option<&str>, close: Option<El>, k: &
         .shrink()
         .min_w(0.0)
         .gap(4.0)
-        .child(text(title.to_string()).font(title_font).color(k.c.text_base).wrap_anywhere().w_full().min_w(0.0));
+        .child(text(title.to_string()).font(title_font).color(k.c.text_base).wrap_anywhere().w_full().min_w(0.0).role("heading").level(1));
     if let Some(desc) = description {
         head = head.child(text(desc.to_string()).font(k.ty.ui.lh(k.text_size(20.0))).color(k.c.text_muted).wrap_anywhere().w_full().min_w(0.0));
     }
@@ -2330,7 +2472,7 @@ impl Countdown {
     pub fn line(&self, key: &str, w: f32, radius: f32, k: &Kit) -> El {
         let ends = if crate::i18n::direction() == Direction::Rtl { [w, 0.0] } else { [0.0, w] };
         let shape = Shape::new().stroke_with(vec![[ends[0], 1.0], [ends[1], 1.0]], false, 2.0, LineCap::Butt, k.c.bg_accent);
-        el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).clip_rounded(radius).child(canvas(shape).size(w, 2.0).pin(Some(0.0), None, None, Some(0.0)).live_trim(&self.line))
+        el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).clip_rounded(radius).child(canvas(shape).size(w, 2.0).pin(Some(0.0), None, None, Some(0.0)).live_trim(&self.line).a11y_hidden())
     }
 }
 
@@ -2369,6 +2511,10 @@ fn sidebar_at(s: &App, k: &Kit, dark: bool, side_w: f32) -> Option<El> {
     // The tool palette.
     if crate::edit::tool_palette::shows(s) {
         return Some(crate::edit::sidebar(s, k, dark, Some(crate::edit::tool_palette::panel(s, k, side_w)), side_w));
+    }
+    // The document's search results.
+    if crate::search_sidebar::shows(s) {
+        return Some(crate::edit::sidebar(s, k, dark, Some(crate::search_sidebar::panel(s, k, dark)), side_w));
     }
     if !crate::edit::shows_outline(s) {
         return Some(crate::edit::sidebar(s, k, dark, None, side_w));
@@ -2649,6 +2795,10 @@ fn filtered_row(tab: &crate::tab::Tab, r: usize, picked: bool, k: &Kit, dark: bo
     let mut e = row()
         .label(item.title.clone())
         .description(if hit { t::outline_row_matches() } else { "" }.to_string())
+        .role("button")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, -2.0, c.border_focus)
         .w_full()
         .h(28.0)
         .pl(8.0 + item.depth.min(16) as f32 * 16.0)
@@ -2695,17 +2845,24 @@ pub fn frame(s: &App, k: &Kit, sidebar: bool, notes: bool, col_h: f32, content: 
         // Down that scroll the pages don't light it.
         .child(
             col()
-                .key("document")
                 .role("main")
-                .label(s.tab().map_or_else(|| t::open_a_pdf().to_string(), |t| t.title.clone()))
-                .focusable(true)
-                .keyboard_focus_only()
-                .no_focus_ring()
-                .on_focus_change(|s: &mut App, on: bool, tx: &mut Tx| s.document_focused = on && tx.focus_visible())
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(content),
+                .child(
+                    col()
+                        .key("document")
+                        .role("document")
+                        .label(s.tab().map_or_else(|| t::open_a_pdf().to_string(), |t| t.title.clone()))
+                        .focusable(true)
+                        .keyboard_focus_only()
+                        .no_focus_ring()
+                        .on_focus_change(|s: &mut App, on: bool, tx: &mut Tx| s.document_focused = on && tx.focus_visible())
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .child(content),
+                ),
         )
         .children(active_editable(s).then(|| crate::edit::markups_list::drawer(s, k, col_h)).flatten());
     let f = col()
@@ -2856,7 +3013,11 @@ impl Failure {
             crate::files::Probe::Denied => Failure::Denied,
             crate::files::Probe::Folder => Failure::Folder,
             crate::files::Probe::Empty => Failure::Empty,
-            crate::files::Probe::NotPdf => Failure::NotPdf,
+            crate::files::Probe::NotPdf => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(crate::files::registered_format_for_name)
+                .map_or(Failure::NotPdf, |meta| Failure::DamagedFormat(Some(meta.id))),
             crate::files::Probe::Unreadable => Failure::Unreadable,
             crate::files::Probe::Pdf if error.starts_with("io:") => Failure::Unreadable,
             crate::files::Probe::Pdf if error.starts_with("truncated:") => Failure::Truncated,
@@ -4802,5 +4963,249 @@ pub(crate) mod tests {
                 }
             });
         }
+    }
+
+    fn announcement_rt() -> rune::Runtime<App> {
+        crate::init_headless_process();
+        let size = (1180.0, 860.0);
+        crate::build_headless_app(size).headless_runtime(size, rune::Env::new(false, 1.0))
+    }
+
+    fn push_pdf_tab(rt: &mut rune::Runtime<App>, id: u64, title: &str) {
+        let doc = reader_core::Document::from_bytes(three_page_pdf(), None).expect("open test pdf");
+        let sizes = std::sync::Arc::new(doc.page_sizes_quick(&[]).0);
+        let title = title.to_string();
+        rt.update(move |s, _| {
+            s.viewport = [960.0, 760.0];
+            s.scale = 1.0;
+            s.canvas = [1200.0, 800.0];
+            s.text_scale = 1.0;
+            let mut tab = crate::tab::Tab::new(id, std::path::PathBuf::from(format!("{title}.pdf")));
+            tab.title = title;
+            tab.doc = Some(doc);
+            tab.view.layout = crate::layout::Layout::new(sizes, 1.0, s.viewport, s.scale);
+            tab.view.fit = crate::tab::Fit::None;
+            tab.view.placed = true;
+            tab.view.viewport = s.viewport;
+            tab.view.vis = crate::tiles::vis_key(&tab.view, s.viewport, s.scale);
+            s.tabs.push(tab);
+            s.active = s.tabs.len() - 1;
+        });
+    }
+
+    #[test]
+    fn system_increased_contrast_selects_high_kits_and_restores_base() {
+        crate::theme_color::with_test(0, || {
+            set_increased_contrast(false);
+            fn view(_: &App, cx: &mut rune::Cx<App>) -> El {
+                set_increased_contrast(cx.system_increased_contrast() || cx.system_contrast().is_some());
+                let k = kit(false);
+                col().w_full().h_full().fill(k.c.bg_base).child(text("x").font(k.ty.ui).color(k.c.text_muted))
+            }
+            let base = kit(true);
+            assert!(!base.is_increased_contrast());
+            let (base_muted, base_border) = (base.c.text_muted, base.c.border_base);
+            let mut rt = rune::Runtime::new(crate::app::init_headless(), view, (400.0, 300.0), rune::Env::new(false, 1.0));
+            rt.frame(0.0);
+            assert!(!increased_contrast());
+            assert_eq!(kit(true).c.text_muted, base_muted);
+
+            rt.set_system_increased_contrast(true);
+            rt.frame(1.0 / 60.0);
+            let high = kit(true);
+            assert!(increased_contrast());
+            assert!(high.is_increased_contrast());
+            assert_ne!(high.c.text_muted, base_muted);
+            assert_ne!(high.c.border_base, base_border);
+            assert!(
+                high.text_short_of_floor().is_empty(),
+                "increased-contrast kit still short of WCAG floors: {:?}",
+                high.text_short_of_floor()
+            );
+
+            rt.set_system_increased_contrast(false);
+            rt.frame(1.0 / 60.0);
+            let back = kit(true);
+            assert!(!increased_contrast());
+            assert!(!back.is_increased_contrast());
+            assert_eq!(back.c.text_muted, base_muted);
+            assert_eq!(back.c.border_base, base_border);
+            set_increased_contrast(false);
+        });
+    }
+
+    #[test]
+    fn announces_document_open_tab_switch_and_close_once() {
+        let mut rt = announcement_rt();
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.take_announcements().is_empty(), "launch is silent");
+
+        push_pdf_tab(&mut rt, 1, "alpha");
+        rt.frame(0.05);
+        assert_eq!(rt.take_announcements(), vec![("alpha".to_string(), rune::LiveRegion::Polite)]);
+        rt.frame(0.05);
+        assert!(rt.take_announcements().is_empty(), "an open document is announced once, without page/zoom spam");
+
+        push_pdf_tab(&mut rt, 2, "beta");
+        rt.frame(0.05);
+        assert_eq!(rt.take_announcements(), vec![("beta".to_string(), rune::LiveRegion::Polite)]);
+
+        rt.update(|s, _| {
+            s.tabs.clear();
+            s.active = 0;
+        });
+        rt.frame(0.05);
+        assert_eq!(rt.take_announcements(), vec![(t::open_a_pdf().to_string(), rune::LiveRegion::Polite)]);
+    }
+
+    #[test]
+    fn announces_page_turns_immediately_then_settles_rapid_turns() {
+        let mut rt = announcement_rt();
+        push_pdf_tab(&mut rt, 1, "pages");
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.take_announcements().is_empty());
+
+        rt.update(|s, _| s.tab_mut().unwrap().view.vis.current = 1);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.take_announcements(),
+            vec![(t::mobile_page_of_count(2, 3), rune::LiveRegion::Polite)]
+        );
+
+        rt.update(|s, _| s.tab_mut().unwrap().view.vis.current = 2);
+        rt.frame(0.05);
+        assert!(rt.take_announcements().is_empty(), "a rapid turn inside the settle window waits");
+        rt.frame(0.05);
+        assert!(rt.take_announcements().is_empty(), "still settling");
+        rt.frame(0.20);
+        assert_eq!(
+            rt.take_announcements(),
+            vec![(t::mobile_page_of_count(3, 3), rune::LiveRegion::Polite)]
+        );
+    }
+
+    #[test]
+    fn announces_zoom_changes_with_settle_throttle() {
+        let mut rt = announcement_rt();
+        push_pdf_tab(&mut rt, 1, "zoom");
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.take_announcements().is_empty());
+        // Past the post-open settle window, where layout/fit changes stay silent.
+        rt.frame(0.3);
+
+        rt.update(|s, _| s.zoom_step(true));
+        rt.frame(0.05);
+        let zoom_msg = |pct: u32| format!("{} {}", t::zoom(), t::zoom_percent(pct));
+        assert_eq!(rt.take_announcements(), vec![(zoom_msg(125), rune::LiveRegion::Polite)]);
+
+        rt.update(|s, _| s.zoom_step(true));
+        rt.frame(0.05);
+        rt.update(|s, _| s.zoom_step(true));
+        rt.frame(0.05);
+        assert!(rt.take_announcements().is_empty(), "rapid zoom steps settle to one announcement");
+        rt.frame(0.30);
+        assert_eq!(rt.take_announcements(), vec![(zoom_msg(200), rune::LiveRegion::Polite)]);
+    }
+
+    #[test]
+    fn announces_search_results_and_steps_once_each() {
+        let mut rt = announcement_rt();
+        push_pdf_tab(&mut rt, 1, "search");
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.take_announcements().is_empty());
+
+        rt.update(|s, _| {
+            s.search_open = true;
+            let t = s.tab_mut().unwrap();
+            t.search.query = "needle".into();
+            t.search.done = false;
+            t.search.pages.insert(0, 2);
+        });
+        rt.frame(0.05);
+        assert!(rt.take_announcements().is_empty(), "unfinished search stays quiet");
+
+        rt.update(|s, _| {
+            let t = s.tab_mut().unwrap();
+            t.search.done = true;
+            t.search.current = None;
+        });
+        rt.frame(0.05);
+        assert_eq!(
+            rt.take_announcements(),
+            vec![(t::mobile_match_total(2), rune::LiveRegion::Polite)]
+        );
+
+        rt.update(|s, _| s.tab_mut().unwrap().search.current = Some((0, 0)));
+        rt.frame(0.05);
+        assert_eq!(
+            rt.take_announcements(),
+            vec![(t::mobile_match_count(1, 2), rune::LiveRegion::Polite)]
+        );
+        rt.frame(0.05);
+        assert!(rt.take_announcements().is_empty(), "unchanged match does not repeat");
+
+        rt.update(|s, _| s.tab_mut().unwrap().search.current = Some((0, 1)));
+        rt.frame(0.05);
+        assert_eq!(
+            rt.take_announcements(),
+            vec![(t::mobile_match_count(2, 2), rune::LiveRegion::Polite)]
+        );
+
+        rt.update(|s, _| {
+            let t = s.tab_mut().unwrap();
+            t.search.query = "absent".into();
+            t.search.pages.clear();
+            t.search.current = None;
+            t.search.done = true;
+        });
+        rt.frame(0.05);
+        assert_eq!(
+            rt.take_announcements(),
+            vec![(t::find_no_matches().to_string(), rune::LiveRegion::Polite)]
+        );
+        rt.frame(0.05);
+        assert!(rt.take_announcements().is_empty());
+    }
+
+    #[test]
+    fn undo_and_redo_announce_only_when_history_moves() {
+        crate::init_headless_process();
+        let mut rt = rune::Runtime::new(
+            test_app_with_outline(),
+            |_: &App, _: &mut rune::Cx<App>| col(),
+            (1200.0, 800.0),
+            rune::Env::new(false, 1.0),
+        );
+        fn poll(rt: &mut rune::Runtime<App>) {
+            rt.update(|s, tx| {
+                crate::app::poll(s, 1.0, tx);
+            });
+        }
+        rt.frame(0.0);
+        poll(&mut rt);
+        let _ = rt.take_announcements();
+
+        rt.update(crate::commands::undo);
+        poll(&mut rt);
+        assert!(rt.take_announcements().is_empty(), "nothing to undo stays silent");
+
+        crate::edit::apply(&mut rt.state, reader_ops::edit::Op::Rotate { pages: vec![0], degrees: 90, absolute: false }).expect("rotate");
+        poll(&mut rt);
+        assert!(rt.take_announcements().is_empty(), "an edit revises the document without re-announcing its title");
+        rt.update(crate::commands::undo);
+        poll(&mut rt);
+        assert_eq!(rt.take_announcements(), vec![(t::undo().to_string(), rune::LiveRegion::Polite)]);
+
+        rt.update(crate::commands::redo);
+        poll(&mut rt);
+        assert_eq!(rt.take_announcements(), vec![(t::redo().to_string(), rune::LiveRegion::Polite)]);
+
+        rt.update(crate::commands::redo);
+        poll(&mut rt);
+        assert!(rt.take_announcements().is_empty(), "nothing to redo stays silent");
     }
 }
